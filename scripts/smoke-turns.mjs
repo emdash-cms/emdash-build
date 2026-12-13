@@ -26,6 +26,10 @@ export function selectBrief(briefs, env) {
 		followUp: ownFollowUp ? brief.followUp : (env.EMDASH_SMOKE_FOLLOW_UP ?? ""),
 		followUpExpect: ownFollowUp ? brief.followUpExpect : (env.EMDASH_SMOKE_FOLLOW_UP_EXPECT ?? ""),
 		followUpStoryMove: ownFollowUp ? brief.followUpStoryMove : undefined,
+		followUpPrice:
+			ownFollowUp && env.EMDASH_SMOKE_FOLLOW_UP_EXPECT === undefined
+				? brief.followUpPrice
+				: undefined,
 	};
 }
 
@@ -150,6 +154,24 @@ export function visibleText(html) {
 		.replace(/<[^<>]*>/g, (tag) => (PHRASE_TAG.test(tag) ? "" : " "))
 		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, decodeEntity)
 		.replace(/\s+/g, " ");
+}
+
+export async function itemPrices(html, item) {
+	const { JSDOM } = await import("jsdom");
+	const page = JSDOM.fragment(html);
+	for (const hidden of page.querySelectorAll("script, style, template, noscript, svg, [hidden]")) {
+		hidden.remove();
+	}
+	const prices = new Set();
+	for (const row of page.querySelectorAll("li, tr, article, div, p, section, main")) {
+		if (!row.textContent.includes("£")) continue;
+		const text = visibleText(row.innerHTML);
+		const amounts = [...text.matchAll(/£\s*(\d+(?:\.\d{2})?)(?!\d|\.\d)/g)];
+		if (amounts.length === 1 && containsText(text, item)) {
+			prices.add(Number(amounts[0][1]).toFixed(2));
+		}
+	}
+	return [...prices];
 }
 
 export function hasStoryLinkOnSection(html, storyPath) {

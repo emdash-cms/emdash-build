@@ -2,12 +2,14 @@ import { readFileSync } from "node:fs";
 import WebSocket from "ws";
 import { auditPublicSite } from "../src/worker/public-site-audit.ts";
 import { auditFreshBrowser } from "./smoke-browser.mjs";
+import { SmokeTrace } from "./smoke-trace.mjs";
 import {
 	askedQuestions,
 	auditUrl,
 	containsText,
 	followUpFailure,
 	hasStoryLinkOnSection,
+	itemPrices,
 	questionsPending,
 	replyPersisted,
 	selectBrief,
@@ -29,10 +31,12 @@ function userMessage(text) {
  * responses (there should be none) and the pages whose visible text contains
  * `expect`.
  */
-async function auditPreview(previewUrl, round, expect, requestSignal, storyMove) {
+async function auditPreview(previewUrl, round, brief, requestSignal) {
+	const { followUpExpect: expect, followUpStoryMove: storyMove, followUpPrice: price } = brief;
 	let cacheHits = 0;
 	const expectFoundOn = [];
 	const storyLinksByPath = {};
+	const prices = new Set();
 	const audit = await auditPublicSite(async (path) => {
 		const response = await fetch(auditUrl(previewUrl, path, round), {
 			headers: { Accept: "text/html" },
@@ -46,7 +50,11 @@ async function auditPreview(previewUrl, round, expect, requestSignal, storyMove)
 			(expect || path === storyMove?.from || path === storyMove?.to)
 		) {
 			const html = await response.clone().text();
-			if (expect && containsText(visibleText(html), expect)) expectFoundOn.push(path);
+			if (price) {
+				const observed = await itemPrices(html, price.item);
+				for (const amount of observed) prices.add(amount);
+				if (observed.includes(expect)) expectFoundOn.push(path);
+			} else if (expect && containsText(visibleText(html), expect)) expectFoundOn.push(path);
 			if (path === storyMove?.from || path === storyMove?.to) {
 				storyLinksByPath[path] = hasStoryLinkOnSection(html, storyMove.storyPath);
 			}
@@ -58,10 +66,22 @@ async function auditPreview(previewUrl, round, expect, requestSignal, storyMove)
 		cacheHits,
 		...(expect ? { expectFoundOn } : {}),
 		...(storyMove ? { storyLinksByPath } : {}),
+		...(price ? { prices: [...prices] } : {}),
 	};
 }
 
-async function run(env) {
+export async function run(env) {
+	const trace = new SmokeTrace();
+	let result;
+	try {
+		result = await runChat(env, trace);
+	} catch (error) {
+		result = { ok: false, reason: error instanceof Error ? error.message : String(error) };
+	}
+	return { ...result, trace: trace.report() };
+}
+
+async function runChat(env, trace) {
 	const baseUrl = new URL(env.EMDASH_SMOKE_URL ?? "http://localhost:5173");
 	const requireQuestionnaire = env.EMDASH_SMOKE_REQUIRE_QUESTIONNAIRE === "1";
 	const browserAuditEnabled = env.EMDASH_SMOKE_BROWSER === "1";
@@ -91,6 +111,7 @@ async function run(env) {
 			browserAuditEnabled,
 			stop,
 			requestSignal,
+			trace,
 		});
 	} finally {
 		clearTimeout(deadline);
@@ -105,6 +126,7 @@ async function chat({
 	browserAuditEnabled,
 	stop,
 	requestSignal,
+	trace,
 }) {
 	const sessionResponse = await fetch(new URL("/api/project-session", baseUrl), {
 		method: "POST",
@@ -124,7 +146,7 @@ async function chat({
 	socketUrl.protocol = socketUrl.protocol === "https:" ? "wss:" : "ws:";
 	const socket = new WebSocket(socketUrl, { headers: { Cookie: cookie } });
 
-	function sendChat(id, messages) {
+	function sendChat(kind, id, messages) {
 		socket.send(
 			JSON.stringify({
 				type: "cf_agent_use_chat_request",
@@ -135,6 +157,7 @@ async function chat({
 				},
 			}),
 		);
+		trace.submit(kind, id, messages.at(-1).id);
 	}
 
 	async function storedMessages(timeoutMs) {
@@ -143,7 +166,9 @@ async function chat({
 			signal: requestSignal(timeoutMs),
 		});
 		if (!response.ok) throw new Error(`Reading messages failed: ${response.status}`);
-		return response.json();
+		const messages = await response.json();
+		trace.observeMessages(messages);
+		return messages;
 	}
 
 	return new Promise((resolve) => {
@@ -181,7 +206,8 @@ async function chat({
 			if (questionnaireAnswered || !questionsPending(messages)) return;
 			questionnaireObserved = true;
 			questionnaireAnswered = true;
-			sendChat(`smoke-answer-${Date.now()}`, [...messages, userMessage(brief.answer)]);
+			trace.observeQuestionnaire();
+			sendChat("answer", `smoke-answer-${Date.now()}`, [...messages, userMessage(brief.answer)]);
 		}
 
 		// The SDK doesn't echo a connection's own turns back to it as
@@ -227,6 +253,13 @@ async function chat({
 			if (!publicSiteAudit.success) return "The public site audit failed after the first build.";
 			if (browserAudit && !browserAudit.success) return browserAudit.error;
 			if (
+				brief.followUpPrice &&
+				(publicSiteAudit.prices.length !== 1 ||
+					publicSiteAudit.prices[0] !== brief.followUpPrice.before)
+			) {
+				return `Could not verify the initial price for ${brief.followUpPrice.item}.`;
+			}
+			if (
 				brief.followUpStoryMove &&
 				publicSiteAudit.storyLinksByPath?.[brief.followUpStoryMove.from] !== true
 			) {
@@ -237,13 +270,7 @@ async function chat({
 
 		async function completeFirstBuild(state, turn) {
 			const previewUrl = state.previewUrl;
-			const publicSiteAudit = await auditPreview(
-				previewUrl,
-				1,
-				brief.followUpExpect,
-				requestSignal,
-				brief.followUpStoryMove,
-			);
+			const publicSiteAudit = await auditPreview(previewUrl, 1, brief, requestSignal);
 			const browserAudit =
 				browserAuditEnabled && publicSiteAudit.success
 					? await auditFreshBrowser(previewUrl, publicSiteAudit.checkedPaths, baseUrl.origin)
@@ -274,7 +301,7 @@ async function chat({
 			if (
 				!brief.followUp ||
 				browserAudit?.success === false ||
-				(reason && brief.followUpStoryMove)
+				(reason && (brief.followUpStoryMove || brief.followUpPrice))
 			) {
 				finish({ ...firstBuild, followUp: null });
 				return;
@@ -289,17 +316,11 @@ async function chat({
 			followUpId = `smoke-follow-up-${Date.now()}`;
 			phase = "following-up";
 			console.error("smoke: follow-up");
-			sendChat(followUpId, [...messages, userMessage(brief.followUp)]);
+			sendChat("follow-up", followUpId, [...messages, userMessage(brief.followUp)]);
 		}
 
 		async function completeFollowUp(state, turn) {
-			const audit = await auditPreview(
-				state.previewUrl,
-				2,
-				brief.followUpExpect,
-				requestSignal,
-				brief.followUpStoryMove,
-			);
+			const audit = await auditPreview(state.previewUrl, 2, brief, requestSignal);
 			const storyMove = brief.followUpStoryMove;
 			const publicSiteAudit = storyMove
 				? {
@@ -316,11 +337,17 @@ async function chat({
 				? undefined
 				: firstBuild.publicSiteAudit.expectFoundOn.length > 0
 					? null
-					: publicSiteAudit.expectFoundOn.length > 0 && publicSiteAudit.storyMoved !== false;
+					: publicSiteAudit.expectFoundOn.length > 0 &&
+						publicSiteAudit.storyMoved !== false &&
+						(!brief.followUpPrice || publicSiteAudit.prices.length === 1);
 			const reason =
 				firstBuild.reason ??
+				(brief.followUpPrice && landed === false
+					? `Could not verify the new price for ${brief.followUpPrice.item}.`
+					: undefined) ??
 				followUpFailure(turn, publicSiteAudit, landed, brief.followUpExpect) ??
 				(browserAudit?.success === false ? browserAudit.error : undefined);
+			trace.auditFollowUp(turn.turnId, { landed, publicSiteAudit, browserAudit });
 			finish({
 				...firstBuild,
 				ok: !reason,
@@ -349,6 +376,8 @@ async function chat({
 			} catch {
 				return;
 			}
+			if (!message || phase === "done") return;
+			trace.observe(message);
 			if (message.type === "console" && /^Setup attempt \d+:/.test(message.text)) {
 				console.error(`smoke: ${message.text}`);
 			}
@@ -356,8 +385,15 @@ async function chat({
 				answerQuestions(Array.isArray(message.messages) ? message.messages : []);
 				return;
 			}
-			if (message.type !== "cf_agent_state" || phase === "done") return;
-			latestState = message.state;
+			if (message.type === "cf_agent_state") {
+				latestState = message.state;
+			} else if (
+				message.type !== "cf_agent_use_chat_response" ||
+				(!message.done && !message.error) ||
+				message.id !== latestState?.lastTurnMetrics?.turnId
+			) {
+				return;
+			}
 			const milestones = Object.keys(latestState?.milestones ?? {});
 			if (milestones.length > reportedMilestones) {
 				reportedMilestones = milestones.length;
@@ -375,6 +411,18 @@ async function chat({
 			}
 			const turn = latestState?.lastTurnMetrics;
 			if (!turn || turns.has(turn.turnId)) return;
+			const needsAudit =
+				(phase === "building" && turn.kind === "initial-build") ||
+				(phase === "following-up" && turn.turnId === followUpId);
+			if (needsAudit && turn.outcome === "finished") {
+				const stream = trace.streamOutcome(turn.turnId);
+				if (!stream || stream === "recovering") return;
+				if (stream !== "completed") {
+					turns.set(turn.turnId, turn);
+					fail(`The ${turn.kind} reply ended with ${stream} after the turn finished.`);
+					return;
+				}
+			}
 			turns.set(turn.turnId, turn);
 			console.error(`smoke: ${turn.kind} turn ${turn.outcome} in ${turn.wallMs}ms`);
 			try {
@@ -400,16 +448,13 @@ async function chat({
 			}
 		});
 		socket.addEventListener("open", () => {
-			sendChat(`smoke-${Date.now()}`, [userMessage(brief.prompt)]);
+			sendChat("opening", `smoke-${Date.now()}`, [userMessage(brief.prompt)]);
 		});
 	});
 }
 
-let result;
-try {
-	result = await run(process.env);
-} catch (error) {
-	result = { ok: false, reason: error instanceof Error ? error.message : String(error) };
+if (import.meta.main) {
+	const result = await run(process.env);
+	console.log(JSON.stringify(result, null, 2));
+	if (!result.ok) process.exitCode = 1;
 }
-console.log(JSON.stringify(result, null, 2));
-if (!result.ok) process.exitCode = 1;
