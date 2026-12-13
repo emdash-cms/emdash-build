@@ -6,6 +6,7 @@ import {
 	containsText,
 	followUpFailure,
 	hasStoryLinkOnSection,
+	itemPrices,
 	questionsPending,
 	replyPersisted,
 	selectBrief,
@@ -87,6 +88,17 @@ describe("smoke briefs", () => {
 });
 
 describe("smoke audit", () => {
+	it("matches the requested loaf with its own price and reports conflicting copies", async () => {
+		const row = "<li>Country <strong>sourdough</strong> loaf <span>&pound;5</span></li>";
+		const unrelated = "<li>Rye loaf £5.20</li>";
+		const changed = "<article><h3>Country sourdough</h3><p>£5<span>.20</span></p></article>";
+		const item = briefs.bakery.followUpPrice.item;
+		expect(await itemPrices(`<div>${row}${unrelated}</div>`, item)).toEqual(["5.00"]);
+		expect(await itemPrices(`${row}${changed}`, item)).toEqual(["5.00", "5.20"]);
+		expect(await itemPrices(`<div hidden>${row}</div>${changed}`, item)).toEqual(["5.20"]);
+		expect(await itemPrices("<main>Country sourdough £5, rye £5.20</main>", item)).toEqual([]);
+	});
+
 	it("gives every audit round its own URL so cached preview HTML is not re-checked", () => {
 		const preview = "https://preview.example.test";
 		expect(auditUrl(preview, "/menu", 2).href).toBe(
