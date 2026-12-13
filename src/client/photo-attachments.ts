@@ -1,10 +1,9 @@
 import type { FileUIPart } from "ai";
 
-export const MAX_PHOTOS = 4;
-// Photos ride inside the persisted chat message, which the agent SDK caps at
-// ~1.8 MB and never compacts, so keep each one small and the set bounded.
+import { MAX_CHAT_PHOTOS, MAX_CHAT_PHOTO_URL_LENGTH } from "../shared/builder-chat.js";
+
+export const MAX_PHOTOS = MAX_CHAT_PHOTOS;
 const MAX_EDGE = 1024;
-const MAX_TOTAL_URL_LENGTH = 1_200_000;
 
 /** Decode an image file and re-encode it as a bounded JPEG data URL part. */
 export async function preparePhoto(file: File): Promise<FileUIPart> {
@@ -34,7 +33,7 @@ export async function preparePhoto(file: File): Promise<FileUIPart> {
 }
 
 export function fitsPhotoBudget(photos: FileUIPart[]): boolean {
-	return photos.reduce((total, photo) => total + photo.url.length, 0) <= MAX_TOTAL_URL_LENGTH;
+	return photos.reduce((total, photo) => total + photo.url.length, 0) <= MAX_CHAT_PHOTO_URL_LENGTH;
 }
 
 /** Photos read back from session storage, keeping only well-formed image parts. */

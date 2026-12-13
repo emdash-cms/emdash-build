@@ -1,7 +1,7 @@
 import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
 import { Stop } from "@phosphor-icons/react/Stop";
 import { Fragment, useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
-import type { useAgentChat } from "@cloudflare/ai-chat/react";
+import type { BuilderChat as Chat } from "../use-builder-chat.js";
 import type { FileUIPart } from "ai";
 import type { InitialGeneration } from "../../shared/initial-generation.js";
 import type { Suggestion } from "../../worker/suggestions.js";
@@ -40,8 +40,6 @@ import {
 	type ClientRecoveryState,
 } from "../../shared/client-recovery.js";
 import { toasts } from "../toasts.js";
-
-type Chat = ReturnType<typeof useAgentChat>;
 
 const withPhotos = (text: string, photos: FileUIPart[]) =>
 	photos.length ? { text, files: photos } : { text };
@@ -111,7 +109,7 @@ export function ChatPanel({
 	buildDurationMs,
 	suggestions = [],
 	draftStorageKey,
-	onStopGeneration,
+	onAcknowledgeInterruptedChange,
 	loadRecoveryState,
 	loadPreviewThumbnail,
 	onPreviewSite,
@@ -130,7 +128,7 @@ export function ChatPanel({
 	/** Next-step prompts from the agent, shown as pills above the composer. */
 	suggestions?: readonly Suggestion[];
 	draftStorageKey?: string;
-	onStopGeneration?: () => Promise<unknown>;
+	onAcknowledgeInterruptedChange?: () => Promise<void>;
 	loadRecoveryState?: () => Promise<ClientRecoveryState>;
 	loadPreviewThumbnail?: (
 		shotId: string,
@@ -163,6 +161,8 @@ export function ChatPanel({
 	const [initialDraft] = useState(() => readComposerDraft(draftStorageKey));
 	const [input, setInput] = useState(initialDraft.input);
 	const [stopping, setStopping] = useState(false);
+	const [acknowledgingChange, setAcknowledgingChange] = useState(false);
+	const [changeReviewError, setChangeReviewError] = useState<string>();
 	const [queued, setQueued] = useState<string | null>(initialDraft.queued);
 	const [photos, setPhotos] = useState(initialDraft.photos);
 	const [queuedPhotos, setQueuedPhotos] = useState(initialDraft.queuedPhotos);
@@ -394,7 +394,7 @@ export function ChatPanel({
 
 	// Flush a queued message once the current turn finishes.
 	useEffect(() => {
-		if (!composerBusy && queued) {
+		if (!composerBusy && chat.status === "ready" && queued && !onAcknowledgeInterruptedChange) {
 			const text = queued;
 			const files = queuedPhotos;
 			const questionnaireToolCallId =
@@ -415,6 +415,7 @@ export function ChatPanel({
 		queuedQuestionnaireToolCallId,
 		pendingQuestionnaire,
 		chat,
+		onAcknowledgeInterruptedChange,
 	]);
 
 	useEffect(() => {
@@ -445,6 +446,7 @@ export function ChatPanel({
 			questionnaireLockRef.current === questionnaire.toolCallId ||
 			chat.isStreaming ||
 			chat.status !== "ready" ||
+			onAcknowledgeInterruptedChange ||
 			queued
 		) {
 			return;
@@ -466,6 +468,7 @@ export function ChatPanel({
 			questionnaireLockRef.current ||
 			chat.isStreaming ||
 			chat.status !== "ready" ||
+			onAcknowledgeInterruptedChange ||
 			queued
 		) {
 			return;
@@ -494,8 +497,7 @@ export function ChatPanel({
 					? displayedInitialGeneration.id
 					: undefined;
 			try {
-				await chat.stop();
-				await onStopGeneration?.();
+				await chat.stop(generationId);
 				toasts.close(stopToastId);
 			} catch {
 				const reconcileStop = async () => {
@@ -545,7 +547,7 @@ export function ChatPanel({
 
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
-		if (photosPending) return;
+		if (photosPending || onAcknowledgeInterruptedChange) return;
 		const text = input.trim();
 		if (!text) return;
 		const files = photos;
@@ -787,13 +789,44 @@ export function ChatPanel({
 			</div>
 
 			<div className="shrink-0 bg-surface px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+				{onAcknowledgeInterruptedChange ? (
+					<div className="mb-2 flex items-center gap-2 rounded-xl border border-warning/30 bg-warning-light px-3 py-2 text-xs text-warning">
+						<span role="alert">
+							{changeReviewError ??
+								"An interrupted change may have reached your site. Check the site before making more edits."}
+						</span>
+						<button
+							type="button"
+							className="ml-auto shrink-0 rounded-lg px-2 py-1 font-medium ring-1 ring-warning/30 disabled:opacity-50"
+							disabled={acknowledgingChange}
+							onClick={() => {
+								setAcknowledgingChange(true);
+								setChangeReviewError(undefined);
+								void onAcknowledgeInterruptedChange()
+									.catch(() => setChangeReviewError("Could not confirm the review. Try again."))
+									.finally(() => setAcknowledgingChange(false));
+							}}
+						>
+							I’ve reviewed the site
+						</button>
+					</div>
+				) : typeof chat.error === "string" && chat.error ? (
+					<p className="mb-2 px-1 text-xs text-danger" role="alert">
+						{chat.error}
+					</p>
+				) : null}
 				{displayedQuestionnaire ? (
 					<ClarifyingQuestions
 						key={displayedQuestionnaire.toolCallId}
 						toolCallId={displayedQuestionnaire.toolCallId}
 						questions={displayedQuestionnaire.questions}
 						open={questionnaireOpen}
-						disabled={chat.isStreaming || chat.status !== "ready" || Boolean(queued)}
+						disabled={
+							chat.isStreaming ||
+							chat.status !== "ready" ||
+							Boolean(queued) ||
+							Boolean(onAcknowledgeInterruptedChange)
+						}
 						submitting={questionnaireSubmitting}
 						onSubmit={sendQuestionnaireResponse}
 						onDismiss={() => sendQuestionnaireResponse()}
@@ -812,7 +845,7 @@ export function ChatPanel({
 							<button
 								type="button"
 								onClick={retryIncompleteBuild}
-								disabled={Boolean(questionnaireSubmission)}
+								disabled={Boolean(questionnaireSubmission || onAcknowledgeInterruptedChange)}
 								className="ml-auto shrink-0 rounded-xl px-2 py-1 font-medium ring-1 ring-warning/30 hover:bg-warning/10 disabled:opacity-50"
 							>
 								Retry build
@@ -909,7 +942,8 @@ export function ChatPanel({
 									disabled={
 										stopping ||
 										showQueueFeedback ||
-										(showSendAction && (photosPending || !input.trim()))
+										(showSendAction &&
+											(photosPending || !input.trim() || Boolean(onAcknowledgeInterruptedChange)))
 									}
 									className={`flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,scale] duration-150 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${showQueueFeedback ? "cursor-default bg-accent-light text-accent-text" : showSendAction ? "bg-text-primary text-surface-raised hover:opacity-90 disabled:cursor-not-allowed disabled:bg-border disabled:text-text-tertiary disabled:active:scale-100" : "border border-danger/30 bg-danger-light text-danger hover:bg-danger/10"}`}
 									aria-label={actionLabel}

@@ -54,6 +54,16 @@ const TOOL_LABELS: Record<string, ToolLabels> = {
 		complete: "Created content model",
 		error: "Content model failed",
 	},
+	plan_site_schema: {
+		active: "Planning CMS structure",
+		complete: "Planned CMS structure",
+		error: "CMS structure planning failed",
+	},
+	review_site_preview: {
+		active: "Reviewing the preview",
+		complete: "Reviewed the preview",
+		error: "Preview review failed",
+	},
 	view_preview: {
 		active: "Reviewing the preview",
 		complete: "Reviewed the preview",

@@ -1,3 +1,4 @@
+import { sendTurn, settled } from "./builder-turn.js";
 import {
 	applyD1Migrations,
 	env,
@@ -76,13 +77,15 @@ describe("guest project claiming", () => {
 		const overflow = testEnv.BuilderAgent.getByName("00000000-0000-4000-8000-999999999999");
 		await overflow.initializeOwnership(guestKey);
 		await runInDurableObject(overflow, async (instance) => {
-			instance.messages = [
-				{ id: "user-overflow", role: "user", parts: [{ type: "text", text: "One more site" }] },
-			];
-			const response = await instance.onChatMessage(async () => {}, {
-				requestId: "guest-quota-overflow",
+			await sendTurn(instance, guestKey, {
+				id: "user-overflow",
+				role: "user",
+				parts: [{ type: "text", text: "One more site" }],
 			});
-			expect(await response.text()).toContain("Guest project limit reached");
+			await settled(instance);
+			expect((await instance.getClientRecoveryState()).error).toContain(
+				"Guest project limit reached",
+			);
 			expect(await instance.claimOwnership(guestKey, "account:owner")).toBe("claimed");
 		});
 		expect(await testEnv.ProjectCatalog.getByName(guestKey).listProjects()).toHaveLength(10);
@@ -191,44 +194,6 @@ describe("guest project claiming", () => {
 		).toBe("account");
 	});
 
-	it("finishes durable chat activity when an automatic questionnaire turn is gated", async () => {
-		const guestKey = "questionnaire-guest";
-		const agent = testEnv.BuilderAgent.getByName("44444444-4444-4444-8444-444444444444");
-		await agent.initializeOwnership(guestKey);
-
-		await runInDurableObject(agent, async (instance) => {
-			instance.setState({ ...instance.state, siteReady: true, status: "" });
-			const lifecycle = instance as unknown as {
-				provisionPromise: Promise<{ ready: boolean }> | null;
-			};
-			lifecycle.provisionPromise = Promise.resolve({ ready: true });
-			instance.messages = [
-				{
-					id: "assistant-questions",
-					role: "assistant",
-					parts: [
-						{
-							type: "tool-ask_questions",
-							toolCallId: "ask-1",
-							state: "output-available",
-							input: {
-								questions: [{ question: "Which tone?", options: ["Editorial", "Playful"] }],
-							},
-							output: { ok: true },
-						},
-					],
-				},
-			];
-
-			const response = await instance.onChatMessage(async () => {}, {
-				requestId: "questionnaire-auto-turn",
-			});
-			expect(response.body).toBeNull();
-			expect(lifecycle.provisionPromise).toBeNull();
-			expect(await instance.claimOwnership(guestKey, "account:owner")).toBe("claimed");
-		});
-	});
-
 	it("treats interrupted top-level activity as busy after eviction", async () => {
 		const guestKey = "uncertain-guest";
 		const agent = testEnv.BuilderAgent.getByName("22222222-2222-4222-8222-222222222222");
@@ -243,6 +208,9 @@ describe("guest project claiming", () => {
 
 		expect(await agent.claimOwnership(guestKey, "account:owner")).toBe("busy");
 		expect(await agent.authorizeProject(guestKey)).toBe(true);
+		expect(await agent.acknowledgeInterruptedChange("not this task")).toBe(false);
+		expect(await agent.acknowledgeInterruptedChange("previous session")).toBe(true);
+		expect(await agent.claimOwnership(guestKey, "account:owner")).toBe("claimed");
 	});
 
 	it("releases activity that nothing resumes once the object restarts", async () => {
@@ -258,43 +226,6 @@ describe("guest project claiming", () => {
 		await evictDurableObject(agent);
 
 		expect(await agent.claimOwnership(guestKey, "account:owner")).toBe("claimed");
-	});
-
-	it("releases an interrupted chat turn once recovery settles it", async () => {
-		const guestKey = "settled-chat-guest";
-		const skipped = testEnv.BuilderAgent.getByName("22222222-2222-4222-8222-000000000002");
-		const superseded = testEnv.BuilderAgent.getByName("22222222-2222-4222-8222-000000000003");
-		for (const agent of [skipped, superseded]) {
-			await agent.initializeOwnership(guestKey);
-			await runInDurableObject(agent, (instance) => {
-				const activity = instance as unknown as {
-					beginOwnerActivity(id: string, kind: string): void;
-				};
-				activity.beginOwnerActivity("chat:interrupted", "chat");
-			});
-			await evictDurableObject(agent);
-		}
-
-		await runInDurableObject(skipped, async (instance) => {
-			const recovery = instance as unknown as {
-				onChatRecovery(ctx: object): Promise<unknown>;
-			};
-			// The reply had finished; eviction hit the post-turn backup.
-			await recovery.onChatRecovery({
-				requestId: "interrupted",
-				recoveryData: { chatTurnFinished: true },
-				partialParts: [],
-				messages: [],
-			});
-		});
-		expect(await skipped.claimOwnership(guestKey, "account:owner")).toBe("claimed");
-
-		await runInDurableObject(superseded, async (instance) => {
-			instance.setState({ ...instance.state, siteReady: true, buildStarted: true, status: "" });
-			// The next turn runs alone, so any other chat activity is left over.
-			await instance.onChatMessage(async () => {}, { requestId: "next-turn" });
-		});
-		expect(await superseded.claimOwnership(guestKey, "account:owner")).toBe("claimed");
 	});
 
 	it("clears progress left in state by an evicted instance", async () => {

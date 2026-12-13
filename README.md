@@ -38,7 +38,7 @@ The generated site remains useful after the first build. Editors can update cont
 
 ## Project architecture
 
-Each project receives a Cloudflare Sandbox with a prepared EmDash, Astro, and Tailwind project. A `BuilderAgent` Durable Object owns the conversation and model-and-tool loop. The agent creates the schema and content through EmDash MCP tools, writes the public frontend in the Sandbox, and validates the rendered site before completing a turn.
+Each project receives a Cloudflare Sandbox with a prepared EmDash, Astro, and Tailwind project. Each project has one `BuilderAgent` Durable Object. It runs [Pi Durable](https://developers.cloudflare.com/agents/harnesses/pi/) through the Cloudflare Agents SDK. The agent creates the schema and content through EmDash MCP tools, writes the public frontend in the Sandbox, and validates the rendered site before completing a turn.
 
 Cloudflare Artifacts stores the project as Git history. If the Sandbox sleeps, EmDash Build restores the source and local CMS state into a new container and restarts the preview.
 
@@ -46,7 +46,9 @@ Cloudflare Artifacts stores the project as Git history. If the Sandbox sleeps, E
 flowchart LR
     U[User] <--> B[Builder chat and preview]
     B <--> A[BuilderAgent Durable Object]
-    A <--> M[Model through AI Gateway]
+    A <--> H[Pi Durable]
+    H <--> M[Model through AI Gateway]
+    H <--> C[Read-only specialists]
     A <--> S[Cloudflare Sandbox]
     S --> E[EmDash and Astro project]
     E --> P[Private live preview]
@@ -54,6 +56,10 @@ flowchart LR
 ```
 
 ## Agent workflow
+
+The root builder can ask a schema planner and a preview reviewer for advice during the first build. The planner receives the brief and the reviewer receives a screenshot. Only the root can modify the site. Follow-up edits run without specialists.
+
+If a connection drops, reopening the project restores the chat and active operation. When the builder cannot confirm whether a change took effect, check the site before resuming edits. A failed save has its own retry action.
 
 1. **Understand**: Read the brief and ask structured questions when a material decision is missing.
 2. **Model**: Decide which content belongs in collections and which narrative pages need structured blocks.
@@ -129,6 +135,7 @@ Public publishing is server-owned and disabled by default. Generated projects do
 | Path                           | Purpose                                                                             |
 | ------------------------------ | ----------------------------------------------------------------------------------- |
 | `src/worker`                   | Worker routes, `BuilderAgent`, prompts, tools, persistence, and publishing controls |
+| `src/worker/builder`           | Pi lifecycle, tools and write receipts, specialist agents, and chat history         |
 | `src/client`                   | React Builder interface, chat, activity, and live preview                           |
 | `prototype/builder-cloudflare` | Prepared blank EmDash and Astro scaffold used for new projects                      |
 | `migrations`                   | Authentication and provider-control database migrations                             |

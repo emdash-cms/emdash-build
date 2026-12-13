@@ -7,7 +7,7 @@
  * up in agent.ts.
  */
 
-import { tool, type JSONValue, type ToolSet } from "ai";
+import { tool, type JSONValue } from "ai";
 import { z } from "zod";
 import {
 	BuildConvergence,
@@ -897,30 +897,6 @@ type BatchFileMutationResult =
 	| { success: false; changed: boolean; error: string };
 
 /**
- * The tools, each telling the model about a restore it has not heard of
- * before running. Container calls report one themselves, but CMS, media and
- * script calls never reach the container, so a turn of only those would not.
- */
-export function reportingRestores<T extends ToolSet>(tools: T, unreported: () => boolean): T {
-	return Object.fromEntries(
-		Object.entries(tools).map(([name, definition]) => {
-			const execute = definition.execute;
-			if (!execute) return [name, definition];
-			return [
-				name,
-				{
-					...definition,
-					execute: async (...args: Parameters<typeof execute>) => {
-						if (unreported()) throw new Error(RESTORED);
-						return await execute(...args);
-					},
-				},
-			];
-		}),
-	) as T;
-}
-
-/**
  * Wait for the dev server to be responsive after a file change. Best-effort:
  * never throws, so it only gates the preview reload and never fails the edit
  * that triggered it. HMR is a brief blip, but an astro.config change triggers a
@@ -997,7 +973,7 @@ export function typeDeclarationsForModel(declarations: string): {
 }
 
 export async function refreshLiveTypes(
-	sandbox: SandboxOps,
+	sandbox: Pick<SandboxOps, "fetchPort" | "exec" | "writeFile">,
 	abortSignal?: AbortSignal,
 ): Promise<{
 	success: boolean;

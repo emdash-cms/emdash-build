@@ -6,12 +6,12 @@ A chat-based site builder where users describe the site they want and an AI agen
 
 New projects use the local `prototype/builder-cloudflare` scaffold. It provides EmDash, Astro, Tailwind 4, and source-owned accessible Astro primitives but no content schema or site design; the agent creates those from the brief. Public generated routes must remain Astro/vanilla JavaScript even though React stays configured for the EmDash admin. Existing persisted projects recover their own scaffold from Artifacts and are not replaced.
 
-Read `SPEC.md` for product context. Its blank-builder note and the architecture here describe the current prototype; its designer-template selection, worked examples, and tool table describe earlier designs.
+If present in the checkout, read `SPEC.md` for product context. Its blank-builder note and the architecture here describe the current prototype; its designer-template selection, worked examples, and tool table describe earlier designs.
 
 ## Stack
 
 - **Worker**: Hono for HTTP, `agents` SDK for the BuilderAgent DO, `@cloudflare/sandbox` for containers
-- **LLM**: Workers AI binding, streaming via the Vercel AI SDK (`ai` package)
+- **LLM**: Pi Durable runs Terra through AI Gateway. Entry drafting uses the AI SDK and suggestions use Workers AI.
 - **Frontend**: React 19 + Tailwind CSS 4 + `@cloudflare/kumo` component library
 - **Build**: Vite + `@cloudflare/vite-plugin` (single build for Worker + SPA)
 - **Test**: Vitest 5 + `@cloudflare/vitest-plugin`
@@ -23,7 +23,8 @@ Read `SPEC.md` for product context. Its blank-builder note and the architecture 
 src/
   worker/           # Worker entrypoint + BuilderAgent DO
     index.ts        # Hono app, sandbox proxy, agent routing
-    agent.ts        # BuilderAgent DO + provisionSite + onChatMessage interview/build phases
+    agent.ts        # BuilderAgent DO, authentication, setup and accepted inputs
+    builder/        # Pi lifecycle, actions, CMS tools, specialists, checkpoints and chat projection
     tools.ts        # Sandbox file/shell/unsplash tools
     prompts.ts      # buildInterviewPrompt + buildBuildPrompt (composes markdown sections)
     prompts/        # Prompt prose as markdown files (imported with ?raw)
@@ -47,19 +48,19 @@ src/
 
    The opening brief anchors a durable `initialGeneration` state. Interview, setup, and build assistant messages carry its ID, so the client shows one evolving activity card and an ordered timeline. Verified form submissions keep structured answers alongside model-readable text; freeform replies remain visible in chat. Stop, retry, and recovery retain this identity until a validated first site is ready. Later edits remain separate turns.
 
-4. **Sandbox tools:** `read_file`, `read_files`, `write_file`, `write_files`, `edit_file`, `edit_files`, `exec`, `refresh_types`, `validate_site`, `search_unsplash`, `upload_media`, `view_preview`, and `offer_clone`. CMS operations (schema, content, taxonomy, settings) come from the EmDash MCP server at `/_emdash/api/mcp`, wired in at runtime in `agent.ts` against an allowlist (`ALLOWED_MCP_TOOLS`). `upload_media` does its `fetch`/download and `POST /_emdash/api/media` entirely **in the Worker** (via the public preview URL), so the bearer API token never enters the sandbox where the LLM has shell access. `run_cms_script` runs a short program of those CMS and media calls in a Dynamic Worker (Worker Loader binding `LOADER`, gated by `ENABLE_CMS_SCRIPTS`) with no network or bindings; each call runs the same tool object as a direct call, and the program is one mutation window with one preview refresh and checkpoint.
+4. **Sandbox tools:** `read_file`, `read_files`, `write_file`, `write_files`, `edit_file`, `edit_files`, `exec`, `refresh_types`, `validate_site`, `search_unsplash`, `upload_media`, `view_preview`, and `offer_clone`. CMS operations (schema, content, taxonomy, settings) come from the EmDash MCP server at `/_emdash/api/mcp`, selected by `builder/cms/direct.ts` and classified in `builder/actions.ts`. `upload_media` does its `fetch`/download and `POST /_emdash/api/media` entirely **in the Worker** (via the public preview URL), so the bearer API token never enters the sandbox where the LLM has shell access. `run_cms_script` runs a short program of those CMS and media calls in a Dynamic Worker (Worker Loader binding `LOADER`, gated by `ENABLE_CMS_SCRIPTS`) with no network or bindings; each call runs the same tool object as a direct call, and the program is one mutation window with one preview refresh and checkpoint.
 
    Builder-managed files (`src/worker.ts`, `src/live.config.ts`, `wrangler.jsonc`, `.dev.vars`, `AGENTS.md`) are refused by `write_file`/`edit_file` (`.dev.vars*` also by `read_file`/`read_files`), and `exec` runs inside `guardProtectedFiles`, which restores any it changed. The guard catches mistakes, not a determined model, so the scaffold guidance that enters the system prompt is pinned in the agent's SQLite rather than re-read from the sandbox.
 
    The model has no deployment tool. User-initiated static WfP publishing remains behind the server-owned `ENABLE_PUBLIC_PUBLISHING` release flag and account/project authorization.
 
-5. **State and secrets.** Non-sensitive session state (`siteReady`, `previewUrl`, `provisionError`, `persistenceError`) lives in the agent's durable `this.state` (persisted across DO eviction and broadcast to clients for UI; `validateStateChange` rejects client-sent state, so only the server writes it). The API token is a secret/server-only, persisted separately in the agent's SQLite (`this.sql`, `builder_secrets` table, key `apiToken`) and never broadcast. `chatRecovery = true` resumes a turn interrupted by eviction; `waitForMcpConnections` blocks the turn until MCP (auto-restored from SQLite after hibernation) is connected, so CMS tools are present on turn 1 and after eviction.
+5. **State and secrets.** Non-sensitive session state (`siteReady`, `previewUrl`, `provisionError`, `persistenceError`) lives in the agent's durable `this.state` (persisted across DO eviction and broadcast to clients for UI; `validateStateChange` rejects client-sent state, so only the server writes it). The API token is a secret/server-only, persisted separately in the agent's SQLite (`this.sql`, `builder_secrets` table, key `apiToken`) and never broadcast. Cloudflare's `PiHarness` resumes model requests and child tasks. The builder restores the workspace and reconnects MCP before releasing site tools. The builder keeps the API token out of the transcript and specialist evidence.
 
 6. **Sessions persist across sandbox sleep (via Artifacts/git).** A session lives at `/s/<uuid>`; the client mints the id in memory and only writes it to the URL on the first prompt, keeping `/` clean. The uuid is the DO name, the sandbox id, and the session's **Artifacts repo name** (`ARTIFACTS` binding, namespace `emdash-build`). Sandbox disk is ephemeral (gone when the idle container stops), so `backupSite` commits `SITE_PATH` and `git push`es it to the session's Artifacts repo after initial provisioning, after each successful mutating tool, and after each completed turn. The template `.gitignore` excludes `node_modules`/`dist`/`.astro` (reinstalled/rebuilt on restore) but **not** `.wrangler`, so the EmDash D1 + R2 local state (content + media) rides along. Opening an existing sidebar project calls `resumePreview` immediately: warm → reuse the stable preview URL; site dir gone → `git clone` the repo + restore dependencies + restart. An established site with no usable snapshot fails closed and is never replaced by a clean template. The Worker only mints short-lived, repo-scoped git tokens (`repo.createToken`); commit/push/clone run in the sandbox via `http.extraHeader` (token kept out of the remote URL and never echoed). This replaced the R2 `createBackup`/`restoreBackup` path, whose container-side exclude-file step failed on our custom image.
 
 7. **The blank prototype replaces the visual quality floor with an authoring contract.** The agent designs schema, Astro components, routes, and Tailwind styling from scratch, using source-owned accessible primitives and repeated screenshot QA.
 
-8. **`AIChatAgent` is in `@cloudflare/ai-chat`**, not in the `agents` package. The client hook `useAgentChat` is in `@cloudflare/ai-chat/react`.
+8. **Pi owns execution.** The Agents SDK `Sessions` store holds the display history. `builder/history.ts` seeds the Pi root with compatible saved messages before its first use. `builder/projection.ts` maps root events to stable UI messages for `src/client/use-builder-chat.ts`. Specialists see a bounded brief or preview, have no site tools, and return advisory results for the same revision.
 
 9. **Sandbox proxy must be first.** In the Worker fetch handler, `routePreviewRequest(request, env)` must be called before any other routing. It sends preview hosts (`<port>-<project uuid>-<token>.<PREVIEW_HOSTNAME>`, or `.localhost` locally) to the project's Sandbox, which checks the token; other hosts never wake a Sandbox. It refuses the site's dev-only routes (`site-dev-routes.ts`: setup dev-bypass and dev-reset, the maintenance sweep, the scheduled-publish count): any path that begins with one once decoded and normalized, which covers the `.html` and `/index.html` forms Astro's dev server also routes there. The site's worker refuses them too. WebSocket upgrade responses must be returned unchanged; reconstructing the response drops the socket and breaks Vite HMR. The generated Astro config points HMR at the public preview host, never container-local `localhost:4321`.
 
@@ -71,31 +72,15 @@ src/
 
 ## Bootstrap Flow
 
-`BuilderAgent.onChatMessage` runs a two-phase flow on a new session:
+`BuilderAgent` checks the owner and records each accepted input once in the project's SQLite database. The project queue handles setup and saving around each Pi operation. Retries reuse the same operation ID.
 
-**Turn 1 (interview phase).** The user's first message arrives. The agent:
+The opening brief starts setup and the interview together. The only interview tool is `ask_questions`. A successful questionnaire ends that Pi operation so the next message can answer or skip it. Without a questionnaire the same input starts the build as soon as setup finishes.
 
-1. Kicks off `provisionSite(hostname)` from the prepared blank scaffold as a background promise stored on `this.provisionPromise` (not awaited).
-2. Streams the domain-neutral interview from `buildInterviewPrompt()` with no tools. The model asks only questions that materially affect the site's content model or direction.
+Setup extracts `/home/user/.prepared/builder-cloudflare.tgz` into `/home/user/site`, starts Astro on port 4321, runs the development setup endpoint, and connects the EmDash MCP server. The agent pins the scaffold guidance in SQLite before composing the build prompt.
 
-`provisionSite` does the heavy lifting in parallel:
+The root can request a schema proposal or a preview review during the initial build. Independent reads can run together. Writes run in order. A lost write response requires reconciliation or owner review before another mutation. Stop cancels Pi and its children and waits for accepted changes before a new turn can start.
 
-- Extract `/home/user/.prepared/builder-cloudflare.tgz` into `/home/user/site`
-- Write `src/middleware.ts` to strip `X-Frame-Options` / CSP for iframe embedding
-- Take a container slot (`ensureRunning`), waiting in the queue when every slot is in use
-- Authorize the stable port-4321 preview URL, pass it to the Astro process for Vite HMR, and mirror it in `.dev.vars` for the runtime
-- `pnpm dev --host 0.0.0.0`, wait for port 4321
-- `curl '/_emdash/api/setup/dev-bypass?token=1'` — migrations + dev admin + template seed, returns a full-scope PAT at `data.token` in one call
-- `addMcpServer("emdash", mcpUrl, { transport: { headers: { Authorization: ... } } })`
-
-**Build phase.** When the user replies or provisioning finishes without pending questions, the agent:
-
-1. Awaits the in-flight `provisionPromise` (usually already resolved). If it's still pending, the turn blocks here until provisioning is done.
-2. Loads the blank scaffold's `AGENTS.md` via `loadTemplateGuidance()` (pinned in SQLite on first read, so later sandbox edits cannot change the prompt).
-3. Builds the system prompt with `buildBuildPrompt({ templateGuidance })` from `prompts/build-blank.md` plus the scaffold-specific section.
-4. Runs `streamText` with the full tool set (sandbox tools + MCP tools).
-
-Provisioning and the build's auto-start run outside any chat turn, so chat recovery does not resume them. After a deploy or an eviction, the next agent instance resumes them in `onStart` (`resumeInterruptedSetup`) unless the first generation was stopped or failed. That instance starts when a client connects or, for a site still preparing, when its build-activity alarm (`renewBuildActivity`) fires.
+To finish a changed site, the root must validate it and receive a screenshot of the same revision in a request with tools disabled. The final save has a separate retry path. After eviction, `onStart` resumes the durable input at its recorded phase. An input already saving cannot run the model again.
 
 Opening an existing session calls `resumePreview` without waiting for another message. Follow-up messages also call `recoverSite`: it reuses the warm sandbox, or starts a container and `git clone`s the session's Artifacts repo and restarts the dev server if the idle container was stopped. Recovery never re-scaffolds an established project; missing or failed persistence is surfaced to the user instead.
 

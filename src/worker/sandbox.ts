@@ -609,6 +609,12 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 		return this.runtime().closeTunnel(port);
 	}
 
+	/** Include CMS maintenance that may not have reached the preview alarm yet. */
+	async getAuthoringRevision(): Promise<string> {
+		const count = await this.readScheduledPublishes();
+		return JSON.stringify([this.previews.getPreviewGeneration(), count?.boot, count?.published]);
+	}
+
 	getPreviewGeneration(): number {
 		return this.previews.getPreviewGeneration();
 	}

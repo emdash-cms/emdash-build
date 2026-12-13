@@ -1,457 +1,435 @@
-import { env, reset, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatResponseResult } from "@cloudflare/ai-chat";
-import { MockLanguageModelV3 } from "ai/test";
+import {
+	abortAllDurableObjects,
+	env,
+	reset,
+	runInDurableObject,
+	evictDurableObject,
+} from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent } from "../src/worker/agent.js";
-import { BuildConvergence } from "../src/worker/build-convergence.js";
-import { shouldSkipSiteReadyTurn } from "../src/worker/turn-gate.js";
-import { TurnMetrics } from "../src/worker/turn-metrics.js";
+import {
+	formatQuestionnaireResponse,
+	findPendingQuestionnaire,
+} from "../src/shared/questionnaire.js";
+import { sendTurn, settled } from "./builder-turn.js";
 
 const testEnv = env as typeof env & { BuilderAgent: DurableObjectNamespace<BuilderAgent> };
+const project = "11111111-1111-4111-8111-000000000008";
+const guest = "builder-owner";
+const brief = {
+	id: "opening",
+	role: "user" as const,
+	parts: [{ type: "text" as const, text: "A bakery site in Edinburgh" }],
+};
+const question = {
+	name: "ask_questions",
+	args: {
+		questions: [{ question: "Which tone?", options: [{ label: "Warm" }, { label: "Playful" }] }],
+	},
+};
 
-describe("initial generation stop", () => {
-	beforeEach(async () => {
-		await reset();
-	});
-
-	it("stops only the matching unfinished generation and persists across DO access", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000008");
-		await runInDurableObject(agent, async (instance) => {
-			// Started first, so the transcript it loads does not replace the one set here.
-			await instance.lifecycle.start();
-			instance.messages = [
-				{ id: "opening-brief", role: "user", parts: [{ type: "text", text: "Build a bakery" }] },
-			];
-			instance.setState({
-				siteReady: false,
-				initialGeneration: { id: "opening-brief", status: "preparing" },
-			});
-			expect(await instance.stopInitialGeneration("other-brief")).toBe(false);
-			expect(instance.state.initialGeneration?.status).toBe("preparing");
-			expect(await instance.stopInitialGeneration("opening-brief")).toBe(true);
+type Reply = string | { name: string; args: object } | ((signal: AbortSignal) => Promise<Response>);
+function gateway(...replies: Reply[]) {
+	const bodies: {
+		model: string;
+		tools: { name: string }[];
+		input: unknown[];
+		store: boolean;
+		tool_choice: unknown;
+	}[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+		const request = new Request(input, init);
+		if (!request.url.endsWith("/accounts/fixture/ai/v1/responses"))
+			throw new Error("Unexpected provider");
+		const body = await request.json<(typeof bodies)[number]>();
+		bodies.push(body);
+		const i = bodies.length;
+		const reply = replies.shift();
+		if (typeof reply === "function") return reply(request.signal);
+		if (!reply) return new Response("No scripted reply", { status: 400 });
+		const item =
+			typeof reply === "string"
+				? {
+						type: "message",
+						role: "assistant",
+						id: "msg_" + i,
+						status: "completed",
+						content: [{ type: "output_text", text: reply }],
+					}
+				: {
+						type: "function_call",
+						id: "fc_" + i,
+						call_id: "call_" + i,
+						arguments: JSON.stringify(reply.args),
+						name: reply.name,
+						status: "completed",
+					};
+		const response = {
+			id: "resp_" + i,
+			model: body.model,
+			output: [item],
+			status: "completed",
+			usage: { input_tokens: 9, output_tokens: 2, total_tokens: 11 },
+		};
+		const events = [
+			{ type: "response.created", response: { ...response, status: "in_progress", output: [] } },
+			{ type: "response.output_item.done", output_index: 0, item },
+			{ type: "response.completed", response },
+		];
+		return new Response(events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join(""), {
+			headers: { "Content-Type": "text/event-stream" },
 		});
-		await runInDurableObject(agent, async (instance) => {
-			expect(instance.state.initialGeneration).toEqual({
-				id: "opening-brief",
-				status: "stopped",
-				terminalMessageId: "opening-brief",
-			});
-		});
 	});
+	return bodies;
+}
 
-	it.each([
-		{ kind: "interview" as const, status: "preparing" },
-		{ kind: "holding" as const, status: "preparing" },
-		{ kind: "initial-build" as const, status: "failed" },
-	])(
-		"leaves the first generation $status after a(n) $kind reply errors",
-		async ({ kind, status }) => {
-			const id = {
-				interview: "000000000031",
-				holding: "000000000033",
-				"initial-build": "000000000032",
-			}[kind];
-			const agent = testEnv.BuilderAgent.getByName(`11111111-1111-4111-8111-${id}`);
-			const after = await runInDurableObject(agent, async (instance) => {
-				await instance.lifecycle.start();
-				instance.setState({
-					...instance.state,
-					siteReady: kind === "initial-build",
-					initialGeneration: {
-						id: "opening-brief",
-						status: kind === "initial-build" ? "building" : "preparing",
-					},
-				});
-				const harness = instance as unknown as {
-					activeInitialRequestId?: string;
-					openTurnMetrics: Map<string, TurnMetrics>;
-					onChatResponse(result: ChatResponseResult): Promise<void>;
-				};
-				harness.activeInitialRequestId = "reply-1";
-				harness.openTurnMetrics.set(
-					"reply-1",
-					new TurnMetrics({ turnId: "reply-1", kind, resumed: false, model: "test", stepCap: 1 }),
-				);
-				// The model's call failed: the chat SDK ends the reply with an error.
-				await harness.onChatResponse({
-					requestId: "reply-1",
-					status: "error",
-					continuation: false,
-					message: { id: "reply", role: "assistant", parts: [] },
-				} as ChatResponseResult);
-				return instance.state.initialGeneration?.status;
-			});
-			// Setup still finishes an errored interview's site and starts its build.
-			expect(after).toBe(status);
+function readyWorkspace(agent: BuilderAgent) {
+	Object.assign(agent, {
+		provisionSite: async () => {
+			agent.setState({ ...agent.state, siteReady: true });
+			return { ready: true };
 		},
-	);
-
-	it("waits for provisioning and the active mutation before reporting stopped", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000012");
-		await runInDurableObject(agent, async (instance) => {
-			// Started first, so the transcript it loads does not replace the one set here.
-			await instance.lifecycle.start();
-			instance.messages = [
-				{ id: "opening-brief", role: "user", parts: [{ type: "text", text: "Build a bakery" }] },
-			];
-			instance.setState({
-				siteReady: false,
-				initialGeneration: { id: "opening-brief", status: "preparing" },
-			});
-
-			const controller = new AbortController();
-			let finishProvision!: () => void;
-			const provision = new Promise<{ ready: boolean; stopped: boolean }>((resolve) => {
-				finishProvision = () => resolve({ ready: false, stopped: true });
-			});
-			const convergence = new BuildConvergence();
-			let finishMutation!: () => void;
-			const mutation = convergence.runMutation(
-				() => new Promise<void>((resolve) => (finishMutation = resolve)),
-			);
-			const internals = instance as unknown as {
-				provisionController: AbortController;
-				provisionPromise: typeof provision;
-				activeBuildConvergences: Map<string, BuildConvergence>;
-			};
-			internals.provisionController = controller;
-			internals.provisionPromise = provision;
-			internals.activeBuildConvergences = new Map([["request-a", convergence]]);
-
-			let settled = false;
-			const stop = instance.stopInitialGeneration("opening-brief").then(() => (settled = true));
-			await Promise.resolve();
-			expect(controller.signal.aborted).toBe(true);
-			expect(instance.state.initialGeneration?.status).toBe("stopping");
-			expect(settled).toBe(false);
-
-			finishMutation();
-			finishProvision();
-			await mutation;
-			await stop;
-			expect(instance.state.initialGeneration?.status).toBe("stopped");
-		});
-	});
-
-	it("keeps each response hook scoped to its own build convergence", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000013");
-		await runInDurableObject(agent, async (instance) => {
-			const first = new BuildConvergence();
-			const second = new BuildConvergence();
-			let finishSecond!: () => void;
-			const secondMutation = second.runMutation(
-				() => new Promise<void>((resolve) => (finishSecond = resolve)),
-			);
-			const internals = instance as unknown as {
-				activeBuildConvergences: Map<string, BuildConvergence>;
-				onChatResponse(result: ChatResponseResult): Promise<void>;
-			};
-			internals.activeBuildConvergences = new Map([
-				["request-a", first],
-				["request-b", second],
-			]);
-
-			await internals.onChatResponse({
-				requestId: "request-a",
-				continuation: false,
-				status: "completed",
-				message: { id: "reply-a", role: "assistant", parts: [] },
-			});
-			expect(internals.activeBuildConvergences.has("request-a")).toBe(false);
-			expect(internals.activeBuildConvergences.get("request-b")).toBe(second);
-
-			finishSecond();
-			await secondMutation;
-		});
-	});
-
-	it("holds a queued turn until the active Stop barrier settles", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000014");
-		await agent.initializeOwnership("stop-barrier");
-		await runInDurableObject(agent, async (instance) => {
-			instance.messages = [
-				{ id: "user-b", role: "user", parts: [{ type: "text", text: "Retry" }] },
-			];
-			let releaseStop!: () => void;
-			const barrier = new Promise<void>((resolve) => (releaseStop = resolve));
-			const register = vi.fn(async () => {});
-			const internals = instance as unknown as {
-				stopPromise: Promise<void>;
-				registerProjectForCurrentOwner: typeof register;
-			};
-			internals.stopPromise = barrier;
-			internals.registerProjectForCurrentOwner = register;
-			const controller = new AbortController();
-			controller.abort();
-
-			const turn = instance.onChatMessage(async () => {}, {
-				requestId: "request-b",
-				abortSignal: controller.signal,
-			});
-			await Promise.resolve();
-			expect(register).not.toHaveBeenCalled();
-
-			releaseStop();
-			await turn;
-			expect(register).toHaveBeenCalledOnce();
-		});
-	});
-
-	it("anchors active Stop to its own user message when another tab has sent a newer one", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-00000000000e");
-		await runInDurableObject(agent, async (instance) => {
-			// Started first, so the transcript it loads does not replace the one set here.
-			await instance.lifecycle.start();
-			instance.messages = [
-				{ id: "user-a", role: "user", parts: [{ type: "text", text: "Build a bakery" }] },
-				{ id: "user-b", role: "user", parts: [{ type: "text", text: "Add a menu" }] },
-			];
-			instance.setState({
-				siteReady: true,
-				initialGeneration: { id: "user-a", status: "building" },
-			});
-			const harness = instance as unknown as {
-				activeInitialRequestId?: string;
-				activeInitialUserMessageId?: string;
-			};
-			harness.activeInitialRequestId = "request-a";
-			harness.activeInitialUserMessageId = "user-a";
-			expect(await instance.stopInitialGeneration("user-a")).toBe(true);
-			expect(instance.state.initialGeneration?.terminalMessageId).toBe("user-a");
-			expect(
-				shouldSkipSiteReadyTurn({
-					messages: instance.messages,
-					buildStarted: true,
-					resuming: false,
-					stoppedAtMessageId: "user-a",
+		backupSite: async () => undefined,
+		loadInitialScaffoldContext: async () => undefined,
+		loadTemplateGuidance: async () => undefined,
+		refreshSuggestions: async () => {},
+		capturePreview: async () => ({
+			ok: true,
+			mediaType: "image/png",
+			base64:
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aXcAAAAASUVORK5CYII=",
+		}),
+		getMcpServers: () => ({
+			servers: {},
+			tools: ["schema_list_collections", "schema_get_collection"].map((name) => ({
+				name,
+				serverId: "cms",
+				inputSchema: { type: "object", properties: {} },
+			})),
+		}),
+		sandboxOps: () => ({
+			exec: async () => ({ success: true, exitCode: 0, stdout: "validated", stderr: "" }),
+			fetchPort: async () =>
+				new Response("<!doctype html><html><body><h1>Bonnie Bakes</h1></body></html>", {
+					headers: { "Content-Type": "text/html" },
 				}),
-			).toBe(false);
-		});
+		}),
 	});
-
-	it("does not provision after Stop aborts a turn during registration", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-00000000000d");
-		await agent.initializeOwnership("stopped-during-registration");
-		await runInDurableObject(agent, async (instance) => {
-			instance.messages = [
-				{ id: "user-a", role: "user", parts: [{ type: "text", text: "Build a bakery" }] },
-			];
-			let finishRegistration: (() => void) | undefined;
-			const harness = instance as unknown as {
-				registerProjectForCurrentOwner(): Promise<void>;
-				provisionPromise: Promise<unknown> | null;
-			};
-			harness.registerProjectForCurrentOwner = () =>
-				new Promise((resolve) => {
-					finishRegistration = resolve;
-				});
-			const controller = new AbortController();
-			const turn = instance.onChatMessage(async () => {}, {
-				requestId: "request-a",
-				abortSignal: controller.signal,
-			});
-			controller.abort();
-			finishRegistration?.();
-			await turn;
-			expect(instance.state.initialGeneration).toEqual({
-				id: "user-a",
-				status: "stopped",
-				terminalMessageId: "user-a",
-			});
-			expect(harness.provisionPromise).toBeNull();
-		});
+	Object.assign(agent.mcp, {
+		callTool: async () => ({ content: [{ type: "text", text: '{"items":[]}' }] }),
 	});
+}
 
-	it.each([false, true])(
-		"records unanswered questions after persistence when siteReady=%s",
-		async (siteReady) => {
-			const agent = testEnv.BuilderAgent.getByName(
-				siteReady ? "11111111-1111-4111-8111-00000000000c" : "11111111-1111-4111-8111-00000000000b",
-			);
-			await runInDurableObject(agent, async (instance) => {
-				// Started first, so the transcript it loads does not replace the one set here.
-				await instance.lifecycle.start();
-				const assistant: ChatResponseResult["message"] = {
-					id: "interview",
-					role: "assistant",
-					parts: [
-						{
-							type: "tool-ask_questions",
-							toolCallId: "questions-1",
-							state: "output-available",
-							input: {
-								questions: [{ question: "Which audience?", options: ["Readers", "Teams"] }],
-							},
-							output: { ok: true },
-						},
-					],
-				};
-				instance.messages = [
-					{ id: "opening-brief", role: "user", parts: [{ type: "text", text: "A journal" }] },
-					assistant,
-				];
-				instance.setState({
-					siteReady,
-					initialGeneration: { id: "opening-brief", status: "preparing" },
-				});
-				const harness = instance as unknown as {
-					activeInitialRequestId?: string;
-					onChatResponse(result: ChatResponseResult): Promise<void>;
-				};
-				harness.activeInitialRequestId = "interview-request";
-				await harness.onChatResponse({
-					message: assistant,
-					requestId: "interview-request",
-					continuation: false,
-					status: "completed",
-				});
-				expect(instance.state.initialGeneration).toEqual({
-					id: "opening-brief",
-					status: "awaiting_answers",
-				});
-				instance.setState({
-					...instance.state,
-					initialGeneration: {
-						id: "opening-brief",
-						status: "stopped",
-						terminalMessageId: "opening-brief",
-					},
-				});
-				harness.activeInitialRequestId = "interview-request-2";
-				await harness.onChatResponse({
-					message: assistant,
-					requestId: "interview-request-2",
-					continuation: false,
-					status: "completed",
-				});
-				expect(instance.state.initialGeneration?.status).toBe("stopped");
-			});
-		},
-	);
-
-	it("attributes a failed turn to its own request rather than a newer queued message", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-00000000000f");
-		await runInDurableObject(agent, async (instance) => {
-			instance.messages = [
-				{ id: "user-a", role: "user", parts: [{ type: "text", text: "Build" }] },
-				{ id: "user-b", role: "user", parts: [{ type: "text", text: "Try again" }] },
-			];
-			instance.setState({
-				siteReady: true,
-				initialGeneration: { id: "user-a", status: "building" },
-			});
-			const harness = instance as unknown as {
-				activeInitialRequestId: string;
-				activeInitialUserMessageId: string;
-				onChatResponse(result: ChatResponseResult): Promise<void>;
-			};
-			harness.activeInitialRequestId = "request-a";
-			harness.activeInitialUserMessageId = "user-a";
-			await harness.onChatResponse({
-				requestId: "request-a",
-				continuation: false,
-				status: "error",
-				message: { id: "failed", role: "assistant", parts: [] },
-				error: "Failed",
-			});
-			expect(instance.state.initialGeneration?.terminalMessageId).toBe("user-a");
-		});
-	});
-});
-
-describe("a first build aborted mid-stream", () => {
+describe("Pi builder on workerd", () => {
 	beforeEach(async () => {
 		await reset();
 	});
-
-	const usage = {
-		inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
-		outputTokens: { total: 1, text: 1, reasoning: 0 },
-	};
-
-	/** A step that calls a tool, so the build goes on to a second step. */
-	const toolStep = () =>
-		new ReadableStream({
-			start(controller) {
-				controller.enqueue({ type: "stream-start", warnings: [] });
-				controller.enqueue({
-					type: "tool-call",
-					toolCallId: "call-1",
-					toolName: "no_such_tool",
-					input: "{}",
-				});
-				controller.enqueue({
-					type: "finish",
-					finishReason: { unified: "tool-calls", raw: "tool_calls" },
-					usage,
-				});
-				controller.close();
-			},
-		});
-
-	/** A step whose tool input pads itself with whitespace and never ends. */
-	const runawayStep = () =>
-		new ReadableStream({
-			start(controller) {
-				controller.enqueue({ type: "stream-start", warnings: [] });
-				controller.enqueue({ type: "tool-input-start", id: "call-2", toolName: "write_file" });
-				controller.enqueue({
-					type: "tool-input-delta",
-					id: "call-2",
-					delta: `{${" ".repeat(5_000)}`,
-				});
-			},
-		});
-
-	it("fails, saves and clears a first build the runaway guard stops after a finished step", async () => {
-		const id = "11111111-1111-4111-8111-0000000000f4";
-		const agent = testEnv.BuilderAgent.getByName(id);
-		await agent.initializeOwnership(`guest-${id}`);
-		const outcome = await runInDurableObject(agent, async (instance) => {
-			await instance.persistMessages([
-				{ id: "brief", role: "user", parts: [{ type: "text", text: "Build a bakery site" }] },
-			]);
-			instance.setState({
-				...instance.state,
-				siteReady: true,
-				buildStarted: true,
-				initialBuildInFlight: true,
-				initialGeneration: { id: "brief", status: "building" },
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+	it("parks one questionnaire, preserves it across restart and accepts the opening message only once", async () => {
+		const photo = "data:image/png;base64," + "AQID".repeat(299_994);
+		const opening = {
+			...brief,
+			parts: [...brief.parts, { type: "file" as const, url: photo, mediaType: "image/png" }],
+		};
+		const bodies = gateway(question);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			expect(await sendTurn(agent, guest, opening)).toEqual({
+				type: "builder_chat_ack",
+				id: "opening",
 			});
-			const harness = instance as unknown as {
-				backupSite(): Promise<string | undefined>;
-				createTurnModel(): unknown;
-				getMcpServers(): unknown;
-				loadTemplateGuidance(): Promise<string | undefined>;
-				provisionSite(): Promise<{ ready: boolean }>;
-			};
-			harness.provisionSite = async () => ({ ready: true });
-			(
-				instance.mcp as { waitForConnections(options?: unknown): Promise<void> }
-			).waitForConnections = async () => {};
-			harness.getMcpServers = () => ({ prompts: [], resources: [], servers: {}, tools: [] });
-			harness.loadTemplateGuidance = async () => undefined;
-			let backups = 0;
-			harness.backupSite = async () => {
-				backups += 1;
-				return undefined;
-			};
-			let steps = 0;
-			harness.createTurnModel = () =>
-				new MockLanguageModelV3({
-					doStream: async () => ({ stream: steps++ === 0 ? toolStep() : runawayStep() }),
-				});
-
-			const reply = await instance.onChatMessage(async () => {}, { requestId: "runaway" });
-			await reply.text();
-			return {
-				steps,
-				status: instance.state.initialGeneration?.status,
-				inFlight: instance.state.initialBuildInFlight,
-				backups,
-			};
+			await settled(agent);
+			expect(bodies).toHaveLength(1);
+			expect(JSON.stringify(bodies[0]?.input)).toContain(photo);
+			expect(bodies[0]).toMatchObject({
+				model: "openai/gpt-6.1-terra",
+				store: false,
+				tools: [{ name: "ask_questions" }],
+			});
+			expect(agent.state.initialGeneration).toMatchObject({
+				id: "opening",
+				status: "awaiting_answers",
+			});
+			expect((await agent.getClientRecoveryState()).turnActive).toBe(false);
 		});
+		await evictDurableObject(stub);
+		await runInDurableObject(stub, async (agent) => {
+			await agent.lifecycle.start();
+			expect(await sendTurn(agent, guest, opening)).toEqual({
+				type: "builder_chat_ack",
+				id: "opening",
+			});
+			await settled(agent);
+			expect(agent.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+			expect(bodies).toHaveLength(1);
+			expect(await agent.stopInitialGeneration("other")).toBe(false);
+			expect(await agent.stopInitialGeneration("opening")).toBe(true);
+			expect(agent.state.initialGeneration?.status).toBe("stopped");
+		});
+	});
 
-		expect(outcome).toEqual({ steps: 2, status: "failed", inFlight: false, backups: 1 });
+	it("checks the site, sends its screenshot once and closes without tools before allowing follow-ups", async () => {
+		const bodies = gateway(
+			"I will start.",
+			{ name: "validate_site", args: {} },
+			"Built the bakery.",
+			"The site is about Bonnie Bakes.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+			expect(agent.state.initialGeneration).toMatchObject({
+				id: "opening",
+				status: "ready",
+				previewShotId: expect.any(String),
+			});
+			expect(bodies).toHaveLength(3);
+			expect(bodies[1]?.tools.map((tool) => tool.name)).toEqual(
+				expect.arrayContaining(["validate_site", "plan_site_schema", "review_site_preview"]),
+			);
+			expect(bodies[2]?.tools).toEqual([]);
+			expect(JSON.stringify(bodies[2]?.input)).toContain("input_image");
+			expect(JSON.stringify(agent.messages)).not.toContain("iVBOR");
+			await sendTurn(agent, guest, {
+				...brief,
+				id: "edit",
+				parts: [{ type: "text", text: "What is this site about?" }],
+			});
+			await settled(agent);
+			expect(bodies).toHaveLength(4);
+			expect(
+				bodies[3]?.tools.some(
+					(t) => t.name === "plan_site_schema" || t.name === "review_site_preview",
+				),
+			).toBe(false);
+			expect(JSON.stringify(bodies[3]?.input)).not.toContain("input_image");
+		});
+	});
+
+	it("uses one verified answer to start the build, isolates a real planner child, and joins its advice", async () => {
+		const bodies = gateway(
+			question,
+			{ name: "plan_site_schema", args: { focus: "Plan the pastry catalogue" } },
+			JSON.stringify({ collections: [], entries: [], notes: ["Show seasonal pastries"] }),
+			{ name: "validate_site", args: {} },
+			"Built the bakery.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			const form = findPendingQuestionnaire(agent.messages)!;
+			const answers = [{ question: "Which tone?", selected: ["Warm"], custom: "" }];
+			const message = {
+				id: "answer",
+				role: "user" as const,
+				parts: [{ type: "text" as const, text: formatQuestionnaireResponse(answers) }],
+				metadata: { questionnaire: { toolCallId: form.toolCallId, answers } },
+			};
+			expect((await sendTurn(agent, guest, message)).error).toBeUndefined();
+			expect((await sendTurn(agent, guest, message)).error).toBeUndefined();
+			await settled(agent);
+			expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+			expect(bodies).toHaveLength(5);
+			expect(bodies[2]?.tools).toEqual([]);
+			expect(JSON.stringify(bodies[2]?.input)).toContain("Warm");
+			expect(JSON.stringify(bodies[3]?.input)).toContain("Show seasonal pastries");
+			expect(agent.messages.filter((m) => m.role === "user").map((m) => m.id)).toEqual([
+				"opening",
+				"answer",
+			]);
+			expect(agent.state.lastTurnMetrics?.subcalls.calls).toBe(1);
+			expect(agent.state.lastTurnMetrics?.modelHttp.requests).toBe(4);
+		});
+	});
+
+	it("never treats an unverified text reply as a completed first site", async () => {
+		const bodies = gateway("Starting.", "Done.", "Still done.", "Done.", "Done.");
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect(bodies).toHaveLength(5);
+			expect(agent.state.initialGeneration?.status).toBe("failed");
+			expect(agent.state.complete).not.toBe(true);
+			expect((await agent.getClientRecoveryState()).error).toMatch(/verified/);
+		});
+	});
+
+	it("does not repeat an accepted write when the Worker disappears before its reply", async () => {
+		const bodies = gateway("I will start.", {
+			name: "write_file",
+			args: { path: "src/pages/index.astro", content: "<h1>Bonnie Bakes</h1>" },
+		});
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		const writes: string[] = [];
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			let accept!: () => void;
+			const started = new Promise<void>((resolve) => {
+				accept = resolve;
+			});
+			Object.assign(agent, {
+				toolSandboxOps: () => ({
+					readFile: async () => ({ success: false }),
+					writeFile: (_path: string, source: string) => {
+						writes.push(source);
+						accept();
+						return new Promise(() => {});
+					},
+				}),
+			});
+			await sendTurn(agent, guest, brief);
+			await started;
+		});
+		await abortAllDurableObjects();
+		const reopened = testEnv.BuilderAgent.getByName(project);
+		await runInDurableObject(reopened, async (agent) => {
+			readyWorkspace(agent);
+			await agent.lifecycle.start();
+			await settled(agent);
+			expect(agent.state.interruptedChange).toBe("write_file");
+			expect(agent.state.complete).not.toBe(true);
+			expect((await sendTurn(agent, guest, { ...brief, id: "retry" })).error).toContain("Review");
+			expect(writes).toEqual(["<h1>Bonnie Bakes</h1>"]);
+			expect(bodies).toHaveLength(2);
+			expect(await agent.acknowledgeInterruptedChange("write_file")).toBe(true);
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	});
+
+	it("continues the same interview after workerd drops the live model stream", async () => {
+		let began!: () => void;
+		const running = new Promise<void>((resolve) => {
+			began = resolve;
+		});
+		const bodies = gateway(() => {
+			began();
+			return new Promise(() => {});
+		}, question);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			await sendTurn(agent, guest, brief);
+			await running;
+		});
+		await abortAllDurableObjects();
+		const reopened = testEnv.BuilderAgent.getByName(project);
+		await runInDurableObject(reopened, async (agent) => {
+			readyWorkspace(agent);
+			await agent.lifecycle.start();
+			await settled(agent);
+			expect(agent.state.initialGeneration).toMatchObject({
+				status: "awaiting_answers",
+				id: brief.id,
+			});
+			expect(bodies).toHaveLength(2);
+			expect(agent.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+			expect(findPendingQuestionnaire(agent.messages)?.questions).toHaveLength(1);
+			expect((await agent.getClientRecoveryState()).turnActive).toBe(false);
+		});
+	}, 12000);
+
+	it("cancels the provider from a second tab and starts the next input on a fresh signal", async () => {
+		let began!: () => void;
+		const running = new Promise<void>((resolve) => {
+			began = resolve;
+		});
+		let cancelled = false;
+		gateway(
+			(signal) =>
+				new Promise((_resolve, reject) => {
+					began();
+					signal.addEventListener(
+						"abort",
+						() => {
+							cancelled = true;
+							reject(signal.reason);
+						},
+						{ once: true },
+					);
+				}),
+			{ name: "validate_site", args: {} },
+			"Here it is.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			await sendTurn(agent, guest, brief);
+			await running;
+			await agent.stopGeneration("opening");
+			expect(cancelled).toBe(true);
+			expect(agent.state.initialGeneration?.status).toBe("stopped");
+			await sendTurn(agent, guest, { ...brief, id: "retry" });
+			await settled(agent);
+			expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+		});
+	});
+
+	it("reports a restored checkout before accepting the next action without creating an uncertain write", async () => {
+		const bodies = gateway(
+			{ name: "write_file", args: { path: "src/pages/index.astro", content: "unverified" } },
+			{ name: "validate_site", args: {} },
+			"The restored site is valid.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			agent["restoreUnreported"] = true;
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect(JSON.stringify(bodies[1]?.input)).toContain("restored from its last checkpoint");
+			expect(JSON.stringify(bodies[2]?.input)).toContain("input_image");
+			expect(agent.state.interruptedChange).toBeUndefined();
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	});
+
+	it("asks an old tab to reload without accepting a hidden change", async () => {
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			const sent: string[] = [];
+			await agent.onMessage(
+				{
+					id: "old",
+					state: { emdashAuth: { kind: "guest", ownerKey: guest } },
+					send: (message: string) => sent.push(message),
+				} as unknown as Parameters<BuilderAgent["onMessage"]>[0],
+				JSON.stringify({
+					type: "cf_agent_use_chat_request",
+					id: "old",
+					init: {
+						method: "POST",
+						body: JSON.stringify({ messages: [brief], trigger: "submit-message" }),
+					},
+				}),
+			);
+			expect(JSON.parse(sent[0]!)).toMatchObject({
+				type: "cf_agent_use_chat_response",
+				id: "old",
+				error: true,
+				done: true,
+			});
+			expect((await agent.getClientRecoveryState()).pendingMessageIds).toEqual([]);
+			expect(agent.messages).toEqual([]);
+		});
 	});
 });

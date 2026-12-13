@@ -1,10 +1,6 @@
-import { type StreamTextOnChunkCallback, type ToolSet, streamText, tool } from "ai";
-import { MockLanguageModelV3 } from "ai/test";
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import {
 	McpToolFailureGuard,
-	ToolInputWhitespaceGuard,
 	adaptMcpToolSchema,
 	batchEntryCreateArgs,
 	mcpToolDescription,
@@ -258,80 +254,6 @@ describe("MCP failure guard", () => {
 		expect(guard.recordFailure("content_get", input, "[NOT_FOUND] submit")).toBe(false);
 		expect(guard.recordFailure("content_get", input, "[NOT_FOUND] submit")).toBe(false);
 		expect(guard.isBlocked("content_get", input)).toBe(false);
-	});
-});
-
-/** A chunk exactly as `streamText` passes it to `onChunk`, not a UI message chunk. */
-type OnChunkPart = Parameters<StreamTextOnChunkCallback<ToolSet>>[0]["chunk"];
-
-describe("tool input whitespace guard", () => {
-	it("aborts a pathological whitespace tail but allows ordinary formatted JSON", () => {
-		const guard = new ToolInputWhitespaceGuard(8);
-		const observe = (chunk: OnChunkPart) => guard.observe(chunk);
-
-		expect(observe({ type: "tool-input-start", id: "call-1", toolName: "menu_set_items" })).toBe(
-			false,
-		);
-		expect(
-			observe({ type: "tool-input-delta", id: "call-1", delta: '{"name": "primary",\n  ' }),
-		).toBe(false);
-		expect(observe({ type: "tool-input-delta", id: "call-1", delta: "      " })).toBe(true);
-
-		observe({ type: "tool-call", toolCallId: "call-1", toolName: "menu_set_items", input: {} });
-		expect(observe({ type: "tool-input-start", id: "call-2", toolName: "menu_set_items" })).toBe(
-			false,
-		);
-		expect(observe({ type: "tool-input-delta", id: "call-2", delta: "    1" })).toBe(false);
-	});
-
-	it("aborts a streamText turn from onChunk when a tool argument never finishes", async () => {
-		const maxDeltas = 1_000;
-		let deltas = 0;
-		let aborts = 0;
-		const guard = new ToolInputWhitespaceGuard();
-		const controller = new AbortController();
-		const result = streamText({
-			model: new MockLanguageModelV3({
-				doStream: async () => ({
-					stream: new ReadableStream({
-						start(stream) {
-							stream.enqueue({ type: "stream-start", warnings: [] });
-							stream.enqueue({
-								type: "tool-input-start",
-								id: "call-1",
-								toolName: "menu_set_items",
-							});
-							stream.enqueue({
-								type: "tool-input-delta",
-								id: "call-1",
-								delta: '{"name": "primary",',
-							});
-						},
-						pull(stream) {
-							if (++deltas > maxDeltas) return stream.close();
-							stream.enqueue({ type: "tool-input-delta", id: "call-1", delta: " ".repeat(64) });
-						},
-					}),
-				}),
-			}),
-			prompt: "Build",
-			tools: { menu_set_items: tool({ inputSchema: z.object({ name: z.string() }) }) },
-			abortSignal: controller.signal,
-			// Same wiring as the build turn in agent.ts.
-			onChunk: ({ chunk }) => {
-				if (guard.observe(chunk)) controller.abort(new Error("runaway tool input"));
-			},
-			onAbort: () => {
-				aborts++;
-			},
-		});
-		const parts: string[] = [];
-		for await (const part of result.fullStream) parts.push(part.type);
-
-		expect(aborts).toBe(1);
-		expect(parts.at(-1)).toBe("abort");
-		// The mock ignores the signal and keeps producing, but the turn stops reading it.
-		expect(parts.filter((type) => type === "tool-input-delta").length).toBeLessThan(maxDeltas);
 	});
 });
 

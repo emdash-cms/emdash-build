@@ -1079,11 +1079,7 @@ describe("initial generation activity", () => {
 		const user = userEvent.setup();
 		const initial = chat([firstMessage, generatedMessage], true);
 		const view = render(
-			<ChatPanel
-				chat={initial}
-				initialGeneration={{ id: "user-1", status: "building" }}
-				onStopGeneration={vi.fn(async () => {})}
-			/>,
+			<ChatPanel chat={initial} initialGeneration={{ id: "user-1", status: "building" }} />,
 		);
 		const input = screen.getByRole("textbox", { name: "Message EmDash" });
 		await user.type(input, "Add a gallery{Enter}");
@@ -1617,31 +1613,17 @@ describe("initial generation activity", () => {
 	it("keeps a real Stop action and retries stopped or failed builds without questions", async () => {
 		const user = userEvent.setup();
 		const conversation = chat([firstMessage]);
-		const onStopGeneration = vi.fn(async () => {});
 		const view = render(
-			<ChatPanel
-				chat={conversation}
-				initialGeneration={{ id: "user-1", status: "preparing" }}
-				onStopGeneration={onStopGeneration}
-			/>,
+			<ChatPanel chat={conversation} initialGeneration={{ id: "user-1", status: "preparing" }} />,
 		);
 		await user.click(screen.getByRole("button", { name: "Stop generating" }));
-		expect(conversation.stop).toHaveBeenCalledTimes(1);
-		expect(onStopGeneration).toHaveBeenCalledTimes(1);
+		expect(conversation.stop).toHaveBeenCalledExactlyOnceWith("user-1");
 		view.rerender(
-			<ChatPanel
-				chat={conversation}
-				initialGeneration={{ id: "user-1", status: "stopping" }}
-				onStopGeneration={onStopGeneration}
-			/>,
+			<ChatPanel chat={conversation} initialGeneration={{ id: "user-1", status: "stopping" }} />,
 		);
 		expect(screen.getByText("Stopping build")).toBeTruthy();
 		view.rerender(
-			<ChatPanel
-				chat={conversation}
-				initialGeneration={{ id: "user-1", status: "stopped" }}
-				onStopGeneration={onStopGeneration}
-			/>,
+			<ChatPanel chat={conversation} initialGeneration={{ id: "user-1", status: "stopped" }} />,
 		);
 		expect(screen.getByText("Build stopped")).toBeTruthy();
 		await user.click(screen.getByRole("button", { name: "Retry build" }));

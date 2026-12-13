@@ -1,7 +1,9 @@
+import { sendTurn, settled } from "./builder-turn.js";
 import { env, evictDurableObject, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent, BuilderState } from "../src/worker/agent.js";
 import { BuildConvergence, mutationKey } from "../src/worker/build-convergence.js";
+import type { CmsClient } from "../src/worker/builder/cms/client.js";
 import {
 	NOT_RUNNING,
 	RESTORED,
@@ -10,6 +12,24 @@ import {
 } from "../src/worker/sandbox-ops.js";
 
 const testEnv = env as typeof env & { BuilderAgent: DurableObjectNamespace<BuilderAgent> };
+
+async function requestCmsContentList(instance: BuilderAgent) {
+	const contentList = {
+		name: "content_list",
+		serverId: "emdash",
+		inputSchema: { type: "object" as const },
+	};
+	const servers = vi.spyOn(instance, "getMcpServers").mockReturnValue({
+		...instance.getMcpServers(),
+		tools: [contentList],
+	});
+	try {
+		const cms = (instance as unknown as { createCmsClient(): CmsClient }).createCmsClient();
+		return await cms.call(cms.find("content_list")!, {});
+	} finally {
+		servers.mockRestore();
+	}
+}
 
 type Harness = {
 	sandboxOps: () => {
@@ -185,31 +205,27 @@ describe("waiting for a sandbox slot", () => {
 			const within = (promise: Promise<unknown>) =>
 				Promise.race([promise, new Promise((resolve) => setTimeout(resolve, 1000, "waiting"))]);
 			// The saved site's recovery waits for a slot until the turn is stopped.
-			Object.assign(instance, {
-				provisionSite: (_hostname: string, signal: AbortSignal) =>
-					new Promise((resolve) =>
-						signal.addEventListener("abort", () => resolve({ ready: false, stopped: true })),
-					),
+			instance.setState({ ...instance.state, siteReady: true, complete: true });
+			let start!: () => void;
+			const started = new Promise<void>((resolve) => {
+				start = resolve;
 			});
-			instance.setState({ ...instance.state, siteReady: true });
-			instance.messages = [
-				{ id: "next", role: "user", parts: [{ type: "text", text: "Add an events page" }] },
-			];
-			// The chat SDK aborts the turn's signal for its request id.
-			const controller = new AbortController();
 			Object.assign(instance, {
-				abortRequest: (requestId: string) => {
-					if (requestId === "follow-up") controller.abort();
+				provisionSite: (_hostname: string, signal: AbortSignal) => {
+					start();
+					return new Promise((resolve) =>
+						signal.addEventListener("abort", () => resolve({ ready: false, stopped: true })),
+					);
 				},
 			});
-			const turn = instance.onChatMessage(async () => {}, {
-				requestId: "follow-up",
-				abortSignal: controller.signal,
+			await sendTurn(instance, guestKey, {
+				id: "next",
+				role: "user",
+				parts: [{ type: "text", text: "Add an events page" }],
 			});
-
-			// A reloaded or second tab has no request of its own to cancel before asking.
+			expect(await within(started)).toBeUndefined();
 			await expect(within(instance.stopGeneration())).resolves.toBe(true);
-			await expect(within(turn)).resolves.toBeInstanceOf(Response);
+			expect((await instance.getClientRecoveryState()).turnActive).toBe(false);
 		});
 	});
 
@@ -263,12 +279,14 @@ describe("waiting for a sandbox slot", () => {
 					error: "Every build slot is still busy. Try again in a few minutes.",
 				}),
 			});
-			instance.setState({ ...instance.state, siteReady: true });
-			instance.messages = [
-				{ id: "next", role: "user", parts: [{ type: "text", text: "Add an events page" }] },
-			];
-			const response = await instance.onChatMessage(async () => {}, { requestId: "follow-up" });
-			return response.text();
+			instance.setState({ ...instance.state, siteReady: true, complete: true });
+			await sendTurn(instance, guestKey, {
+				id: "next",
+				role: "user",
+				parts: [{ type: "text", text: "Add an events page" }],
+			});
+			await settled(instance);
+			return (await instance.getClientRecoveryState()).error;
 		});
 
 		expect(reply).toContain("Every build slot is still busy. Try again in a few minutes.");
@@ -390,7 +408,6 @@ describe("stopping an idle container", () => {
 			const harness = instance as unknown as StopHarness & {
 				sql: <T>(strings: TemplateStringsArray, ...values: unknown[]) => T[];
 				provisionPromise: Promise<unknown> | null;
-				settledProvision: Promise<unknown> | null;
 			};
 			harness.backupSite = async () => undefined;
 			// This instance is still running a turn that started over an hour ago.
@@ -399,13 +416,9 @@ describe("stopping an idle container", () => {
 			await expect(harness.prepareSandboxStop(20 * 60_000)).resolves.toEqual({ busy: true });
 			harness.finishOwnerActivity("chat:long");
 
-			// A provision that finished before the questions were answered.
-			const provision = Promise.resolve({ ready: true });
-			harness.provisionPromise = provision;
-			harness.settledProvision = provision;
 			await expect(harness.prepareSandboxStop(20 * 60_000)).resolves.toEqual({ busy: false });
 			await harness.markSandboxStopped();
-			expect(harness.provisionPromise).toBeNull();
+			expect(instance.state.sandboxPaused).toBe(true);
 		});
 	});
 
@@ -429,7 +442,7 @@ describe("stopping an idle container", () => {
 interface RestoreHarness {
 	doRecoverSite: (hostname: string) => Promise<{ ready: boolean; restored?: boolean }>;
 	recoverSite: (hostname: string) => Promise<{ ready: boolean }>;
-	activeBuildConvergences: Map<string, unknown>;
+	activeBuild?: BuildConvergence;
 	toolSandboxOps: () => {
 		readFile: (path: string) => Promise<{ success: boolean; content: string }>;
 	};
@@ -763,7 +776,7 @@ describe("tool calls that find the container stopped", () => {
 			await expect(read()).resolves.toMatchObject({ success: true });
 
 			// The preview's Resume restored the site while the model was building.
-			harness.activeBuildConvergences.set("request", new BuildConvergence());
+			harness.activeBuild = new BuildConvergence();
 			await harness.recoverSite("localhost:5173");
 			await expect(read()).rejects.toThrow("restored from its last checkpoint");
 			harness.noteToolCallReported(reportedRestore());
@@ -797,7 +810,7 @@ describe("tool calls that find the container stopped", () => {
 			restorableSite(instance, { present: false, installCode: 0 });
 			const harness = instance as unknown as RestoreHarness;
 			const convergence = new BuildConvergence();
-			harness.activeBuildConvergences.set("request", convergence);
+			harness.activeBuild = convergence;
 			const key = mutationKey("write_file", { path: "src/pages/index.astro", content: "x" });
 			const write = vi.fn(async () => ({ success: true }));
 			await convergence.runMutation(write, { key });
@@ -817,7 +830,7 @@ describe("tool calls that find the container stopped", () => {
 		await runInDurableObject(agent, async (instance) => {
 			restorableSite(instance, { present: false, installCode: 0 });
 			const harness = instance as unknown as RestoreHarness;
-			harness.activeBuildConvergences.set("request", new BuildConvergence());
+			harness.activeBuild = new BuildConvergence();
 			await harness.recoverSite("localhost:5173");
 		});
 		// The owner reads the preview a while before the next message.
@@ -831,6 +844,57 @@ describe("tool calls that find the container stopped", () => {
 			);
 		});
 	});
+
+	it.each([false, true])(
+		"reports save loss after eviction and restore only if the upload is unconfirmed (%s)",
+		async (unconfirmed) => {
+			const agent = testEnv.BuilderAgent.getByName("99999999-9999-4999-8999-00000000001a");
+			await runInDurableObject(agent, async (instance) => {
+				instance.setState({ ...instance.state, siteReady: true });
+				let startUpload!: () => void;
+				const uploadStarted = new Promise<void>((resolve) => {
+					startUpload = resolve;
+				});
+				Object.assign(instance, {
+					sandboxOps: () => ({
+						exec: async (command: string) => {
+							if (command.includes("git push")) {
+								startUpload();
+								if (unconfirmed) await new Promise<never>(() => {});
+							}
+							return { success: true, exitCode: 0, stdout: "", stderr: "" };
+						},
+					}),
+					ensureArtifactsRepo: async () => ({
+						remote: "https://artifacts.example/site.git",
+						token: "token",
+					}),
+				});
+				const harness = instance as unknown as {
+					backupSite: () => Promise<string | undefined>;
+					checkpointSite: () => Promise<string | undefined>;
+				};
+				await (unconfirmed ? harness.checkpointSite() : harness.backupSite());
+				await uploadStarted;
+				expect(instance.state.persistenceError).toBeUndefined();
+			});
+			await evictDurableObject(agent);
+
+			await runInDurableObject(agent, async (instance) => {
+				restorableSite(instance, { present: false, installCode: 0 });
+				const harness = instance as unknown as RestoreHarness;
+				await expect(harness.recoverSite("localhost:5173")).resolves.toMatchObject({
+					ready: true,
+				});
+				const read = harness.toolSandboxOps().readFile("/home/user/site/a.astro");
+				if (unconfirmed) {
+					await expect(read).rejects.toThrow("restored from its last checkpoint");
+				} else {
+					await expect(read).resolves.toMatchObject({ content: "restored" });
+				}
+			});
+		},
+	);
 
 	it("never replaces a site whose probe did not answer", async () => {
 		const agent = testEnv.BuilderAgent.getByName("99999999-9999-4999-8999-00000000000e");
@@ -866,7 +930,7 @@ describe("tool calls that find the container stopped", () => {
 		await runInDurableObject(agent, async (instance) => {
 			restorableSite(instance, { present: false, installCode: 1 });
 			const harness = instance as unknown as RestoreHarness;
-			harness.activeBuildConvergences.set("request", new BuildConvergence());
+			harness.activeBuild = new BuildConvergence();
 
 			await expect(harness.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: false });
 			// The container runs on, with the checkpoint's files in place of the model's.
@@ -960,11 +1024,11 @@ describe("tool calls that find the container stopped", () => {
 		await runInDurableObject(agent, async (instance) => {
 			restorableSite(instance, { present: false, installCode: 0 });
 			const harness = instance as unknown as RestoreHarness & { restoreUnreported: boolean };
-			harness.activeBuildConvergences.set("stopped-turn", new BuildConvergence());
+			harness.activeBuild = new BuildConvergence();
 			// Stop ends the turn while its call waits for a slot for the restore.
 			Object.assign(instance, {
 				waitForSandbox: async () => {
-					harness.activeBuildConvergences.clear();
+					harness.activeBuild = undefined;
 					return { ok: true };
 				},
 			});
@@ -984,12 +1048,6 @@ describe("tool calls that find the container stopped", () => {
 				sandboxOps: () => unknown;
 				recoverSite: (hostname: string, reconnect: boolean) => Promise<{ ready: boolean }>;
 				mcp: { callTool: (call: unknown) => Promise<unknown> };
-				callMcpTool: (
-					name: string,
-					serverId: string,
-					inputSchema: unknown,
-					args: Record<string, unknown>,
-				) => Promise<unknown>;
 			};
 			harness.sandboxOps = () => ({
 				exec: async () => Promise.reject(new Error(NOT_RUNNING)),
@@ -1004,9 +1062,7 @@ describe("tool calls that find the container stopped", () => {
 				throw new Error("Error POSTing to endpoint (HTTP 503): Preview paused");
 			};
 
-			await expect(harness.callMcpTool("content_list", "emdash", {}, {})).rejects.toThrow(
-				NOT_RUNNING,
-			);
+			await expect(requestCmsContentList(instance)).rejects.toThrow(NOT_RUNNING);
 			// Each recovery can wait ten minutes and gives the queue place up when it fails.
 			expect(recoverSite).toHaveBeenCalledOnce();
 		});
@@ -1020,12 +1076,6 @@ describe("tool calls that find the container stopped", () => {
 				recoverSite: (hostname: string, reconnect: boolean) => Promise<{ ready: boolean }>;
 				recoveryPromise: Promise<{ ready: boolean; error?: string }> | null;
 				mcp: { callTool: (call: unknown) => Promise<unknown> };
-				callMcpTool: (
-					name: string,
-					serverId: string,
-					inputSchema: unknown,
-					args: Record<string, unknown>,
-				) => Promise<unknown>;
 			};
 			const probe = vi.fn(async () => Promise.reject(new Error(NOT_RUNNING)));
 			harness.sandboxOps = () => ({ exec: probe });
@@ -1040,9 +1090,7 @@ describe("tool calls that find the container stopped", () => {
 				throw new Error("Error POSTing to endpoint (HTTP 503): Preview paused");
 			};
 
-			await expect(harness.callMcpTool("content_list", "emdash", {}, {})).rejects.toThrow(
-				NOT_RUNNING,
-			);
+			await expect(requestCmsContentList(instance)).rejects.toThrow(NOT_RUNNING);
 			expect(recoverSite).toHaveBeenCalledOnce();
 			// The call says only that the container is not running; the console says why.
 			expect(consoleLines.join("\n")).toContain("did not become ready in time");
@@ -1054,7 +1102,7 @@ describe("tool calls that find the container stopped", () => {
 				ready: false,
 				error: "Every build slot is still busy. Try again in a few minutes.",
 			});
-			await expect(harness.callMcpTool("content_list", "emdash", {}, {})).rejects.toThrow(
+			await expect(requestCmsContentList(instance)).rejects.toThrow(
 				/could not be restored.*Every build slot is still busy/,
 			);
 			expect(recoverSite).not.toHaveBeenCalled();
@@ -1068,12 +1116,6 @@ describe("tool calls that find the container stopped", () => {
 			const harness = instance as unknown as {
 				sandboxOps: () => unknown;
 				mcp: { callTool: (call: unknown) => Promise<unknown> };
-				callMcpTool: (
-					name: string,
-					serverId: string,
-					inputSchema: unknown,
-					args: Record<string, unknown>,
-				) => Promise<unknown>;
 			};
 			// The Sandbox object restarts under the first probe, as during a deploy.
 			const probes = [
@@ -1088,7 +1130,7 @@ describe("tool calls that find the container stopped", () => {
 			];
 			harness.mcp.callTool = () => answers.shift()!();
 
-			await expect(harness.callMcpTool("content_list", "emdash", {}, {})).resolves.toMatchObject({
+			await expect(requestCmsContentList(instance)).resolves.toMatchObject({
 				status: "ok",
 			});
 		});
@@ -1102,12 +1144,6 @@ describe("tool calls that find the container stopped", () => {
 				sandboxOps: () => unknown;
 				recoverSite: (hostname: string, reconnect: boolean) => Promise<{ ready: boolean }>;
 				mcp: { callTool: (call: unknown) => Promise<unknown> };
-				callMcpTool: (
-					name: string,
-					serverId: string,
-					inputSchema: unknown,
-					args: Record<string, unknown>,
-				) => Promise<unknown>;
 			};
 			harness.sandboxOps = () => ({
 				exec: async () =>
@@ -1126,7 +1162,7 @@ describe("tool calls that find the container stopped", () => {
 			};
 
 			// A turn of CMS calls alone would otherwise retry for a minute and restore nothing.
-			await expect(harness.callMcpTool("content_list", "emdash", {}, {})).rejects.toThrow(
+			await expect(requestCmsContentList(instance)).rejects.toThrow(
 				"restored from its last checkpoint",
 			);
 			expect(recoverSite).toHaveBeenCalledOnce();

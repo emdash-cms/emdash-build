@@ -26,21 +26,6 @@ export function buildInterviewPrompt(): string {
 	return [interviewHeader, interviewBlank].join("\n\n");
 }
 
-/**
- * System prompt for a follow-up turn during the interview phase -- the user
- * replied (or added more detail) while the site is still provisioning. We must
- * NOT re-ask the interview questions (that reads as a broken loop); just
- * acknowledge the new detail and reassure them building starts automatically
- * once setup finishes.
- */
-export function buildHoldingPrompt(): string {
-	return [
-		"You are setting up an EmDash site. You already asked the user some clarifying questions and the site is still being provisioned in the background.",
-		"The user sent a freeform message while setup continues. If they asked a direct question, answer it briefly in one or two sentences. Otherwise acknowledge the new detail in one short sentence and say it will be included when building starts.",
-		"Do not repeat the interview questions or their answers. Do not present a numbered list, restate a plan, or claim the site has been built. Building begins automatically after setup.",
-	].join("\n\n");
-}
-
 export interface BuildPromptOptions {
 	/** The blank scaffold's AGENTS.md body, if available. */
 	templateGuidance?: string;

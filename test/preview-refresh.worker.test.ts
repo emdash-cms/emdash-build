@@ -1,17 +1,13 @@
-import { env, reset, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent } from "../src/worker/agent.js";
 
 const testEnv = env as typeof env & { BuilderAgent: DurableObjectNamespace<BuilderAgent> };
 
+const readTool = { name: "content_get", serverId: "emdash", inputSchema: { type: "object" } };
+
 interface Harness {
 	refreshAndReloadPreview: (initialBuild?: boolean) => Promise<void>;
-	callMcpTool: (
-		name: string,
-		serverId: string,
-		inputSchema: unknown,
-		args: Record<string, unknown>,
-	) => Promise<unknown>;
 	broadcast: (message: string) => void;
 }
 
@@ -101,7 +97,7 @@ describe("preview refresh after a mutation", () => {
 
 			await harness.refreshAndReloadPreview();
 			await settle();
-			const call = harness.callMcpTool("content_get", "emdash", { type: "object" }, {});
+			const call = instance["createCmsClient"]().call(readTool, {});
 			await settle();
 			// The dev server stalls under concurrent renders and CMS requests.
 			expect(callTool).not.toHaveBeenCalled();
@@ -109,6 +105,23 @@ describe("preview refresh after a mutation", () => {
 			renders[0]!();
 			await expect(call).resolves.toMatchObject({ status: "ok" });
 			expect(callTool).toHaveBeenCalledOnce();
+		});
+	});
+
+	it("refreshes the last viewed public route after eviction", async () => {
+		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000050");
+		await agent.setPreviewPath("/previous");
+		await agent.setPreviewPath("/news?page=2#latest");
+		await agent.setPreviewPath("/_emdash/admin");
+		await evictDurableObject(agent);
+		await runInDurableObject(agent, async (instance) => {
+			const { stub, renders } = deferredSandbox();
+			const { harness } = install(instance, stub);
+
+			await harness.refreshAndReloadPreview();
+			expect(stub.refreshPreviews).toHaveBeenCalledWith(["/", "/news?page=2"], {});
+			renders[0]!();
+			await settle();
 		});
 	});
 });
@@ -163,28 +176,30 @@ describe("preview refresh loop robustness", () => {
 	it("lets a CMS call proceed after a bounded wait and at once on Stop", async () => {
 		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000047");
 		await runInDurableObject(agent, async (instance) => {
-			const { stub } = deferredSandbox();
+			const { stub, renders } = deferredSandbox();
 			const { harness } = install(instance, stub);
 			const callTool = vi.fn(async () => ({ content: [{ type: "text", text: "{}" }] }));
 			Reflect.set(instance.mcp, "callTool", callTool);
-			Reflect.set(instance, "previewRenderWaitMs", 50);
+			Reflect.set(instance["preview"], "renderWaitMs", 50);
 
 			// The render never finishes.
 			await harness.refreshAndReloadPreview();
 			await settle();
-			await expect(
-				harness.callMcpTool("content_get", "emdash", { type: "object" }, {}),
-			).resolves.toMatchObject({ status: "ok" });
+			await expect(instance["createCmsClient"]().call(readTool, {})).resolves.toMatchObject({
+				status: "ok",
+			});
 
+			renders[0]!();
+			await settle();
+			await harness.refreshAndReloadPreview();
+			Reflect.set(instance["preview"], "renderWaitMs", 60_000);
 			const controller = new AbortController();
-			Reflect.set(instance, "previewRenderWaitMs", 60_000);
-			const stopped = (
-				harness.callMcpTool as unknown as (
-					...args: [string, string, unknown, Record<string, unknown>, AbortSignal]
-				) => Promise<unknown>
-			)("content_get", "emdash", { type: "object" }, {}, controller.signal);
+			const stopped = instance["createCmsClient"]().call(readTool, {}, controller.signal);
+			await settle();
+			expect(callTool).toHaveBeenCalledOnce();
 			controller.abort();
 			await expect(stopped).rejects.toThrow();
+			renders[1]!();
 		});
 	});
 
@@ -209,10 +224,10 @@ describe("preview refresh loop robustness", () => {
 			const { harness } = install(instance, stub);
 			const callTool = vi.fn(async () => ({ content: [{ type: "text", text: "{}" }] }));
 			Reflect.set(instance.mcp, "callTool", callTool);
-			Reflect.set(instance, "previewRenderWaitMs", 300);
+			Reflect.set(instance["preview"], "renderWaitMs", 300);
 			const timedCall = async () => {
 				const started = Date.now();
-				await harness.callMcpTool("content_get", "emdash", { type: "object" }, {});
+				await instance["createCmsClient"]().call(readTool, {});
 				return Date.now() - started;
 			};
 

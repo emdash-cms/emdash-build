@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { Toasty } from "@cloudflare/kumo";
 import { useState } from "react";
 import { useAgent } from "agents/react";
-import { useAgentChat } from "@cloudflare/ai-chat/react";
+import { useBuilderChat } from "../src/client/use-builder-chat.js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/client/App.js";
 import {
@@ -20,7 +20,7 @@ import { toasts } from "../src/client/toasts.js";
 import type { BuilderState } from "../src/worker/agent.js";
 
 vi.mock("agents/react", () => ({ useAgent: vi.fn() }));
-vi.mock("@cloudflare/ai-chat/react", () => ({ useAgentChat: vi.fn() }));
+vi.mock("../src/client/use-builder-chat.js", () => ({ useBuilderChat: vi.fn() }));
 
 beforeAll(() => {
 	HTMLElement.prototype.getAnimations = () => [];
@@ -62,7 +62,7 @@ function jsonResponse(value: unknown, status = 200): Response {
 
 function mockLandingAgent() {
 	vi.mocked(useAgent).mockReturnValue({ call: vi.fn().mockResolvedValue([]) } as never);
-	vi.mocked(useAgentChat).mockReturnValue({
+	vi.mocked(useBuilderChat).mockReturnValue({
 		messages: [],
 		isStreaming: false,
 		sendMessage: vi.fn(),
@@ -230,7 +230,7 @@ describe("application boot", () => {
 			onMessage = options.onMessage as (event: MessageEvent) => void;
 			return { call: agentCall } as never;
 		});
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "brief", role: "user", parts: [{ type: "text", text: "My site" }] }],
 			isStreaming: false,
 			status: "ready",
@@ -404,7 +404,7 @@ describe("application boot", () => {
 		});
 		const setMessages = vi.fn();
 		const clearError = vi.fn();
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [],
 			isStreaming: false,
 			status: "ready",
@@ -641,7 +641,7 @@ describe("application boot", () => {
 			syncState = options.onStateUpdate as (state: BuilderState) => void;
 			return { call } as never;
 		});
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "brief", role: "user", parts: [{ type: "text", text: "My site" }] }],
 			isStreaming: false,
 			status: "ready",
@@ -837,7 +837,7 @@ describe("application boot", () => {
 			method === "getPreviewThumbnail" ? { base64: "cGljdHVyZQ==", mediaType: "image/png" } : [],
 		);
 		vi.mocked(useAgent).mockReturnValue({ call: agentCall } as never);
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [
 				{ id: "user-1", role: "user", parts: [{ type: "text", text: "Build a site" }] },
 				{
@@ -1072,7 +1072,7 @@ describe("application boot", () => {
 	it("keeps the signed-in sidebar mounted when the first prompt starts building", async () => {
 		mockLandingAgent();
 		window.history.replaceState(null, "", "/?new=1");
-		vi.mocked(useAgentChat).mockImplementation(() => {
+		vi.mocked(useBuilderChat).mockImplementation(() => {
 			const [messages, setMessages] = useState<
 				{ id: string; role: "user"; parts: { type: "text"; text: string }[] }[]
 			>([]);
@@ -1116,7 +1116,7 @@ describe("application boot", () => {
 	it("retries automatic project metadata writes without visible noise", async () => {
 		mockLandingAgent();
 		const projectId = "22222222-2222-4222-8222-222222222222";
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [
 				{ id: "brief", role: "user", parts: [{ type: "text", text: "An Iceland journal" }] },
 			],
@@ -1181,7 +1181,7 @@ describe("application boot", () => {
 				throw new Error(`Unexpected request: ${url}`);
 			}),
 		);
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "user-1", role: "user", parts: [{ type: "text", text: "Opened site" }] }],
 			isStreaming: false,
 			status: "ready",
@@ -1228,7 +1228,7 @@ describe("application boot", () => {
 					),
 				}) as never,
 		);
-		vi.mocked(useAgentChat).mockImplementation(
+		vi.mocked(useBuilderChat).mockImplementation(
 			(options) =>
 				({
 					messages: options.messages ?? currentMessages,
@@ -1298,13 +1298,12 @@ describe("application boot", () => {
 		await waitFor(() => expect(window.location.pathname).toBe(`/s/${targetId}`));
 		expect(screen.queryByText("Connecting...")).toBeNull();
 		expect((screen.getByTitle("Site preview") as HTMLIFrameElement).src).toBe(previewUrl);
-		const targetChat = [...vi.mocked(useAgentChat).mock.calls]
+		const targetChat = [...vi.mocked(useBuilderChat).mock.calls]
 			.reverse()
 			.find(([options]) => options.messages?.[0]?.id === "target-user")?.[0];
 		expect(targetChat).toMatchObject({
 			messages: [{ id: "target-user" }],
-			getInitialMessages: null,
-			cancelOnClientAbort: false,
+			appHost: window.location.host,
 		});
 
 		window.history.replaceState(null, "", `/s/${currentId}`);
@@ -1355,7 +1354,7 @@ describe("application boot", () => {
 			status: "ready",
 			sendMessage: vi.fn(),
 		};
-		vi.mocked(useAgentChat).mockReturnValue(idle as never);
+		vi.mocked(useBuilderChat).mockReturnValue(idle as never);
 
 		const view = render(<App />);
 		const sidebar = await screen.findByRole("complementary");
@@ -1364,7 +1363,7 @@ describe("application boot", () => {
 		);
 		expect(sidebar.querySelector(".shimmer-text")).toBeNull();
 
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			...idle,
 			isStreaming: true,
 			status: "streaming",
@@ -1409,7 +1408,7 @@ describe("application boot", () => {
 				throw new Error(`Unexpected request: ${url}`);
 			}),
 		);
-		vi.mocked(useAgentChat).mockReturnValue({
+		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "user-1", role: "user", parts: [{ type: "text", text: "Opened site" }] }],
 			isStreaming: false,
 			status: "ready",

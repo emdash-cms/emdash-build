@@ -4,6 +4,9 @@ import type { InitialGeneration } from "./initial-generation.js";
 export interface ClientRecoveryState {
 	messages: UIMessage[];
 	turnActive: boolean;
+	error?: string;
+	pendingMessageIds?: string[];
+	historyBefore?: string | null;
 	initialGeneration?: InitialGeneration;
 }
 
@@ -30,7 +33,11 @@ export function messageDeliveryStatus(
 	messageId: string,
 ): DeliveryStatus {
 	if (!state) return "unknown";
-	if (state.messages.some((message) => message.id === messageId)) return "received";
+	if (
+		state.pendingMessageIds?.includes(messageId) ||
+		state.messages.some((message) => message.id === messageId)
+	)
+		return "received";
 	// The request may have reached the turn queue before its message became
 	// visible. Only an idle durable agent can prove the message was not received.
 	return state.turnActive ? "unknown" : "not-received";

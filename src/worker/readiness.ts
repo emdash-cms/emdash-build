@@ -28,51 +28,6 @@ export interface BuildStepLike {
 	toolResults?: readonly { toolName?: unknown; output?: unknown }[];
 }
 
-/** Find a real capture for the accepted revision; a cached acknowledgement has no PNG of its own. */
-export function capturedPreviewShotId(
-	steps: readonly BuildStepLike[],
-	revision: number,
-): string | undefined {
-	for (let stepIndex = steps.length - 1; stepIndex >= 0; stepIndex--) {
-		const results = steps[stepIndex]?.toolResults ?? [];
-		for (let resultIndex = results.length - 1; resultIndex >= 0; resultIndex--) {
-			const result = results[resultIndex];
-			if (result?.toolName !== "view_preview" && result?.toolName !== "validate_site") continue;
-			const raw = result.output as {
-				success?: unknown;
-				preview?: { shotId?: unknown; revision?: unknown };
-			} | null;
-			// Validation carries its final capture under `preview`.
-			const output = (
-				result.toolName === "validate_site"
-					? raw?.success === true
-						? raw.preview
-							? { success: true, ...raw.preview }
-							: null
-						: null
-					: raw
-			) as {
-				success?: unknown;
-				cached?: unknown;
-				skipped?: unknown;
-				shotId?: unknown;
-				revision?: unknown;
-			} | null;
-			if (
-				output?.success === true &&
-				output.cached !== true &&
-				output.skipped !== true &&
-				output.revision === revision &&
-				typeof output.shotId === "string" &&
-				/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(output.shotId)
-			) {
-				return output.shotId;
-			}
-		}
-	}
-	return undefined;
-}
-
 export interface InitialBuildBenchmark {
 	qualityValid: boolean;
 	rejectionReasons: string[];
@@ -85,7 +40,7 @@ export interface InitialBuildBenchmark {
 	resumed?: boolean;
 }
 
-const MUTATING_BUILD_TOOLS = new Set([
+export const MUTATING_BUILD_TOOLS = new Set([
 	"write_file",
 	"write_files",
 	"edit_file",
@@ -173,7 +128,7 @@ function milestoneDelta(
 }
 
 /**
- * Extract stable benchmark evidence from the completed AI SDK steps. A run is
+ * Extract stable benchmark evidence from the completed tool steps. A run is
  * quality-valid only when a successful validation is followed by a later
  * successful preview, with no mutation at or after that validation.
  */
@@ -293,19 +248,4 @@ export function recordPersonalizationMilestone<T extends BuilderReadinessState>(
 	return initialBuild && refreshSucceeded
 		? recordBuilderMilestone(state, "personalized", at)
 		: undefined;
-}
-
-/**
- * Keep initial-build bookkeeping with every retry or resumed turn until the
- * first validated site is complete; later edits are independent follow-ups.
- */
-export function classifyBuildTurn(
-	state: { buildStarted?: boolean; initialBuildInFlight?: boolean; complete?: boolean },
-	_resuming: boolean,
-): { startsInitialBuild: boolean; initialBuild: boolean } {
-	const startsInitialBuild = !state.buildStarted;
-	return {
-		startsInitialBuild,
-		initialBuild: startsInitialBuild || !state.complete,
-	};
 }

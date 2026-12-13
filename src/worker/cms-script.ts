@@ -9,7 +9,6 @@
 import type { ExecuteResult, Executor } from "@cloudflare/codemode";
 import { asSchema, tool, type Tool } from "ai";
 import { z } from "zod";
-import type { SiteSync } from "./agent.js";
 import { settleWithin } from "./preview-cache.js";
 
 export const CMS_SCRIPT_TOOL = "run_cms_script";
@@ -130,6 +129,11 @@ export async function createCmsScriptExecutor(loader: WorkerLoader): Promise<Exe
 		execute: (code, providers, options) =>
 			executor.execute(guardProgram(normalizeCode(code)), providers, options),
 	};
+}
+
+export interface SiteSync {
+	refreshPreview(): Promise<void>;
+	checkpoint(): Promise<void>;
 }
 
 /** Records the sync a program's mutations asked for, to run once when it ends. */

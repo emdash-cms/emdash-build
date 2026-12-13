@@ -84,10 +84,7 @@ const MAX_ERROR_CHARS = 300;
 const MAX_STEP_TIMINGS = 64;
 /** Stream parts that mean the model has finished thinking and started its answer. */
 const OUTPUT_CHUNK_TYPES = new Set(["text-delta", "tool-input-start", "tool-call"]);
-/**
- * Parts the model streamed, as onChunk saw them before AI SDK 7. It now also
- * hands on the stream's own step and block markers, which are not the model's.
- */
+/** Model output parts rather than markers added by the transport. */
 const MODEL_CHUNK_TYPES = new Set([
 	"text-delta",
 	"reasoning-delta",
@@ -114,16 +111,11 @@ function errorText(error: unknown): string {
 	return text.slice(0, MAX_ERROR_CHARS);
 }
 
-/**
- * Accumulates one builder turn's cost and timing. Several callbacks can end a
- * turn (onFinish, onAbort, the chat-response fallback); only the first
- * `finish` produces a record.
- */
+/** Accumulates one builder turn's cost and timing. */
 export class TurnMetrics {
 	private readonly now: () => number;
 	private readonly startedAt: number;
 	private setupMs: number | null = null;
-	private finalSaveMs: number | null = null;
 	private promptChars = 0;
 	private toolCount = 0;
 	private stepCount = 0;
@@ -147,7 +139,6 @@ export class TurnMetrics {
 	// Invalid calls carry model-chosen names, so no prototype keys like `__proto__`.
 	private readonly tools: TurnMetricsRecord["tools"] = Object.create(null);
 	private readonly scriptCalls: TurnMetricsRecord["scriptCalls"] = Object.create(null);
-	private readonly executedToolCalls = new Set<string>();
 	private readonly sync: TurnMetricsRecord["sync"] = {
 		previewRefresh: { count: 0, ms: 0 },
 		backup: { count: 0, ms: 0 },
@@ -211,23 +202,11 @@ export class TurnMetrics {
 		this.modelHttp.failures[key] = (this.modelHttp.failures[key] ?? 0) + 1;
 	}
 
-	onStep(step: {
-		usage: LanguageModelUsage;
-		content?: ReadonlyArray<{ type: string; toolCallId?: string; toolName?: string }>;
-	}): void {
+	onStep(step: { usage: LanguageModelUsage }): void {
 		this.stepCount += 1;
 		addUsage(this.tokens, step.usage);
 		this.recordStepTiming(step.usage);
 		this.peakInputTokens = Math.max(this.peakInputTokens, step.usage.inputTokens ?? 0);
-		// Calls the SDK rejected without running (bad input, unknown or inactive
-		// tool) reach no onToolCallFinish; count them as failed calls here.
-		for (const part of step.content ?? []) {
-			if (part.type !== "tool-error" || !part.toolCallId || !part.toolName) continue;
-			if (this.executedToolCalls.has(part.toolCallId)) continue;
-			const entry = this.toolEntry(part.toolName);
-			entry.calls += 1;
-			entry.failures += 1;
-		}
 	}
 
 	onToolCallFinish(event: {
@@ -236,7 +215,6 @@ export class TurnMetrics {
 		success: boolean;
 		output?: unknown;
 	}): void {
-		this.executedToolCalls.add(event.toolCall.toolCallId);
 		const entry = this.toolEntry(event.toolCall.toolName);
 		entry.calls += 1;
 		entry.ms += Math.round(event.durationMs);
@@ -288,10 +266,7 @@ export class TurnMetrics {
 		addUsage(this.subcalls.tokens, usage);
 	}
 
-	/**
-	 * A streamText `onError`. It never ends the record: the failed step's usage
-	 * arrives afterwards, and `onFinish` or the chat-response fallback ends it.
-	 */
+	/** Keep the first model error and let the turn record the final outcome. */
 	noteError(error: unknown): void {
 		this.error ??= errorText(error);
 	}
@@ -311,39 +286,6 @@ export class TurnMetrics {
 		this.modelFinishReason = finishReason;
 	}
 
-	async timeFinalSave<T>(run: () => Promise<T>): Promise<T> {
-		const started = this.now();
-		try {
-			return await run();
-		} finally {
-			this.finalSaveMs = this.now() - started;
-		}
-	}
-
-	/**
-	 * Fallback from ai-chat's `onChatResponse`, which runs after every turn:
-	 * some stream failures reach no streamText callback at all.
-	 */
-	finishFromResponse(result: {
-		status: "completed" | "error" | "aborted";
-		error?: string;
-	}): TurnMetricsRecord | null {
-		// A Stop during the end-of-turn save does not undo a finished model turn;
-		// it is recorded now, without the save's time, rather than risk no record.
-		const stopped = result.status === "aborted" && this.modelFinishReason === undefined;
-		const outcome = stopped ? "stopped" : result.status === "error" ? "error" : "finished";
-		return this.finish(outcome, { error: result.error });
-	}
-
-	/**
-	 * The finished turn as it stands before the end-of-turn save, without
-	 * ending it; recovery records this if eviction interrupts the save.
-	 * Undefined once the turn is recorded (e.g. already stopped).
-	 */
-	pendingRecord(): TurnMetricsRecord | undefined {
-		return this.finished ? undefined : this.build("finished", {});
-	}
-
 	finish(
 		outcome: TurnOutcome,
 		details: { finishReason?: string; error?: unknown } = {},
@@ -353,10 +295,6 @@ export class TurnMetrics {
 		if (details.error !== undefined) this.noteError(details.error);
 		// A step that never finished is the slow tail this timing exists for.
 		this.recordStepTiming(undefined);
-		return this.build(outcome, details);
-	}
-
-	private build(outcome: TurnOutcome, details: { finishReason?: string }): TurnMetricsRecord {
 		const finishReason = details.finishReason ?? this.modelFinishReason;
 		return {
 			turnId: this.init.turnId,
@@ -372,7 +310,7 @@ export class TurnMetrics {
 			startedAt: this.startedAt,
 			wallMs: this.now() - this.startedAt,
 			setupMs: this.setupMs,
-			finalSaveMs: this.finalSaveMs,
+			finalSaveMs: null,
 			steps: this.stepCount,
 			stepTimings: structuredClone(this.stepTimings),
 			stepTimingsOmitted: this.stepTimingsOmitted,

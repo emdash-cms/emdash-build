@@ -234,10 +234,10 @@ describe("recent-site actions", () => {
 				.runMutation(() => new Promise<void>((resolve) => (finishMutation = resolve)))
 				.then(() => (mutationFinished = true));
 			const harness = instance as unknown as {
-				activeBuildConvergences: Map<string, BuildConvergence>;
+				activeBuild?: BuildConvergence;
 				eraseProjectData: () => Promise<void>;
 			};
-			harness.activeBuildConvergences = new Map([["request-a", convergence]]);
+			harness.activeBuild = convergence;
 			harness.eraseProjectData = async () => {
 				expect(mutationFinished).toBe(true);
 				erased();

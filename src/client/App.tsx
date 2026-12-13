@@ -10,7 +10,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useAgent } from "agents/react";
-import { useAgentChat } from "@cloudflare/ai-chat/react";
+import { useBuilderChat } from "./use-builder-chat.js";
 import { Sidebar, useSidebar } from "@cloudflare/kumo";
 import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
 import { ArrowUpRight } from "@phosphor-icons/react/ArrowUpRight";
@@ -125,7 +125,7 @@ function persistRecentProjects(projects?: ProjectSummary[]) {
 	}
 }
 
-function projectTitleFromChat(messages: ReturnType<typeof useAgentChat>["messages"]): string {
+function projectTitleFromChat(messages: ReturnType<typeof useBuilderChat>["messages"]): string {
 	const firstUser = messages.find((message) => message.role === "user");
 	const text = firstUser?.parts
 		?.filter((part) => part.type === "text")
@@ -195,7 +195,7 @@ interface ProjectSession {
 	publishingEnabled?: boolean;
 	projects?: ProjectSummary[];
 	previewUrl?: string;
-	initialMessages?: ReturnType<typeof useAgentChat>["messages"];
+	initialMessages?: ReturnType<typeof useBuilderChat>["messages"];
 }
 
 interface AuthToast {
@@ -278,6 +278,7 @@ function BuilderApp() {
 	const loginPopup = useRef<Window | null>(null);
 	const sessionRef = useRef(session);
 	const navigationSequence = useRef(0);
+	const focusProjectId = useRef<string | undefined>(undefined);
 	const projectPreload = useRef<
 		{ projectId: string; promise: Promise<ProjectSession> } | undefined
 	>(undefined);
@@ -380,10 +381,8 @@ function BuilderApp() {
 			.then((nextSession) => {
 				if (navigationSequence.current !== sequence) return;
 				if (history === "push") window.history.pushState(null, "", `/s/${projectId}`);
+				focusProjectId.current = projectId;
 				setSession(nextSession);
-				window.requestAnimationFrame(() => {
-					document.querySelector<HTMLElement>("[data-project-title]")?.focus();
-				});
 			})
 			.catch(() => {
 				if (navigationSequence.current !== sequence) return;
@@ -394,6 +393,12 @@ function BuilderApp() {
 				if (navigationSequence.current === sequence) setOpeningProjectId(undefined);
 			});
 	}, []);
+
+	useEffect(() => {
+		if (!focusProjectId.current || focusProjectId.current !== session?.projectId) return;
+		focusProjectId.current = undefined;
+		document.querySelector<HTMLElement>("[data-project-title]")?.focus();
+	}, [session?.projectId]);
 
 	useEffect(() => {
 		const onPopState = () => {
@@ -635,6 +640,7 @@ function AppInner({
 	const [serverTurnActive, setServerTurnActive] = useState(false);
 	const [provisionError, setProvisionError] = useState<string>();
 	const [persistenceError, setPersistenceError] = useState<string>();
+	const [interruptedChange, setInterruptedChange] = useState<string>();
 	const saveRetryInFlight = useRef(false);
 	const [consoleLines, setConsoleLines] = useState<string[]>([]);
 	const [consoleOpen, setConsoleOpen] = useState(false);
@@ -883,6 +889,7 @@ function AppInner({
 			}
 			setProvisionError(state.provisionError);
 			setPersistenceError(state.persistenceError);
+			setInterruptedChange(state.interruptedChange);
 			const nextLiveUrl = publishingEnabled
 				? (state.publication?.liveUrl ?? state.deploy?.liveUrl)
 				: undefined;
@@ -946,22 +953,11 @@ function AppInner({
 	}, [agent, persistenceError, persistenceToastId]);
 	useEffect(() => () => toasts.close(persistenceToastId), [persistenceToastId]);
 
-	const chat = useAgentChat({
+	const chat = useBuilderChat({
 		agent,
 		messages: session.initialMessages,
-		getInitialMessages: session.initialMessages !== undefined ? null : resuming ? undefined : null,
-		// Server-initiated build turns can replay a burst of buffered text/tool
-		// parts. Batch external-store notifications so React never receives dozens
-		// of nested synchronous message updates ("maximum update depth exceeded").
-		experimental_throttle: 50,
-		// Switching projects detaches this client without stopping server work.
-		// The explicit Stop action still cancels the active server turn.
-		cancelOnClientAbort: false,
-		// Tell the agent which host the app is loaded from so it can build a
-		// preview URL that routes back here. In dev this is localhost:<port>
-		// (so the preview proxy hits the local worker); in prod it's the real
-		// host. Available on the agent as `options.body.appHost`.
-		body: { appHost: window.location.host },
+		historyUrl: `/agents/builder-agent/${sessionId}/get-messages`,
+		appHost: window.location.host,
 	});
 	const loadRecoveryState = useCallback(
 		() => agent.call<ClientRecoveryState>("getClientRecoveryState"),
@@ -1606,14 +1602,15 @@ function AppInner({
 		initialGeneration,
 		status,
 	});
-	const stopGeneration = useCallback(async () => {
-		const generationId =
-			initialGeneration && isInitialGenerationActive(initialGeneration.status)
-				? initialGeneration.id
-				: undefined;
-		const stopped = await agent.call<boolean>("stopGeneration", [generationId], WAIT_FOR_RESULT);
-		if (!stopped) throw new Error("Could not confirm the build stopped. Check its activity.");
-	}, [agent, initialGeneration?.id, initialGeneration?.status]);
+	const acknowledgeInterruptedChange = useCallback(async () => {
+		if (!interruptedChange) return;
+		const acknowledged = await agent.call<boolean>("acknowledgeInterruptedChange", [
+			interruptedChange,
+		]);
+		if (!acknowledged) throw new Error("Could not confirm the review.");
+		setInterruptedChange((current) => (current === interruptedChange ? undefined : current));
+		chat.clearError();
+	}, [agent, chat.clearError, interruptedChange]);
 	const setupAnswer = setupAnswerForDetails(replyMessages, detailsMessage?.id ?? detailsId);
 	const loadPreviewThumbnail = useCallback(
 		(shotId: string) => {
@@ -1779,7 +1776,9 @@ function AppInner({
 										buildDurationMs={buildDurationMs}
 										suggestions={suggestions}
 										draftStorageKey={`emdash-build:chat-draft:${sessionId}`}
-										onStopGeneration={stopGeneration}
+										onAcknowledgeInterruptedChange={
+											interruptedChange ? acknowledgeInterruptedChange : undefined
+										}
 										loadRecoveryState={loadRecoveryState}
 										loadPreviewThumbnail={loadPreviewThumbnail}
 										onPreviewSite={() => {

@@ -1,0 +1,270 @@
+import { asSchema, type ToolSet } from "ai";
+import {
+	ROOT_CONVERSATION_ID,
+	type ToolExecutionResult,
+	type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import { mutationKey, type BuildConvergence } from "../build-convergence.js";
+import { MUTATING_BUILD_TOOLS } from "../readiness.js";
+import type { TurnMetrics } from "../turn-metrics.js";
+import { digest } from "./inbox.js";
+
+const READ_ONLY = new Set([
+	"ask_questions",
+	"read_file",
+	"read_files",
+	"search_unsplash",
+	"offer_clone",
+	"validate_site",
+	"view_preview",
+	"schema_list_collections",
+	"schema_get_collection",
+	"schema_list_block_types",
+	"schema_get_block_type",
+	"content_get",
+	"content_list",
+	"search",
+	"taxonomy_get",
+	"taxonomy_list",
+	"taxonomy_list_terms",
+	"byline_list",
+	"byline_get",
+	"settings_get",
+	"media_list",
+	"menu_get",
+	"menu_list",
+]);
+
+export type ActionSpec = Pick<ToolRegistration, "name" | "description" | "parameters">;
+
+export async function describeActions(tools: ToolSet): Promise<ActionSpec[]> {
+	const specs: ActionSpec[] = [];
+	for (const [name, tool] of Object.entries(tools)) {
+		if (!READ_ONLY.has(name) && !MUTATING_BUILD_TOOLS.has(name) && name !== "restart_dev_server")
+			continue;
+		if (!tool.execute) continue;
+		const parameters = await asSchema(tool.inputSchema).jsonSchema;
+		if (typeof parameters === "object")
+			specs.push({
+				name,
+				parameters,
+				description: typeof tool.description === "string" ? tool.description : name,
+			});
+	}
+	return specs;
+}
+
+interface ActionScope {
+	id: string;
+	tools: ToolSet;
+	signal: AbortSignal;
+	metrics: TurnMetrics;
+	convergence: BuildConvergence;
+	revision(intent?: "write"): Promise<string | null>;
+	restoreNotice(): string | undefined;
+	observe(
+		name: string,
+		output: unknown,
+		shot?: { id: string; base64: string },
+		stamp?: string,
+	): void;
+}
+
+function failure(text: string): ToolExecutionResult {
+	return {
+		isError: true,
+		output: [{ type: "text", text }],
+		details: { success: false, error: text },
+	};
+}
+
+export class SiteActions {
+	constructor(
+		private readonly db: SqlStorage,
+		private readonly interrupt: (name: string) => void,
+	) {
+		db.exec(`CREATE TABLE IF NOT EXISTS builder_effects (
+			task INTEGER PRIMARY KEY, operation TEXT, name TEXT, input_hash TEXT,
+			revision TEXT, applied TEXT, result TEXT, acknowledged INTEGER DEFAULT 0
+		)`);
+		db.exec(
+			"CREATE INDEX IF NOT EXISTS builder_effect_operation ON builder_effects(operation,task)",
+		);
+		db.exec(
+			"CREATE INDEX IF NOT EXISTS builder_effect_pending ON builder_effects(task) WHERE result IS NULL AND acknowledged=0",
+		);
+	}
+
+	changed(operation: string) {
+		return (
+			this.db
+				.exec("SELECT task FROM builder_effects WHERE operation=? LIMIT 1", operation)
+				.toArray().length > 0
+		);
+	}
+
+	pending() {
+		return this.db
+			.exec<{ name: string }>(
+				"SELECT name FROM builder_effects WHERE result IS NULL AND acknowledged=0 ORDER BY task LIMIT 1",
+			)
+			.toArray()[0]?.name;
+	}
+
+	acknowledge() {
+		this.db.exec("UPDATE builder_effects SET acknowledged = 1 WHERE result IS NULL");
+	}
+
+	recover(task: number): ToolExecutionResult | undefined {
+		const row = this.db
+			.exec<{ result: string | null; name: string }>(
+				"SELECT result, name FROM builder_effects WHERE task = ? AND acknowledged=0",
+				task,
+			)
+			.toArray()[0];
+		if (row?.result) return JSON.parse(row.result);
+		if (row) this.interrupt(row.name);
+	}
+
+	register(spec: ActionSpec, getScope: () => Promise<ActionScope>): ToolRegistration {
+		const read = READ_ONLY.has(spec.name);
+		return {
+			...spec,
+			replay: read ? "safe" : "unsafe",
+			executionMode: read ? "parallel" : "sequential",
+			execute: async (args, api, context) => {
+				const scope = await getScope();
+				const signal = context.abortSignal
+					? AbortSignal.any([context.abortSignal, scope.signal])
+					: scope.signal;
+				signal.throwIfAborted();
+				const name = spec.name;
+				const tool = scope.tools[name];
+				if (!tool?.execute || api.conversationId !== ROOT_CONVERSATION_ID)
+					return failure("This action is unavailable.");
+				const schema = asSchema(tool.inputSchema);
+				const checked = await schema.validate?.(args);
+				if (checked && !checked.success) return failure(checked.error.message);
+				const input = checked?.value ?? args;
+				if (name === "exec" && scope.convergence.hasCurrentValidation())
+					return failure("The current revision has already passed validation.");
+				const observes = name === "validate_site" || name === "view_preview";
+				const stamp = observes
+					? await scope.revision()
+					: !read
+						? await scope.revision("write")
+						: null;
+				const hash = read ? undefined : await digest(mutationKey(name, input));
+				signal.throwIfAborted();
+				const restored = scope.restoreNotice();
+				if (restored) return failure(restored);
+				if (hash) {
+					if (!stamp || this.pending())
+						return failure("A previous change needs review before another write.");
+					const latest = this.db
+						.exec<{ input_hash: string; applied: string | null; result: string | null }>(
+							"SELECT input_hash,applied,result FROM builder_effects WHERE operation=? ORDER BY task DESC LIMIT 1",
+							scope.id,
+						)
+						.toArray()[0];
+					if (latest?.input_hash === hash && latest.applied === stamp && latest.result) {
+						const prior: ToolExecutionResult = JSON.parse(latest.result);
+						if (!prior.isError) return prior;
+					}
+					this.db.exec(
+						"INSERT INTO builder_effects(task,operation,name,input_hash,revision) VALUES (?,?,?,?,?)",
+						api.taskId,
+						scope.id,
+						name,
+						hash,
+						stamp,
+					);
+				}
+				const started = Date.now();
+				const toolCall = { toolName: name, toolCallId: api.callId };
+				try {
+					const output = await tool.execute(input, {
+						toolCallId: api.callId,
+						messages: [],
+						abortSignal: signal,
+						context: undefined,
+					});
+					const details = JSON.parse(JSON.stringify(output ?? null));
+					const converted = await tool.toModelOutput?.({ toolCallId: api.callId, input, output });
+					const text =
+						converted?.type === "content"
+							? converted.value
+									.map((part) => (part.type === "text" ? part.text : ""))
+									.filter(Boolean)
+									.join("\n")
+							: converted?.type === "text" || converted?.type === "error-text"
+								? converted.value
+								: JSON.stringify(details);
+					const file =
+						converted?.type === "content"
+							? converted.value.find((p) => p.type === "file")
+							: undefined;
+					const shotId = details?.preview?.shotId ?? details?.shotId;
+					const shot =
+						typeof shotId === "string" &&
+						file?.type === "file" &&
+						file.data.type === "data" &&
+						typeof file.data.data === "string"
+							? { id: shotId, base64: file.data.data }
+							: undefined;
+					const success = details?.success !== false && converted?.type !== "error-text";
+					const result: ToolExecutionResult = {
+						output: [{ type: "text", text }],
+						details,
+						isError: !success,
+						...(name === "ask_questions" && success ? { control: { terminate: true } } : {}),
+					};
+					if (hash) {
+						scope.observe(name, output);
+						const encoded = JSON.stringify(result);
+						const saved =
+							encoded.length < 400000
+								? encoded
+								: JSON.stringify(
+										failure("This change ran. Read the current site to check its result."),
+									);
+						const applied = success ? await scope.revision("write") : null;
+						this.db.exec(
+							"UPDATE builder_effects SET result=?,applied=? WHERE task=? AND input_hash=? AND revision=?",
+							saved,
+							applied,
+							api.taskId,
+							hash,
+							stamp,
+						);
+					}
+					if (observes && (!stamp || (await scope.revision()) !== stamp)) {
+						scope.convergence.noteSiteReplaced();
+						return failure("The site changed while checking it. Validate the current site again.");
+					}
+					if (!hash) scope.observe(name, output, shot, stamp ?? undefined);
+					scope.metrics.onToolCallFinish({
+						toolCall,
+						durationMs: Date.now() - started,
+						success,
+						output,
+					});
+					return result;
+				} catch (error) {
+					scope.metrics.onToolCallFinish({
+						toolCall,
+						durationMs: Date.now() - started,
+						success: false,
+					});
+					if (hash) {
+						this.interrupt(name);
+						return failure(
+							"The change may have applied before the reply was lost. The owner must review the site before further changes.",
+						);
+					}
+					throw error;
+				}
+			},
+		};
+	}
+}

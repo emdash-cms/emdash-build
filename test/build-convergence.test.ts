@@ -1,12 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
 	BuildConvergence,
-	canCompleteBuild,
+	formatDeferredRepairs,
+	formatForcedRepair,
 	mutationKey,
-	prepareBuildStep,
-	promoteLatestPreviewImage,
-	prunePreviewImages,
-	releaseStepPreviewImages,
 	type MutationScope,
 } from "../src/worker/build-convergence.js";
 
@@ -213,331 +210,122 @@ describe("build convergence evidence", () => {
 	});
 });
 
-describe("build loop convergence", () => {
-	it("allows one critique step after complete evidence, then forces prose", () => {
+describe("build failure repair", () => {
+	it("stops requiring a repair after three failed forced attempts", () => {
 		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-
-		convergence.finishStep({});
-		expect(convergence.shouldForceText()).toBe(false);
-
-		convergence.finishStep({});
-		expect(convergence.shouldForceText()).toBe(true);
-	});
-
-	it("allows one failed repair step but converges after a second unchanged failure", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-
-		convergence.finishStep({ toolResults: [{ output: { success: false } }] });
-		expect(convergence.shouldForceText()).toBe(false);
-
-		convergence.finishStep({ toolResults: [{ output: { success: false } }] });
-		expect(convergence.shouldForceText()).toBe(true);
-	});
-
-	it("treats AI SDK tool-error content as a failed repair step", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-
-		convergence.finishStep({ content: [{ type: "tool-error" }] });
-		expect(convergence.shouldForceText()).toBe(false);
-
-		convergence.finishStep({ content: [{ type: "tool-error" }] });
-		expect(convergence.shouldForceText()).toBe(true);
-	});
-
-	it("reopens the full loop after a mutation", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-		convergence.finishStep({});
-		expect(convergence.shouldForceText()).toBe(true);
-
-		const finishMutation = convergence.beginMutation();
-		finishMutation();
-
-		expect(convergence.shouldForceText()).toBe(false);
-		expect(convergence.hasCompleteEvidence()).toBe(false);
-	});
-
-	it("carries the failure fuse across an unsuccessful mutation attempt", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-
-		const finishMutation = convergence.beginMutation();
-		finishMutation(false);
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-
-		convergence.finishStep({ toolResults: [{ output: { success: false } }] });
-		expect(convergence.shouldForceText()).toBe(true);
-	});
-
-	it("bounds repeated failed mutations across revalidated revisions", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-
-		const finishFirstMutation = convergence.beginMutation();
-		finishFirstMutation(false);
-		convergence.finishStep({ toolResults: [{ output: { success: false } }] });
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-		expect(convergence.shouldForceText()).toBe(false);
-
-		const finishSecondMutation = convergence.beginMutation();
-		finishSecondMutation(false);
-		convergence.finishStep({ toolResults: [{ output: { success: false } }] });
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-
-		expect(convergence.shouldForceText()).toBe(true);
-	});
-
-	it("ends incomplete after two mandatory final-preview failures", () => {
-		const convergence = new BuildConvergence();
-		const observation = convergence.beginObservation()!;
-		convergence.recordValidation(observation, { success: true });
-		const failedPreview = {
-			toolResults: [{ toolName: "view_preview", output: { success: false } }],
-		};
-
-		convergence.finishStep(failedPreview);
-		expect(convergence.shouldForceText()).toBe(false);
-		expect(
-			prepareBuildStep(convergence, [] as never, ["view_preview", "write_file"]).allowedTools,
-		).toEqual({ toolNames: ["view_preview"], mode: "required" });
-
-		convergence.finishStep(failedPreview);
-		expect(convergence.shouldForceText()).toBe(true);
-		const textOnly = prepareBuildStep(convergence, [] as never, ["view_preview", "write_file"]);
-		expect(textOnly.toolChoice).toBe("none");
-		expect(textOnly.allowedTools).toBeUndefined();
-		expect(canCompleteBuild(convergence, "stop")).toBe(false);
-	});
-
-	it("requires the final preview once validation is current", () => {
-		const convergence = new BuildConvergence();
-		const observation = convergence.beginObservation()!;
-		convergence.recordValidation(observation, { success: true });
-
-		const prepared = prepareBuildStep(convergence, [] as never, [
-			"exec",
-			"write_file",
-			"view_preview",
-		]);
-
-		expect(prepared.allowedTools).toEqual({ toolNames: ["view_preview"], mode: "required" });
-		expect(prepared.toolChoice).toBeUndefined();
-	});
-
-	it("removes shell access while validation is current", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-
-		const prepared = prepareBuildStep(convergence, [] as never, [
-			"exec",
-			"write_file",
-			"view_preview",
-		]);
-
-		expect(prepared.allowedTools).toEqual({
-			toolNames: ["write_file", "view_preview"],
-			mode: "auto",
-		});
-	});
-
-	it("never narrows the tools sent, so the cached prompt prefix survives", () => {
-		const toolNames = ["exec", "write_file", "view_preview", "content_create"] as const;
-		const validated = new BuildConvergence();
-		validated.recordValidation(validated.beginObservation()!, { success: true });
-		const converged = new BuildConvergence();
-		recordCompleteEvidence(converged);
-		converged.finishStep({});
-		converged.finishStep({});
-		const recovering = new BuildConvergence();
-		recovering.recordUnresolvedFailure({
-			key: "content:pages:home",
-			toolName: "content_create",
-			error: "[VALIDATION_ERROR]",
-		});
-
-		for (const convergence of [new BuildConvergence(), validated, converged, recovering]) {
-			expect(prepareBuildStep(convergence, [] as never, toolNames)).not.toHaveProperty(
-				"activeTools",
-			);
-		}
-	});
-
-	it("stops forcing a failure the model could not repair after three forced steps", () => {
-		const convergence = new BuildConvergence();
-		convergence.recordUnresolvedFailure({
-			key: "content:posts:rye",
+		const failure = {
+			key: "content\0posts\0rye",
 			toolName: "content_create",
 			error: "[VALIDATION_ERROR] body: required",
-		});
-		const tools = ["content_create", "view_preview"] as const;
+		};
+		convergence.recordUnresolvedFailure(failure);
 
-		for (let step = 0; step < 3; step++) {
-			expect(prepareBuildStep(convergence, [] as never, tools).allowedTools).toEqual({
-				toolNames: ["content_create"],
-				mode: "required",
-			});
-			// The retry used a new title, so the original key never resolves.
-			convergence.recordUnresolvedFailure({
-				key: "content:posts:rye",
-				toolName: "content_create",
-				error: "[VALIDATION_ERROR] body: required",
+		for (let attempt = 0; attempt < 3; attempt++) {
+			expect(convergence.nextUnresolvedFailure()).toEqual(failure);
+			convergence.noteForcedRecovery(failure.key);
+			convergence.recordUnresolvedFailure(failure);
+			convergence.finishStep({
+				toolResults: [{ toolName: failure.toolName, output: { success: false } }],
 			});
 		}
 
-		expect(prepareBuildStep(convergence, [] as never, tools).allowedTools).toBeUndefined();
 		expect(convergence.hasUnresolvedFailures()).toBe(false);
-		expect(convergence.abandonedFailures()).toEqual([
-			expect.objectContaining({ key: "content:posts:rye", toolName: "content_create" }),
-		]);
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-		convergence.finishStep({});
-		expect(canCompleteBuild(convergence, "stop")).toBe(true);
+		expect(convergence.abandonedFailures()).toEqual([failure]);
+		expect(formatDeferredRepairs(convergence)).toContain("body: required");
+		expect(formatDeferredRepairs(convergence)).toContain("final summary");
 	});
 
-	it("spends one forced-repair budget per tool, not per failed item", () => {
+	it("spends one forced-repair budget per batch, even when several items remain unresolved", () => {
 		const convergence = new BuildConvergence();
-		for (const name of ["a", "b", "c", "d", "e"]) {
-			convergence.recordUnresolvedFailure({
-				key: `media\0${name}.jpg`,
-				toolName: "upload_media",
-				error: "HTTP 503",
-			});
-		}
-		let forced = 0;
-		for (let step = 0; step < 10; step++) {
-			const prepared = prepareBuildStep(convergence, [] as never, ["upload_media"]);
-			if (!prepared.allowedTools) break;
-			forced += 1;
-			// Each forced batch retries every image, and they all fail again.
-			for (const name of ["a", "b", "c", "d", "e"]) {
-				convergence.recordUnresolvedFailure({
-					key: `media\0${name}.jpg`,
-					toolName: "upload_media",
-					error: "HTTP 503",
-				});
-			}
+		const failures = ["hero.jpg", "gallery.jpg", "cover.jpg"].map((name) => ({
+			key: `media\0${name}`,
+			toolName: "upload_media",
+			error: "HTTP 503",
+		}));
+		for (const failure of failures) convergence.recordUnresolvedFailure(failure);
+
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const failure = convergence.nextUnresolvedFailure();
+			expect(failure).toEqual(failures[0]);
+			convergence.noteForcedRecovery(failure!.key);
+			for (const failed of failures) convergence.recordUnresolvedFailure(failed);
 			convergence.finishStep({
 				toolResults: [{ toolName: "upload_media", output: { success: false } }],
 			});
 		}
 
-		expect(forced).toBe(3);
-		expect(convergence.abandonedFailures()).toHaveLength(5);
-	});
-
-	it("stops forcing a failure the forced call went around, and keeps it in front of the model", () => {
-		const convergence = new BuildConvergence();
-		convergence.recordUnresolvedFailure({
-			key: "content:posts:rye",
-			toolName: "content_create",
-			error: "[VALIDATION_ERROR] title",
-		});
-		prepareBuildStep(convergence, [] as never, ["content_create"]);
-		// The retry used a new title, so the tool resolved no key itself.
-		convergence.finishStep({
-			toolResults: [{ toolName: "content_create", output: { content: [{ type: "text" }] } }],
-		});
-
-		// Forcing it again could create a duplicate, so it no longer blocks...
 		expect(convergence.hasUnresolvedFailures()).toBe(false);
-		expect(convergence.abandonedFailures()).toEqual([]);
-		// ...but the model is still asked to check it.
-		const { messages } = prepareBuildStep(convergence, [] as never, ["content_create"]);
-		const note = JSON.stringify(messages.at(-1));
-		expect(note).toContain("[VALIDATION_ERROR] title");
-		// It may exist under another name, so the model must look before creating it again.
-		expect(note).toContain("before creating");
-
-		// A later success under its own key settles it.
-		convergence.resolveUnresolvedFailure("content:posts:rye");
-		expect(prepareBuildStep(convergence, [] as never, ["content_create"]).messages).toEqual([]);
+		expect(convergence.abandonedFailures()).toEqual(failures);
 	});
 
-	it("keeps counting forced steps for a failure that was gone around and failed again", () => {
+	it("keeps a bypassed repair visible without forcing a possible duplicate", () => {
 		const convergence = new BuildConvergence();
 		const failure = {
-			key: "content:posts:rye",
+			key: "content\0posts\0rye",
 			toolName: "content_create",
 			error: "[VALIDATION_ERROR] title",
 		};
 		convergence.recordUnresolvedFailure(failure);
-		let forced = 0;
-		for (let step = 0; step < 20; step++) {
-			if (!prepareBuildStep(convergence, [] as never, ["content_create"]).allowedTools) break;
-			forced += 1;
-			// Each forced call creates some other entry; the model then retries rye, which fails again.
+		convergence.noteForcedRecovery(failure.key);
+		// The call creates a different entry, leaving rye unresolved.
+		convergence.finishStep({
+			toolResults: [{ toolName: failure.toolName, output: { success: true } }],
+		});
+
+		expect(convergence.hasUnresolvedFailures()).toBe(false);
+		expect(convergence.abandonedFailures()).toEqual([]);
+		expect(convergence.bypassedRepairs()).toEqual([failure]);
+		expect(formatDeferredRepairs(convergence)).toContain("title");
+		expect(formatDeferredRepairs(convergence)).toContain("before creating");
+
+		convergence.resolveUnresolvedFailure(failure.key);
+		expect(formatDeferredRepairs(convergence)).toBeUndefined();
+	});
+
+	it("keeps counting forced attempts when a bypassed repair fails again", () => {
+		const convergence = new BuildConvergence();
+		const failure = {
+			key: "content\0posts\0rye",
+			toolName: "content_create",
+			error: "[VALIDATION_ERROR] title",
+		};
+		convergence.recordUnresolvedFailure(failure);
+		for (let attempt = 0; attempt < 3; attempt++) {
+			expect(convergence.nextUnresolvedFailure()).toEqual(failure);
+			convergence.noteForcedRecovery(failure.key);
 			convergence.finishStep({
-				toolResults: [{ toolName: "content_create", output: { content: [] } }],
+				toolResults: [{ toolName: failure.toolName, output: { success: true } }],
 			});
 			convergence.recordUnresolvedFailure(failure);
 		}
 
-		expect(forced).toBe(3);
-		expect(convergence.abandonedFailures()).toEqual([expect.objectContaining(failure)]);
-	});
-
-	it("does not count an unrelated success of the forced tool as the repair", () => {
-		const convergence = new BuildConvergence();
-		convergence.recordUnresolvedFailure({
-			key: "media\0hero.jpg",
-			toolName: "upload_media",
-			error: "hero.jpg: HTTP 404",
-		});
-		prepareBuildStep(convergence, [] as never, ["upload_media", "view_preview"]);
-		// The forced call uploaded a different image, which the tool resolved on its own.
-		convergence.resolveUnresolvedFailure("media\0gallery.jpg");
-		convergence.finishStep({
-			toolResults: [{ toolName: "upload_media", output: { success: true, uploaded: 1 } }],
-		});
-
-		const { messages } = prepareBuildStep(convergence, [] as never, [
-			"upload_media",
-			"view_preview",
-		]);
-		expect(JSON.stringify(messages.at(-1))).toContain("hero.jpg: HTTP 404");
-	});
-
-	it("forces one-entry repairs each on its own budget, so none is abandoned untried", () => {
-		const convergence = new BuildConvergence();
-		const names = ["a", "b", "c", "d", "e"];
-		for (const name of names) {
-			convergence.recordUnresolvedFailure({
-				key: `content:posts:${name}`,
-				toolName: "content_create",
-				error: `[VALIDATION_ERROR] ${name}`,
-			});
-		}
-		const shown: string[] = [];
-		for (let step = 0; step < 10; step++) {
-			const next = convergence.nextUnresolvedFailure();
-			const prepared = prepareBuildStep(convergence, [] as never, ["content_create"]);
-			if (!prepared.allowedTools) break;
-			shown.push(next!.key);
-			// The model fixes exactly the entry it is shown, and the tool resolves it.
-			convergence.resolveUnresolvedFailure(next!.key);
-			convergence.finishStep({
-				toolResults: [{ toolName: "content_create", output: { content: [] } }],
-			});
-		}
-
-		expect(shown).toEqual(names.map((name) => `content:posts:${name}`));
-		expect(convergence.abandonedFailures()).toEqual([]);
 		expect(convergence.hasUnresolvedFailures()).toBe(false);
+		expect(convergence.abandonedFailures()).toEqual([failure]);
 	});
 
-	it("tells the model which failure a forced repair step is for", () => {
+	it("budgets one-entry repairs separately", () => {
+		const convergence = new BuildConvergence();
+		const failures = ["rye", "sourdough", "focaccia", "brioche"].map((name) => ({
+			key: `content\0posts\0${name}`,
+			toolName: "content_create",
+			error: "[VALIDATION_ERROR] body: required",
+		}));
+		for (const failure of failures) convergence.recordUnresolvedFailure(failure);
+
+		for (const failure of failures) {
+			expect(convergence.nextUnresolvedFailure()).toEqual(failure);
+			convergence.noteForcedRecovery(failure.key);
+			convergence.resolveUnresolvedFailure(failure.key);
+			convergence.finishStep({
+				toolResults: [{ toolName: failure.toolName, output: { success: true } }],
+			});
+		}
+
+		expect(convergence.hasUnresolvedFailures()).toBe(false);
+		expect(convergence.abandonedFailures()).toEqual([]);
+	});
+
+	it("identifies the entry even when another repair has the same error", () => {
 		const convergence = new BuildConvergence();
 		for (const name of ["rye", "sourdough"]) {
 			convergence.recordUnresolvedFailure({
@@ -547,282 +335,41 @@ describe("build loop convergence", () => {
 			});
 		}
 
-		const { messages, allowedTools } = prepareBuildStep(convergence, [] as never, [
-			"content_create",
-		]);
-
-		// Both failed the same way: without the entry, a retry of either looks like the repair.
-		expect(allowedTools).toEqual({ toolNames: ["content_create"], mode: "required" });
-		const note = JSON.stringify(messages.at(-1));
-		expect(note).toContain("Repair this failure now with content_create, for posts / rye");
-		expect(note).toContain("body: required");
-		expect(note).not.toContain("sourdough");
+		expect(formatForcedRepair(convergence.nextUnresolvedFailure()!)).toBe(
+			"Repair this failure now with content_create, for posts / rye: [VALIDATION_ERROR] body: required",
+		);
 	});
 
-	it("keeps a forced failure the same step recorded again, even when the call partly succeeded", () => {
+	it("keeps a failure re-reported by a partly successful batch", () => {
 		const convergence = new BuildConvergence();
 		const failure = { key: "media\0hero.jpg", toolName: "upload_media", error: "HTTP 404" };
 		convergence.recordUnresolvedFailure(failure);
-		prepareBuildStep(convergence, [] as never, ["upload_media"]);
+		convergence.noteForcedRecovery(failure.key);
 		convergence.recordUnresolvedFailure(failure);
 		convergence.finishStep({
-			toolResults: [{ toolName: "upload_media", output: { success: true, uploaded: 2 } }],
+			toolResults: [{ toolName: failure.toolName, output: { success: true, uploaded: 2 } }],
 		});
 
-		expect(convergence.hasUnresolvedFailures()).toBe(true);
+		expect(convergence.nextUnresolvedFailure()).toEqual(failure);
+		expect(convergence.bypassedRepairs()).toEqual([]);
 	});
 
-	it("carries none of its own notes from one step into the next", () => {
+	it("starts a new repair budget once the earlier failure is resolved", () => {
 		const convergence = new BuildConvergence();
 		const failure = { key: "media\0hero.jpg", toolName: "upload_media", error: "HTTP 404" };
 		convergence.recordUnresolvedFailure(failure);
-		const brief = { role: "user" as const, content: [{ type: "text" as const, text: "Build it" }] };
-		const forced = prepareBuildStep(convergence, [brief], ["upload_media"]);
-		expect(JSON.stringify(forced.messages)).toContain("Repair this failure now");
-
-		// AI SDK 7 hands a step's prepared messages, plus its response, to the next step.
-		convergence.resolveUnresolvedFailure(failure.key);
-		const reply = {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "Uploaded." }],
-		};
-		const next = prepareBuildStep(convergence, [...forced.messages, reply], ["upload_media"]);
-		expect(JSON.stringify(next.messages)).not.toContain("Repair this failure now");
-		expect(next.messages).toEqual([brief, reply]);
-
-		// A note still due appears once, however many steps carry it.
-		convergence.recordUnresolvedFailure({ ...failure, key: "media\0logo.png" });
-		let messages: typeof forced.messages = [brief];
-		for (let step = 0; step < 5; step++) {
-			messages = prepareBuildStep(convergence, messages, ["upload_media"]).messages;
-			convergence.finishStep({
-				toolResults: [{ toolName: "upload_media", output: { success: false } }],
-			});
-		}
-		const notes = (text: string) =>
-			messages.filter((message) => JSON.stringify(message).includes(text)).length;
-		expect(notes("stopped requiring repairs")).toBe(1);
-		expect(notes("Repair this failure now")).toBe(0);
-	});
-
-	it("tells the model which repairs it stopped being made to attempt", () => {
-		const convergence = new BuildConvergence();
-		convergence.recordUnresolvedFailure({
-			key: "content:posts:rye",
-			toolName: "content_create",
-			error: "[VALIDATION_ERROR] body: required",
-		});
-		for (let step = 0; step < 3; step++) {
-			prepareBuildStep(convergence, [] as never, ["content_create"]);
-			convergence.finishStep({
-				toolResults: [{ toolName: "content_create", output: { success: false } }],
-			});
-		}
-
-		const { messages } = prepareBuildStep(convergence, [] as never, ["content_create"]);
-		const note = JSON.stringify(messages.at(-1));
-		expect(messages.at(-1)?.role).toBe("user");
-		expect(note).toContain("body: required");
-		expect(note).toContain("summary");
-	});
-
-	it("forces a new failure again after an earlier one is resolved", () => {
-		const convergence = new BuildConvergence();
-		const failure = { key: "media\0hero.jpg", toolName: "upload_media", error: "HTTP 404" };
-		convergence.recordUnresolvedFailure(failure);
-		prepareBuildStep(convergence, [] as never, ["upload_media"]);
+		convergence.noteForcedRecovery(failure.key);
 		convergence.resolveUnresolvedFailure(failure.key);
 		convergence.recordUnresolvedFailure(failure);
 
-		// Resolution resets the budget: a later failure of the same slot is forced again.
-		for (let step = 0; step < 3; step++) {
-			expect(prepareBuildStep(convergence, [] as never, ["upload_media"]).allowedTools).toEqual({
-				toolNames: ["upload_media"],
-				mode: "required",
+		for (let attempt = 0; attempt < 3; attempt++) {
+			expect(convergence.nextUnresolvedFailure()).toEqual(failure);
+			convergence.noteForcedRecovery(failure.key);
+			convergence.finishStep({
+				toolResults: [{ toolName: failure.toolName, output: { success: false } }],
 			});
 		}
 		expect(convergence.hasUnresolvedFailures()).toBe(false);
-	});
-
-	it("allows one more step after a refused shell command, then forces text", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-		// The evidence reached the model; its next step called exec anyway.
-		convergence.finishStep({});
-		const refusedExec = { toolResults: [{ toolName: "exec", output: { success: false } }] };
-
-		convergence.finishStep(refusedExec);
-		expect(convergence.shouldForceText()).toBe(false);
-		expect(convergence.hasCompleteEvidence()).toBe(true);
-
-		convergence.finishStep(refusedExec);
-		expect(convergence.shouldForceText()).toBe(true);
-		expect(canCompleteBuild(convergence, "stop")).toBe(true);
-	});
-
-	it("makes the step text-only after unchanged evidence converges", () => {
-		const convergence = new BuildConvergence();
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-		convergence.finishStep({});
-
-		const prepared = prepareBuildStep(convergence, [] as never, ["exec", "write_file"]);
-
-		expect(prepared.toolChoice).toBe("none");
-		expect(prepared.allowedTools).toBeUndefined();
-	});
-
-	it("does not mark a non-error finish complete without final evidence", () => {
-		const convergence = new BuildConvergence();
-		expect(canCompleteBuild(convergence, "stop")).toBe(false);
-		expect(canCompleteBuild(convergence, undefined)).toBe(false);
-
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-		expect(canCompleteBuild(convergence, "tool-calls")).toBe(false);
-		expect(canCompleteBuild(convergence, "stop")).toBe(false);
-		convergence.finishStep({});
-		expect(canCompleteBuild(convergence, "stop")).toBe(true);
-		expect(canCompleteBuild(convergence, "tool-calls")).toBe(false);
-		expect(canCompleteBuild(convergence, "error")).toBe(false);
-	});
-
-	it("forces repair of an unresolved entity before allowing completion", () => {
-		const convergence = new BuildConvergence();
-		convergence.recordUnresolvedFailure({
-			key: "content:pages:submit",
-			toolName: "content_create",
-			error: "[VALIDATION_ERROR] layout: must be an array",
-		});
-		recordCompleteEvidence(convergence);
-		convergence.finishStep({});
-		convergence.finishStep({});
-
-		expect(convergence.hasUnresolvedFailures()).toBe(true);
-		expect(canCompleteBuild(convergence, "stop")).toBe(false);
-		expect(
-			prepareBuildStep(convergence, [] as never, ["content_create", "view_preview"]),
-		).toMatchObject({
-			allowedTools: { toolNames: ["content_create"], mode: "required" },
-		});
-
-		convergence.resolveUnresolvedFailure("content:pages:submit");
-		expect(convergence.hasUnresolvedFailures()).toBe(false);
-	});
-});
-
-describe("preview context pruning", () => {
-	const previewMessages = () =>
-		[
-			{ role: "user", content: [{ type: "text", text: "Build it" }] },
-			{
-				role: "tool",
-				content: [
-					{
-						type: "tool-result",
-						toolCallId: "preview-1",
-						toolName: "view_preview",
-						output: {
-							type: "content",
-							value: [
-								{ type: "text", text: "old" },
-								{ type: "file-data", data: "old-image", mediaType: "image/png" },
-							],
-						},
-					},
-				],
-			},
-			{
-				role: "tool",
-				content: [
-					{
-						type: "tool-result",
-						toolCallId: "preview-2",
-						toolName: "view_preview",
-						output: {
-							type: "content",
-							value: [
-								{ type: "text", text: "current" },
-								{
-									type: "file",
-									mediaType: "image/png",
-									data: { type: "data", data: "current-image" },
-								},
-							],
-						},
-					},
-					{
-						type: "tool-result",
-						toolCallId: "read-1",
-						toolName: "read_file",
-						output: { type: "text", value: "source" },
-					},
-				],
-			},
-		] as never;
-
-	it("keeps only the latest image when it belongs to the current revision", () => {
-		const messages = previewMessages();
-		const pruned = prunePreviewImages(messages, true) as Array<Record<string, any>>;
-
-		expect(pruned[0]).toEqual(messages[0]);
-		expect(pruned[1]!.content[0]).toMatchObject({
-			toolCallId: "preview-1",
-			output: { type: "text" },
-		});
-		expect(pruned[2]!.content[0]).toEqual((messages as any)[2].content[0]);
-		expect(pruned[2]!.content[1]).toEqual((messages as any)[2].content[1]);
-	});
-
-	it("removes every image when the current revision has no delivered preview", () => {
-		const messages = previewMessages();
-		const pruned = prunePreviewImages(messages, false) as Array<Record<string, any>>;
-
-		expect(pruned[1]!.content[0].output).toMatchObject({ type: "text" });
-		expect(pruned[2]!.content[0].output).toMatchObject({ type: "text" });
-	});
-
-	it("releases screenshot bytes from retained completed-step messages", () => {
-		const messages = previewMessages();
-		const step = { response: { messages } };
-
-		releaseStepPreviewImages(step);
-
-		expect(JSON.stringify(step)).not.toContain("old-image");
-		expect(JSON.stringify(step)).not.toContain("current-image");
-		expect(JSON.stringify(step)).toContain("read_file");
-	});
-
-	it("promotes only the latest preview as a provider-visible user file", () => {
-		const messages = previewMessages();
-		const prepared = promoteLatestPreviewImage(messages, true);
-
-		expect(prepared.promoted).toBe(true);
-		expect(JSON.stringify(messages)).not.toContain("old-image");
-		expect(JSON.stringify(messages)).not.toContain("current-image");
-		expect(prepared.messages.at(-1)).toMatchObject({
-			role: "user",
-			content: expect.arrayContaining([
-				expect.objectContaining({
-					type: "file",
-					data: "current-image",
-					mediaType: "image/png",
-				}),
-			]),
-		});
-	});
-
-	it("records final-preview evidence only when preparing the provider-visible image", () => {
-		const convergence = new BuildConvergence();
-		const observation = convergence.beginObservation()!;
-		convergence.recordPreviewCapture(observation);
-		convergence.recordValidation(observation, { success: true });
-
-		prepareBuildStep(convergence, previewMessages(), ["view_preview", "write_file"]);
-
-		expect(convergence.hasCompleteEvidence()).toBe(true);
-		convergence.finishStep({});
-		expect(convergence.shouldForceText()).toBe(true);
 	});
 });
 

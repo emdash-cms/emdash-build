@@ -12,22 +12,11 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NOT_RUNNING, RESTORED } from "../src/worker/sandbox-ops.js";
-import { createOpenAI } from "@ai-sdk/openai";
-import { generateText, simulateReadableStream, stepCountIs, streamText, tool } from "ai";
-import { MockLanguageModelV3 } from "ai/test";
-import { z } from "zod";
-import {
-	BuildConvergence,
-	canCompleteBuild,
-	prepareBuildStep,
-	releaseStepPreviewImages,
-} from "../src/worker/build-convergence.js";
+import { BuildConvergence } from "../src/worker/build-convergence.js";
 import { ImageSources } from "../src/worker/image-sources.js";
-import { capturedPreviewShotId } from "../src/worker/readiness.js";
 import {
 	createTools,
 	ensureBuilderViteConfig,
-	reportingRestores,
 	guardProtectedFiles,
 	MODEL_COMMAND_TIMEOUT_MS,
 	modelCommand,
@@ -930,7 +919,6 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		const convert = tools.view_preview.toModelOutput as (input: { output: unknown }) => unknown;
 
 		const first = convert({ output });
-		// AI SDK 7 converts a result once and reuses the message for every later step.
 		const later = convert({ output });
 
 		expect(first).toMatchObject({
@@ -992,164 +980,6 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		} finally {
 			warning.mockRestore();
 		}
-	});
-
-	it("sends screenshot bytes in the actual second streamText model request", async () => {
-		const convergence = new BuildConvergence();
-		const tools = createTools(
-			{} as never,
-			toolCallbacks(
-				vi.fn(async () => ({
-					ok: true as const,
-					base64: "c2Vjb25kLXJlcXVlc3QtaW1hZ2U=",
-					mediaType: "image/png",
-				})),
-			) as never,
-			{
-				convergence,
-				previewImagesEnabled: true,
-			},
-		);
-		const usage = {
-			inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
-			outputTokens: { total: 1, text: 1, reasoning: 0 },
-		};
-		const model = new MockLanguageModelV3({
-			doStream: [
-				{
-					stream: simulateReadableStream({
-						chunks: [
-							{ type: "stream-start" as const, warnings: [] },
-							{
-								type: "tool-call" as const,
-								toolCallId: "preview-call",
-								toolName: "view_preview",
-								input: "{}",
-							},
-							{
-								type: "finish" as const,
-								finishReason: { unified: "tool-calls" as const, raw: "tool_calls" },
-								usage,
-							},
-						],
-					}),
-				},
-				{
-					stream: simulateReadableStream({
-						chunks: [
-							{ type: "stream-start" as const, warnings: [] },
-							{ type: "text-start" as const, id: "text-1" },
-							{ type: "text-delta" as const, id: "text-1", delta: "Done" },
-							{ type: "text-end" as const, id: "text-1" },
-							{
-								type: "finish" as const,
-								finishReason: { unified: "stop" as const, raw: "stop" },
-								usage,
-							},
-						],
-					}),
-				},
-			],
-		});
-
-		const result = streamText({
-			model,
-			prompt: "Inspect the preview",
-			tools: { view_preview: tools.view_preview },
-			stopWhen: stepCountIs(2),
-			prepareStep: ({ messages }) => prepareBuildStep(convergence, messages, ["view_preview"]),
-			onStepFinish: (step) => {
-				convergence.finishStep(step);
-				releaseStepPreviewImages(step);
-			},
-		});
-		await result.text;
-		const steps = await result.steps;
-
-		expect(model.doStreamCalls).toHaveLength(2);
-		expect(JSON.stringify(model.doStreamCalls[1]!.prompt)).toContain(
-			"c2Vjb25kLXJlcXVlc3QtaW1hZ2U=",
-		);
-		expect(JSON.stringify(steps[0]!.response.messages)).not.toContain(
-			"c2Vjb25kLXJlcXVlc3QtaW1hZ2U=",
-		);
-	});
-
-	it("promotes the preview into a Luna Responses user image message", async () => {
-		const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2 };
-		const responses = [
-			{
-				id: "response-1",
-				created_at: 1,
-				model: "gpt-5.6-luna",
-				output: [
-					{
-						type: "function_call",
-						id: "function-1",
-						call_id: "preview-call",
-						name: "view_preview",
-						arguments: "{}",
-					},
-				],
-				usage,
-			},
-			{
-				id: "response-2",
-				created_at: 2,
-				model: "gpt-5.6-luna",
-				output: [
-					{
-						type: "message",
-						role: "assistant",
-						id: "message-1",
-						content: [{ type: "output_text", text: "Done", annotations: [] }],
-					},
-				],
-				usage,
-			},
-		];
-		const requestBodies: unknown[] = [];
-		const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-			requestBodies.push(JSON.parse(String(init?.body)) as unknown);
-			return Response.json(responses.shift());
-		});
-		const model = createOpenAI({
-			apiKey: "test",
-			baseURL: "https://example.test",
-			fetch,
-		}).responses("gpt-5.6-luna");
-		const convergence = new BuildConvergence();
-		const tools = createTools(
-			{} as never,
-			toolCallbacks(
-				vi.fn(async () => ({
-					ok: true as const,
-					base64: "d29ya2Vycy1haS1pbWFnZQ==",
-					mediaType: "image/png",
-				})),
-			) as never,
-			{ convergence, previewImagesEnabled: true },
-		);
-
-		await generateText({
-			model,
-			prompt: "Inspect the preview",
-			tools: { view_preview: tools.view_preview },
-			stopWhen: stepCountIs(2),
-			prepareStep: ({ messages }) => prepareBuildStep(convergence, messages, ["view_preview"]),
-			onStepFinish: (step) => {
-				convergence.finishStep(step);
-				releaseStepPreviewImages(step);
-			},
-		});
-
-		expect(fetch).toHaveBeenCalledTimes(2);
-		expect(JSON.stringify(requestBodies[1])).toContain(
-			"data:image/png;base64,d29ya2Vycy1haS1pbWFnZQ==",
-		);
-		expect(requestBodies[1]).toMatchObject({
-			input: expect.arrayContaining([expect.objectContaining({ role: "user" })]),
-		});
 	});
 
 	it("does not deliver or charge a screenshot after its revision becomes stale", async () => {
@@ -1254,85 +1084,47 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		expect(capturePreview).toHaveBeenCalledTimes(2);
 	});
 
-	it("finishes a build one step after validation by delivering the final preview with it", async () => {
+	it("returns the audit and final screenshot together after validation", async () => {
 		const exec = vi.fn(async () => ({ success: true, exitCode: 0, stdout: "ok", stderr: "" }));
 		const convergence = new BuildConvergence();
+		const thumbnail = vi.fn();
 		const tools = createTools(
 			validatingSandbox(exec) as never,
-			toolCallbacks(
-				vi.fn(async () => ({
-					ok: true as const,
-					base64: "ZmluYWwtcHJldmlldw==",
-					mediaType: "image/png",
-				})),
-			) as never,
+			{
+				...toolCallbacks(
+					vi.fn(async () => ({
+						ok: true as const,
+						base64: "ZmluYWwtcHJldmlldw==",
+						mediaType: "image/png",
+					})),
+				),
+				savePreviewThumbnail: thumbnail,
+			} as never,
 			{ convergence, previewImagesEnabled: true },
 		);
-		const usage = {
-			inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
-			outputTokens: { total: 1, text: 1, reasoning: 0 },
-		};
-		const model = new MockLanguageModelV3({
-			doStream: [
-				{
-					stream: simulateReadableStream({
-						chunks: [
-							{ type: "stream-start" as const, warnings: [] },
-							{
-								type: "tool-call" as const,
-								toolCallId: "validate-call",
-								toolName: "validate_site",
-								input: "{}",
-							},
-							{
-								type: "finish" as const,
-								finishReason: { unified: "tool-calls" as const, raw: "tool_calls" },
-								usage,
-							},
-						],
-					}),
-				},
-				{
-					stream: simulateReadableStream({
-						chunks: [
-							{ type: "stream-start" as const, warnings: [] },
-							{ type: "text-start" as const, id: "text-1" },
-							{ type: "text-delta" as const, id: "text-1", delta: "Done" },
-							{ type: "text-end" as const, id: "text-1" },
-							{
-								type: "finish" as const,
-								finishReason: { unified: "stop" as const, raw: "stop" },
-								usage,
-							},
-						],
-					}),
-				},
-			],
-		});
-		const toolNames = ["validate_site", "view_preview"] as const;
+		const output = await (tools.validate_site.execute as () => Promise<unknown>)();
+		const convert = tools.validate_site.toModelOutput as (input: { output: unknown }) => unknown;
 
-		const result = streamText({
-			model,
-			prompt: "Finish the site",
-			tools: { validate_site: tools.validate_site, view_preview: tools.view_preview },
-			stopWhen: stepCountIs(4),
-			prepareStep: ({ messages }) => prepareBuildStep(convergence, messages, toolNames),
-			onStepFinish: (step) => {
-				convergence.finishStep(step);
-				releaseStepPreviewImages(step);
-			},
+		expect(output).toMatchObject({ success: true, preview: { shotId: expect.any(String) } });
+		expect(convert({ output })).toMatchObject({
+			type: "content",
+			value: expect.arrayContaining([
+				expect.objectContaining({
+					type: "text",
+					text: expect.stringContaining("Rendered public-site audit"),
+				}),
+				expect.objectContaining({
+					type: "file",
+					data: { type: "data", data: "ZmluYWwtcHJldmlldw==" },
+				}),
+			]),
 		});
-		await result.text;
-		const steps = await result.steps;
-
-		// No separate view_preview step: the model saw the image right after validating.
-		expect(model.doStreamCalls).toHaveLength(2);
-		expect(JSON.stringify(model.doStreamCalls[1]!.prompt)).toContain("ZmluYWwtcHJldmlldw==");
-		expect(JSON.stringify(model.doStreamCalls[1]!.prompt)).toContain("Rendered public-site audit");
-		expect(JSON.stringify(steps[0]!.response.messages)).not.toContain("ZmluYWwtcHJldmlldw==");
-		expect(convergence.hasCompleteEvidence()).toBe(true);
-		expect(canCompleteBuild(convergence, await result.finishReason)).toBe(true);
-		expect(capturedPreviewShotId(steps, convergence.currentRevision())).toMatch(/^[0-9a-f-]{36}$/);
+		expect(thumbnail).toHaveBeenCalledWith(
+			(output as { preview: { shotId: string } }).preview.shotId,
+			{ base64: "ZmluYWwtcHJldmlldw==", mediaType: "image/png" },
+		);
+		expect(convergence.hasCurrentValidation()).toBe(true);
+		expect(convergence.hasCurrentPreviewCapture()).toBe(true);
 	});
 
 	it("leaves the final preview to view_preview when validation fails", async () => {
@@ -1670,9 +1462,7 @@ describe("stopped media batch", () => {
 			}),
 		).resolves.toMatchObject({ success: false });
 		expect(convergence.hasUnresolvedFailures()).toBe(true);
-		expect(
-			prepareBuildStep(convergence, [] as never, ["upload_media", "view_preview"]),
-		).toMatchObject({ allowedTools: { toolNames: ["upload_media"], mode: "required" } });
+		expect(convergence.nextUnresolvedFailure()).toMatchObject({ toolName: "upload_media" });
 
 		await expect(
 			upload({
@@ -2497,27 +2287,6 @@ describe("a restore under a tool", () => {
 
 		await expect(validate()).rejects.toThrow(RESTORED);
 		expect(exec.mock.calls.some(([command]) => command === "pnpm validate")).toBe(false);
-	});
-});
-
-describe("tools while a restore is unheard", () => {
-	it("report it before running, though a CMS or media call never reaches the container", async () => {
-		let unreported = true;
-		const execute = vi.fn(async () => ({ success: true }));
-		const tools = reportingRestores(
-			{ content_update: tool({ inputSchema: z.object({}), execute }) },
-			() => unreported,
-		);
-		const update = () =>
-			tools.content_update.execute!(
-				{},
-				{ toolCallId: "call", messages: [], context: undefined },
-			) as Promise<unknown>;
-
-		await expect(update()).rejects.toThrow(RESTORED);
-		expect(execute).not.toHaveBeenCalled();
-		unreported = false;
-		await expect(update()).resolves.toEqual({ success: true });
 	});
 });
 
