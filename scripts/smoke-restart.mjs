@@ -1,3 +1,5 @@
+import { auditUrl, visibleText } from "./smoke-turns.mjs";
+
 const baseUrl = new URL(process.env.EMDASH_SMOKE_URL ?? "http://localhost:5173");
 if (baseUrl.hostname !== "localhost" && baseUrl.hostname !== "127.0.0.1") {
 	throw new Error("Restart validation is intentionally localhost-only.");
@@ -36,6 +38,32 @@ const provision = await post(
 const previewUrl = provision.result.previewUrl;
 if (typeof previewUrl !== "string") throw new Error("Provisioning returned no preview URL.");
 
+async function readHomePage(round) {
+	const response = await fetch(auditUrl(previewUrl, "/", round), {
+		headers: { Accept: "text/html" },
+		redirect: "manual",
+		signal: AbortSignal.timeout(30_000),
+	});
+	if (response.status !== 200 || !response.headers.get("Content-Type")?.includes("text/html")) {
+		throw new Error(`Expected the preview home page during ${round}, got HTTP ${response.status}.`);
+	}
+	if (response.headers.has("X-EmDash-Preview-Cache")) {
+		throw new Error(`The preview served a cached page during ${round}.`);
+	}
+	const main = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(await response.text())?.[1];
+	const text = visibleText(main ?? "").trim();
+	if (!text) throw new Error(`The preview has no main content during ${round}.`);
+	return { text, status: response.status };
+}
+
+const original = await readHomePage("provision");
+
+async function checkHomePage(round) {
+	const page = await readHomePage(round);
+	if (page.text !== original.text) throw new Error(`The preview content changed during ${round}.`);
+	return page.status;
+}
+
 // Preview authorization survives restarts, but forwarding is runtime-scoped.
 // Exercise the sidebar-resume path by revoking it, then requiring recovery to
 // reactivate the exact same URL without touching the site directory.
@@ -50,17 +78,13 @@ const resume = await post(
 if (resume.result.previewUrl !== previewUrl) {
 	throw new Error("Preview recovery changed the stable URL.");
 }
-const resumedPreview = await fetch(previewUrl, { signal: AbortSignal.timeout(30_000) });
-if (!resumedPreview.ok) {
-	throw new Error(`Preview failed after resume: ${resumedPreview.status}`);
-}
+const resumedStatus = await checkHomePage("resume");
 
 const restarts = [];
 for (let attempt = 1; attempt <= 2; attempt++) {
 	const restart = await post(`/api/projects/${session.projectId}/validation/restart`);
-	const preview = await fetch(previewUrl, { signal: AbortSignal.timeout(30_000) });
-	if (!preview.ok) throw new Error(`Preview failed after restart ${attempt}: ${preview.status}`);
-	restarts.push({ attempt, elapsedMs: restart.elapsedMs, previewStatus: preview.status });
+	const previewStatus = await checkHomePage(`restart-${attempt}`);
+	restarts.push({ attempt, elapsedMs: restart.elapsedMs, previewStatus });
 }
 
 const captures = [];
@@ -85,7 +109,7 @@ console.log(
 			provisionElapsedMs: provision.elapsedMs,
 			resume: {
 				elapsedMs: resume.elapsedMs,
-				previewStatus: resumedPreview.status,
+				previewStatus: resumedStatus,
 			},
 			restarts,
 			captures,

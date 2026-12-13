@@ -112,9 +112,40 @@ pnpm dev:ui
 | `pnpm check`          | Type-check the application and Worker tests               |
 | `pnpm test`           | Run the application test suite                            |
 | `pnpm test:worker`    | Run the Workers integration suite                         |
+| `pnpm test:recovery`  | Replay an interrupted interview and check chat recovery   |
 | `pnpm build`          | Build EmDash Build with the default configuration         |
 | `pnpm build:provider` | Build with `wrangler.provider.jsonc`                      |
 | `pnpm format`         | Format the repository with oxfmt                          |
+
+## Check builder recovery
+
+Run `pnpm test:recovery` with the locked dependencies. This local suite covers
+questionnaires, Stop, retries, queued messages, and session saves. It also
+reopens a [recorded interview](test/fixtures/legacy-interview.md) in workerd
+and checks that one generation card survives another eviction. The model,
+Sandbox, and Git uploads use test doubles.
+
+For a running development builder with configured bindings, use the smoke
+commands below. They create projects and can use paid Cloudflare resources.
+
+```sh
+EMDASH_SMOKE_BRIEF=bakery pnpm smoke:chat
+pnpm smoke:restart
+```
+
+Repeat the chat run with `stargazing` and `editorial` for different briefs.
+The bakery check looks for the item name and one price in the same menu
+entry. It fails if the script cannot associate the price with the loaf.
+Compare the `trace` object in each JSON report. Its clock starts when the script
+sends the opening brief. It records observed inputs, generation status changes,
+reply attempts, and the follow-up audit. A missing timestamp means the script
+did not see that event. Ready describes a validated preview. A `completed`
+final save includes reuse of a previously uploaded checkpoint. The separate
+`remoteSaves` notices lack turn IDs. Missing evidence appears as `unknown`.
+Keep the full report private because it can include preview URLs and prompts.
+
+The localhost restart check compares freshly rendered home page text after
+preview reactivation and two dev server restarts. It leaves the checkout in place.
 
 ## Self-hosting and security
 

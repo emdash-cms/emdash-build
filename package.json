@@ -26,6 +26,7 @@
 		"wfp:fixture:promote:2": "wrangler deploy -c fixtures/wfp/wrangler.site.jsonc --name e-000000000000400080000000000000a1-live --dispatch-namespace emdash-build-prerelease --var RELEASE_ID:release-2",
 		"wfp:fixture:rollback:1": "pnpm wfp:fixture:promote:1",
 		"test": "vitest run --config vitest.config.ts",
+		"test:recovery": "vitest run --config vitest.config.ts smoke- interview-flow questionnaire turn-gate client-recovery chat-activity && vitest run --config vitest.worker.config.ts legacy-interview-recovery initial-generation setup-restart chat-recovery session-backup",
 		"test:worker": "vitest run --config vitest.worker.config.ts",
 		"test:watch": "vitest --config vitest.config.ts",
 		"check": "tsc --noEmit && tsc --noEmit -p test/tsconfig.worker.json",
