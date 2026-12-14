@@ -9,7 +9,11 @@ import {
 	type BuilderChatUpdate,
 	type BuilderUserMessage,
 } from "../shared/builder-chat.js";
-import { readClientRecoveryState, type ClientRecoveryState } from "../shared/client-recovery.js";
+import {
+	ChatRejection,
+	readClientRecoveryState,
+	type ClientRecoveryState,
+} from "../shared/client-recovery.js";
 
 type ChatAgent = Pick<
 	ReturnType<typeof useAgent<unknown>>,
@@ -100,7 +104,9 @@ function applyUpdate(state: ChatState, event: ChatUpdate): ChatState {
 		error: event.error === undefined ? state.error : (event.error ?? undefined),
 		pending: state.pending.filter(
 			({ message, acknowledged }) =>
-				!acknowledged || (event.turnActive !== false && !saved.has(message.id)),
+				!acknowledged ||
+				(!saved.has(message.id) &&
+					(event.turnActive !== false || event.pendingMessageIds?.includes(message.id))),
 		),
 	};
 }
@@ -167,9 +173,7 @@ export function useBuilderChat({
 						pending: current.pending.filter(
 							({ message, acknowledged }) =>
 								!acknowledged ||
-								(recovered.turnActive &&
-									!saved.has(message.id) &&
-									snapshot.pendingMessageIds?.includes(message.id)),
+								(!saved.has(message.id) && snapshot.pendingMessageIds?.includes(message.id)),
 						),
 					};
 				});
@@ -207,7 +211,7 @@ export function useBuilderChat({
 		const onMessage = (message: MessageEvent) => {
 			const event = parseBuilderChatEvent(message.data);
 			if (event?.type === "builder_chat_ack") {
-				pending.get(event.id)?.settle(event.error ? new Error(event.error) : undefined);
+				pending.get(event.id)?.settle(event.error ? new ChatRejection(event.error) : undefined);
 			} else if (event) {
 				sync?.push(event);
 				setState((current) => applyUpdate(current, event));

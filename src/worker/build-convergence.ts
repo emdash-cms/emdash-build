@@ -376,6 +376,11 @@ export class BuildConvergence {
 		return this.previewCaptureRevision === this.revision && this.mutationsInFlight === 0;
 	}
 
+	clearPreviewCapture(): void {
+		this.previewCaptureRevision = undefined;
+		this.previewDelivery = undefined;
+	}
+
 	recordPreviewDelivery(revision: number): boolean {
 		if (
 			revision !== this.revision ||

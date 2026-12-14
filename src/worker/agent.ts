@@ -51,6 +51,7 @@ import {
 	type BuilderMilestone,
 	type BuilderReadinessState,
 	type BuilderMilestoneUpdate,
+	type BuildStepLike,
 	type InitialBuildBenchmark,
 } from "./readiness.js";
 import { equalTokenDigest } from "./project-auth.js";
@@ -544,6 +545,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	private readonly history = this.sessions.session();
 	private readonly inbox: BuilderInbox;
 	private readonly builder: BuilderHarness;
+	private readonly chatAdmission = new SerialTaskQueue();
+	private admittingChat = false;
 	messages: UIMessage[] = [];
 	private historyBefore?: string | null;
 	private visible?: UIMessage;
@@ -622,18 +625,6 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				return;
 			}
 			const request = parseBuilderChatRequest(frame);
-			if (
-				request &&
-				!("error" in request) &&
-				!(await this.env.ProjectCatalog.getByName(auth.ownerKey).beginProjectTurn(
-					auth.ownerKey,
-					this.name,
-					auth.sessionHash,
-				))
-			) {
-				connection.close(CLOSE_NOT_FOUND, "Project not found");
-				return;
-			}
 			const currentOwner = this.getOwnerRecord();
 			if (!currentOwner || !equalTokenDigest(currentOwner.ownerKey, auth.ownerKey)) {
 				connection.close(CLOSE_NOT_FOUND, "Project not found");
@@ -641,9 +632,30 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			}
 
 			if (request) {
-				const error =
-					"error" in request ? request.error : await this.acceptMessage(request, auth.ownerKey);
-				connection.send(JSON.stringify({ type: "builder_chat_ack", id: request.id, error }));
+				await this.chatAdmission.run(async () => {
+					if ("error" in request) {
+						connection.send(
+							JSON.stringify({ type: "builder_chat_ack", id: request.id, error: request.error }),
+						);
+						return;
+					}
+					const catalog = this.env.ProjectCatalog.getByName(auth.ownerKey);
+					this.admittingChat = true;
+					try {
+						if (!(await catalog.beginProjectTurn(auth.ownerKey, this.name, auth.sessionHash))) {
+							connection.close(CLOSE_NOT_FOUND, "Project not found");
+							return;
+						}
+						try {
+							const error = await this.acceptMessage(request, auth);
+							connection.send(JSON.stringify({ type: "builder_chat_ack", id: request.id, error }));
+						} finally {
+							if (!this.inbox.next()) await catalog.endProjectTurn(auth.ownerKey, this.name);
+						}
+					} finally {
+						this.admittingChat = false;
+					}
+				});
 				return;
 			}
 			if (frame?.type === "cf_agent_stream_resume_request") {
@@ -832,6 +844,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		this.initialScaffoldPrefetch.cancel();
 		this.stopPromise = Promise.resolve()
 			.then(async () => {
+				this.startQueue();
 				if (this.inbox.next()?.step.kind === "running") await this.builder.pi.abort();
 				const setup = this.provisionPromise;
 				const active = this.activeProvisionPromise;
@@ -858,11 +871,12 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	}
 
 	async acknowledgeInterruptedChange(name: string): Promise<boolean> {
-		if (this.state.interruptedChange !== name || this.inbox.next()) return false;
+		if (this.state.interruptedChange !== name || this.running) return false;
 		this.builder.actions.acknowledge();
 		this.inbox.clearError();
 		this.updateChat([], { error: null });
 		this.setState({ ...this.state, interruptedChange: undefined });
+		this.startQueue();
 		return true;
 	}
 	async stopInitialGeneration(generationId: string): Promise<boolean> {
@@ -1368,6 +1382,12 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 
 	async authorizeProject(ownerKey: string): Promise<boolean> {
 		return (await this.authorizeOwner(ownerKey)).authorized;
+	}
+
+	canReleaseProjectTurn(ownerKey: string): boolean {
+		return (
+			this.getOwnerRecord()?.ownerKey !== ownerKey || (!this.admittingChat && !this.inbox.next())
+		);
 	}
 
 	async confirmedPublicationUrlForOwner(ownerKey: string): Promise<string | undefined> {
@@ -4075,13 +4095,18 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 
 	private async acceptMessage(
 		request: BuilderChatRequest,
-		owner: string,
+		auth: VerifiedAgentAuth,
 	): Promise<string | undefined> {
 		const payload = JSON.stringify(request.message);
 		if (new TextEncoder().encode(payload).byteLength > 1_500_000)
 			return "The message is too large. Try fewer photos or less text.";
 		const hash = await digest(payload);
-		if (this.getOwnerRecord()?.ownerKey !== owner || this.isDeletionPending())
+		if (
+			this.getOwnerRecord()?.ownerKey !== auth.ownerKey ||
+			this.isDeletionPending() ||
+			(auth.sessionHash && this.isAccountSessionRevoked(auth.sessionHash)) ||
+			(auth.expiresAt !== undefined && auth.expiresAt <= Date.now())
+		)
 			return "Project not found.";
 		if (
 			this.stopPromise ||
@@ -4132,31 +4157,57 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		if (!this.getOwnerRecord()) return;
 		const interrupted = this.builder.actions.pending();
 		if (interrupted) this.interrupted(interrupted);
-		if (turn) this.startQueue();
+		if (this.nextRunnableTurn()) this.startQueue();
+		else if (turn) this.finishOwnerActivity("chat:builder");
 		else if (this.state.initialGeneration?.status === "awaiting_answers" && !this.state.siteReady) {
 			void this.startSetup();
 		}
 	}
 
+	private nextRunnableTurn() {
+		const turn = this.inbox.next();
+		if (
+			this.state.interruptedChange &&
+			turn?.step.kind === "queued" &&
+			!this.inbox.cancelled(turn.id)
+		)
+			return undefined;
+		return turn;
+	}
+
 	private startQueue() {
-		if (this.running || !this.inbox.next()) return;
+		if (this.running || !this.nextRunnableTurn()) return;
 		this.beginOwnerActivity("chat:builder", "chat");
 		this.updateChat([], { turnActive: true, error: null });
 		this.running = Promise.resolve()
 			.then(() => this.processQueue())
 			.finally(() => {
 				this.running = undefined;
-				if (this.inbox.next()) this.startQueue();
+				if (this.nextRunnableTurn()) this.startQueue();
 				else {
 					this.finishOwnerActivity("chat:builder");
-					this.updateChat([], { turnActive: false, error: this.inbox.lastError() ?? null });
+					this.updateChat([], {
+						turnActive: false,
+						pendingMessageIds: this.inbox.pendingIds(),
+						error: this.state.interruptedChange
+							? "Review the interrupted change before continuing."
+							: (this.inbox.lastError() ?? null),
+					});
+					return this.chatAdmission.run(async () => {
+						const owner = this.getOwnerRecord();
+						if (!this.inbox.next() && owner)
+							await this.env.ProjectCatalog.getByName(owner.ownerKey).endProjectTurn(
+								owner.ownerKey,
+								this.name,
+							);
+					});
 				}
 			});
 		this.ctx.waitUntil(this.running);
 	}
 
 	private async processQueue() {
-		for (let turn = this.inbox.next(); turn; turn = this.inbox.next()) {
+		for (let turn = this.nextRunnableTurn(); turn; turn = this.nextRunnableTurn()) {
 			const controller = new AbortController();
 			this.controller = controller;
 			this.activeInitialUserMessageId = turn.userId;
@@ -4197,7 +4248,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				this.visible = undefined;
 				this.activeInitialUserMessageId = undefined;
 				this.activeBuild = undefined;
-				this.inbox.finish(turn.id, error);
+				this.inbox.finish(turn.id, error, findPendingQuestionnaire(this.messages)?.toolCallId);
 				if (this.state.initialBuildInFlight)
 					this.setState({ ...this.state, initialBuildInFlight: false });
 				this.sendStatus("");
@@ -4245,11 +4296,43 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			this.setInitialGenerationStatus("stopped", turn.userId);
 			return;
 		}
-		if (this.state.interruptedChange) throw new Error("Review the interrupted change.");
 		if (turn.appHost && this.state.appHost !== turn.appHost)
 			this.setState({ ...this.state, appHost: turn.appHost });
 		if (!stored) await this.appendMessage(input);
-		await this.registerProjectForCurrentOwner();
+		if (turn.step.kind === "running") {
+			const { phase, afterEntryId } = turn.step;
+			const id = turn.id + "." + phase;
+			const settled = await this.builder.settledReply(id, afterEntryId, turn.generationId);
+			if (settled) {
+				if (settled.reply.parts.length && !(await this.history.getMessage(id)))
+					await this.appendMessage(settled.reply);
+				if (settled.submission.status === "unanswered") throw new Error(settled.submission.reason);
+				if (phase !== "interview") {
+					const recovered = await this.builder.recoveredBuild(id, (revision) =>
+						this.revisionStamp(id, revision),
+					);
+					signal.throwIfAborted();
+					const metrics = new TurnMetrics({
+						turnId: turn.requestId,
+						kind: phase,
+						model: BUILDER_MODEL_ID,
+						startedAt: turn.startedAt,
+						resumed: true,
+						stepCap: BUILD_STEP_CAP,
+					});
+					metrics.modelFinished("stop");
+					const text =
+						settled.reply.parts.filter((part) => part.type === "text").at(-1)?.text ?? "";
+					return this.finishBuild(turn, phase, {
+						...recovered,
+						record: metrics.finish("finished")!,
+						text,
+					});
+				}
+			}
+		}
+		if (this.state.interruptedChange) throw new Error("Review the interrupted change.");
+		await this.chatAdmission.run(() => this.registerProjectForCurrentOwner());
 		signal.throwIfAborted();
 		const generation = this.ensureInitialGeneration();
 		if (generation && generation.status !== "ready") {
@@ -4300,31 +4383,66 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				? "The workspace is ready. Build the site from the opening brief."
 				: userContent(input);
 		const result = await this.runPhase(turn, phase, content, signal);
-		const { record, certified, shotId, steps, toolNames } = result;
-		const requiresProof = phase === "initial-build" || result.changed;
+		return this.finishBuild(turn, phase, { ...result, text: result.result.text ?? "" });
+	}
+
+	private async finishBuild(
+		turn: Turn,
+		phase: "initial-build" | "follow-up",
+		{
+			record,
+			certified,
+			shotId,
+			steps,
+			toolNames,
+			changed,
+			text,
+		}: {
+			record: TurnMetricsRecord;
+			certified: boolean;
+			shotId?: string;
+			steps?: BuildStepLike[];
+			toolNames: string[];
+			changed: boolean;
+			text: string;
+		},
+	) {
+		const requiresProof = phase === "initial-build" || changed;
 		const error =
 			requiresProof && !certified
 				? "The site could not be verified. Check the preview and retry the build."
 				: undefined;
-		if (result.changed) this.dropSuggestions();
+		if (changed) this.dropSuggestions();
 		if (certified) {
 			this.markMilestone("complete");
 			this.setInitialGenerationStatus("ready", undefined, shotId);
-			this.ctx.waitUntil(this.refreshSuggestions(result.result.text ?? "", toolNames));
+			this.ctx.waitUntil(this.refreshSuggestions(text, toolNames));
 		}
 		if (error) {
 			record.outcome = "error";
 			record.error = error;
 		}
 		if (phase === "initial-build") {
-			const benchmark = summarizeInitialBuildBenchmark(this.state.milestones ?? {}, steps);
-			this.setState({ ...this.state, initialBuildBenchmark: benchmark });
-			this.logInitialBuildBenchmark(benchmark, error ? "failed" : "completed");
+			if (steps) {
+				const benchmark = summarizeInitialBuildBenchmark(this.state.milestones ?? {}, steps);
+				this.setState({ ...this.state, initialBuildBenchmark: benchmark });
+				this.logInitialBuildBenchmark(benchmark, error ? "failed" : "completed");
+			}
 			if (error) this.setInitialGenerationStatus("failed");
 		}
 		this.inbox.update(turn, { kind: "saving", record, error });
 		await this.finishSave(record);
 		return error;
+	}
+
+	private async revisionStamp(id: string, revision: number, intent?: "write") {
+		if (this.state.interruptedChange) return null;
+		const sandbox = this.env.Sandbox.getByName(this.name);
+		const external =
+			intent === "write"
+				? await sandbox.getPreviewGeneration()
+				: await sandbox.getAuthoringRevision();
+		return JSON.stringify([id, this.readSecret("checkout"), external, revision]);
 	}
 
 	private async finishSave(record: TurnMetricsRecord) {
@@ -4388,18 +4506,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						)
 							return null;
 						const observation = convergence.beginObservation();
-						const sandbox = this.env.Sandbox.getByName(this.name);
-						const external =
-							intent === "write"
-								? await sandbox.getPreviewGeneration()
-								: await sandbox.getAuthoringRevision();
-						if (!observation || !convergence.isObservationCurrent(observation)) return null;
-						return JSON.stringify([
-							id,
-							this.readSecret("checkout"),
-							external,
-							observation.revision,
-						]);
+						if (!observation) return null;
+						const stamp = await this.revisionStamp(id, observation.revision, intent);
+						if (!convergence.isObservationCurrent(observation)) return null;
+						return stamp;
 					},
 					restoreNotice: () => (this.restoreUnreported ? RESTORED : undefined),
 					observe: (_name, output) => this.noteToolCallReported({ success: true, output }),

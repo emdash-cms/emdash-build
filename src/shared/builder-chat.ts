@@ -25,6 +25,7 @@ export interface BuilderChatUpdate {
 	messages: UIMessage[];
 	removeMessageId?: string;
 	turnActive?: boolean;
+	pendingMessageIds?: string[];
 	error?: string | null;
 }
 
@@ -179,6 +180,8 @@ export function parseBuilderChatEvent(
 		}) &&
 		(event.removeMessageId === undefined || isMessageId(event.removeMessageId)) &&
 		(event.turnActive === undefined || typeof event.turnActive === "boolean") &&
+		(event.pendingMessageIds === undefined ||
+			(Array.isArray(event.pendingMessageIds) && event.pendingMessageIds.every(isMessageId))) &&
 		(event.error === undefined || event.error === null || typeof event.error === "string")
 	) {
 		return {
@@ -186,6 +189,7 @@ export function parseBuilderChatEvent(
 			messages: event.messages as UIMessage[],
 			removeMessageId: event.removeMessageId,
 			turnActive: event.turnActive,
+			pendingMessageIds: event.pendingMessageIds,
 			error: event.error,
 		};
 	}

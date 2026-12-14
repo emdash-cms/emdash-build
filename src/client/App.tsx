@@ -70,6 +70,7 @@ import { useProjectListRefresh } from "./use-project-refresh.js";
 import { useSandboxHeartbeat } from "./sandbox-heartbeat.js";
 import { toasts } from "./toasts.js";
 import {
+	ChatRejection,
 	messageDeliveryStatus,
 	readClientRecoveryState,
 	type ClientRecoveryState,
@@ -963,8 +964,10 @@ function AppInner({
 		() => agent.call<ClientRecoveryState>("getClientRecoveryState"),
 		[agent],
 	);
+	const [initialSendError, setInitialSendError] = useState<string>();
 	const sendInitialMessage = useCallback(
 		(text: string, files: FileUIPart[]) => {
+			setInitialSendError(undefined);
 			const recoveryEpoch = initialRecoveryEpoch.current;
 			const messageId = crypto.randomUUID();
 			const toastId = `initial-send-error:${sessionId}:${messageId}`;
@@ -1024,7 +1027,10 @@ function AppInner({
 				void Promise.resolve()
 					.then(() => chat.sendMessage(message))
 					.then(closeToast)
-					.catch(reconcile);
+					.catch((error: unknown) => {
+						if (!(error instanceof ChatRejection)) return reconcile();
+						if (recoveryEpoch === initialRecoveryEpoch.current) setInitialSendError(error.message);
+					});
 			}
 			send();
 		},
@@ -1201,7 +1207,7 @@ function AppInner({
 	useEffect(() => {
 		activeProject.current = { title: projectTitle, status: projectStatus };
 	}, [projectTitle, projectStatus]);
-	const hasMessages = chat.messages.length > 0;
+	const hasMessages = chat.messages.length > 0 && (started || chat.status !== "submitted");
 	// Bumped by local renames and deletions: a refresh that started before one
 	// carries the old list and must not undo it.
 	const localListChange = useRef(0);
@@ -1311,7 +1317,7 @@ function AppInner({
 	// Track when the first message is sent. Use View Transitions API
 	// for the landing → build morph when available.
 	useEffect(() => {
-		if (chat.messages.length === 0 || started) return;
+		if (!hasMessages || started) return;
 		if (window.location.pathname !== `/s/${sessionId}`) {
 			window.history.replaceState(null, "", `/s/${sessionId}`);
 		}
@@ -1325,10 +1331,10 @@ function AppInner({
 		} else {
 			setStarted(true);
 		}
-	}, [chat.messages.length, sessionId, started]);
+	}, [hasMessages, sessionId, started]);
 
 	useEffect(() => {
-		if (chat.messages.length === 0) return;
+		if (!hasMessages) return;
 		const title = projectTitleFromChat(chat.messages);
 		if (customProjectTitle.current) return;
 		if (initialProjectTitle.current !== "Untitled site" && initialProjectTitle.current !== title) {
@@ -1336,10 +1342,10 @@ function AppInner({
 			return;
 		}
 		setProjectTitle(title);
-	}, [chat.messages]);
+	}, [chat.messages, hasMessages]);
 
 	useEffect(() => {
-		if (chat.messages.length === 0) return;
+		if (!hasMessages) return;
 		setRecentProjects((projects) => {
 			const next = upsertActiveProject(
 				projects,
@@ -1349,17 +1355,17 @@ function AppInner({
 			if (next !== projects) persistRecentProjects(next);
 			return next;
 		});
-	}, [chat.messages.length, projectTitle, projectStatus, sessionId, resuming]);
+	}, [hasMessages, projectTitle, projectStatus, sessionId, resuming]);
 
 	useEffect(() => {
-		if (chat.messages.length === 0) return;
+		if (!hasMessages) return;
 		projectUpdateTimer.current = window.setTimeout(() => {
 			void writeProject(projectTitle, projectStatus).catch(() =>
 				showProjectWriteFailure(projectTitle, projectStatus),
 			);
 		}, 500);
 		return () => window.clearTimeout(projectUpdateTimer.current);
-	}, [chat.messages.length, projectStatus, projectTitle, showProjectWriteFailure, writeProject]);
+	}, [hasMessages, projectStatus, projectTitle, showProjectWriteFailure, writeProject]);
 
 	const renameProject = useCallback(
 		async (title: string) => {
@@ -1640,6 +1646,8 @@ function AppInner({
 		return (
 			<LandingView
 				onSubmitMessage={sendInitialMessage}
+				submitting={chat.status === "submitted"}
+				sendError={initialSendError}
 				account={account}
 				appearance={appearance}
 				onAppearanceChange={onAppearanceChange}
@@ -1687,6 +1695,8 @@ function AppInner({
 					<LandingView
 						embedded
 						onSubmitMessage={sendInitialMessage}
+						submitting={chat.status === "submitted"}
+						sendError={initialSendError}
 						account={account}
 						appearance={appearance}
 						onAppearanceChange={onAppearanceChange}
@@ -1921,6 +1931,8 @@ function NewSiteSidebarTrigger() {
 
 function LandingView({
 	onSubmitMessage,
+	submitting,
+	sendError,
 	account,
 	embedded = false,
 	appearance,
@@ -1930,6 +1942,8 @@ function LandingView({
 	onOpenProjects,
 }: {
 	onSubmitMessage: (text: string, photos: FileUIPart[]) => void;
+	submitting: boolean;
+	sendError?: string;
 	account: AccountStatus;
 	embedded?: boolean;
 	appearance: Appearance;
@@ -1951,9 +1965,7 @@ function LandingView({
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
 		const text = input.trim();
-		if (!text || photosPending) return;
-		setInput("");
-		setPhotos([]);
+		if (!text || photosPending || submitting) return;
 		onSubmitMessage(text, photos);
 	};
 
@@ -2079,7 +2091,7 @@ function LandingView({
 									actions={
 										<button
 											type="submit"
-											disabled={!input.trim() || photosPending}
+											disabled={!input.trim() || photosPending || submitting}
 											className="flex h-9 items-center gap-1.5 rounded-full bg-text-primary ps-4 pe-3 text-sm font-medium text-surface-raised transition-[background-color,color,scale] duration-150 hover:opacity-90 active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:bg-border disabled:text-text-tertiary disabled:active:scale-100"
 										>
 											Build <ArrowUp size={15} weight="bold" aria-hidden="true" />
@@ -2087,6 +2099,11 @@ function LandingView({
 									}
 								/>
 							</div>
+							{sendError ? (
+								<p className="mt-2 text-sm text-danger" role="alert">
+									{sendError}
+								</p>
+							) : null}
 						</form>
 						<div className="landing-form mt-4 flex flex-wrap justify-center gap-2">
 							{LANDING_PROMPTS.map((suggestion) => (

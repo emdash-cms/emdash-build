@@ -29,7 +29,7 @@ export const SITE_PATH = "/home/user/site";
 
 const READ_FILES_MAX_PATHS = 12;
 const READ_FILE_MAX_BYTES = 48 * 1024;
-const READ_FILES_MAX_BYTES = 128 * 1024;
+export const READ_FILES_MAX_BYTES = 128 * 1024;
 const READ_FILE_TIMEOUT_MS = 5_000;
 const READ_FILES_TIMEOUT_MS = 10_000;
 const WRITE_FILES_MAX_PATHS = 12;
@@ -2382,6 +2382,7 @@ export function createTools(
 					if (!success || !options.previewImagesEnabled) return output;
 					// The completion gate needs a final look at the validated revision.
 					// Capturing it here spares the model a separate view_preview step.
+					convergence.clearPreviewCapture();
 					const preview = await previewQueue.run(() => capturePreviewShot(observation));
 					return "shotId" in preview
 						? { ...output, preview }

@@ -114,6 +114,21 @@ describe("project catalogue ownership", () => {
 		});
 	});
 
+	it("clears a stale turn reservation after confirming the Builder never accepted it", async () => {
+		const guest = "guest-owner";
+		const catalog = testEnv.ProjectCatalog.getByName(guest);
+		const stub = testEnv.BuilderAgent.getByName(project.id);
+		await stub.initializeOwnership(guest);
+		expect(await catalog.beginProjectTurn(guest, project.id)).toBe(true);
+		await runInDurableObject(catalog, (instance) => {
+			instance["ctx"].storage.sql.exec("UPDATE pending_project_turns SET reserved_at=0");
+		});
+		expect(await catalog.beginClaim(guest, "account:owner", 100)).toMatchObject({
+			status: "started",
+			projects: [],
+		});
+	});
+
 	it("refuses an over-bound claim without fencing the guest", async () => {
 		const guest = "guest-owner";
 		const catalog = testEnv.ProjectCatalog.getByName(guest);

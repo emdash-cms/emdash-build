@@ -129,7 +129,12 @@ function resultPart(part: DynamicToolUIPart, result: ToolResultMessage): Dynamic
 	if (!result.isError) {
 		return { ...call, state: "output-available", output: toolOutput(result) };
 	}
-	if (result.details && typeof result.details === "object" && !Array.isArray(result.details)) {
+	if (
+		part.toolName !== ASK_QUESTIONS_TOOL_NAME &&
+		result.details &&
+		typeof result.details === "object" &&
+		!Array.isArray(result.details)
+	) {
 		return { ...call, state: "output-available", output: { ...result.details, success: false } };
 	}
 	const text = result.content.find((output) => output.type === "text")?.text;

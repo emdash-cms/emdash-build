@@ -138,10 +138,11 @@ export class BuilderInbox {
 		);
 	}
 
-	finish(id: string, error?: string) {
+	finish(id: string, error?: string, unansweredQuestion?: string) {
 		this.db.exec(
-			"UPDATE builder_inputs SET turn = NULL, payload = NULL, error = ? WHERE id = ?",
+			"UPDATE builder_inputs SET turn = NULL, payload = NULL, error = ?, question = CASE WHEN question = ? THEN NULL ELSE question END WHERE id = ?",
 			error ?? null,
+			unansweredQuestion ?? null,
 			id,
 		);
 	}

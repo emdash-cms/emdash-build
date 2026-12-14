@@ -7,13 +7,17 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent } from "../src/worker/agent.js";
+import type { ProjectCatalog } from "../src/worker/project-catalog.js";
 import {
 	formatQuestionnaireResponse,
 	findPendingQuestionnaire,
 } from "../src/shared/questionnaire.js";
 import { sendTurn, settled } from "./builder-turn.js";
 
-const testEnv = env as typeof env & { BuilderAgent: DurableObjectNamespace<BuilderAgent> };
+const testEnv = env as typeof env & {
+	BuilderAgent: DurableObjectNamespace<BuilderAgent>;
+	ProjectCatalog: DurableObjectNamespace<ProjectCatalog>;
+};
 const project = "11111111-1111-4111-8111-000000000008";
 const guest = "builder-owner";
 const brief = {
@@ -169,20 +173,46 @@ describe("Pi builder on workerd", () => {
 			expect(await agent.stopInitialGeneration("other")).toBe(false);
 			expect(await agent.stopInitialGeneration("opening")).toBe(true);
 			expect(agent.state.initialGeneration?.status).toBe("stopped");
+			expect(
+				await testEnv.ProjectCatalog.getByName(guest).beginClaim(guest, "account:test", 10),
+			).toMatchObject({ status: "started" });
 		});
 	});
 
-	it("checks the site, sends its screenshot once and closes without tools before allowing follow-ups", async () => {
+	it("lets the builder repair its validated preview before summarizing with tools disabled", async () => {
 		const bodies = gateway(
 			"I will start.",
 			{ name: "validate_site", args: {} },
+			{
+				name: "write_file",
+				args: { path: "src/pages/index.astro", content: "<h1>Bonnie Bakes</h1>" },
+			},
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
 			"Built the bakery.",
+			{
+				name: "read_files",
+				args: { paths: ["src/pages/index.astro", "src/components/Menu.astro"] },
+			},
 			"The site is about Bonnie Bakes.",
 		);
 		const stub = testEnv.BuilderAgent.getByName(project);
 		await stub.initializeOwnership(guest);
 		await runInDurableObject(stub, async (agent) => {
 			readyWorkspace(agent);
+			const writeFile = vi.fn(async () => ({ success: true }));
+			const sandbox = agent["sandboxOps"]();
+			Object.assign(agent, {
+				sandboxOps: () => ({
+					...sandbox,
+					writeFile,
+					readFileStream: async (path: string) =>
+						new Response(
+							"a".repeat(40_000) +
+								(path.endsWith("Menu.astro") ? "menu-file-tail" : "page-file-tail"),
+						).body!,
+				}),
+			});
 			await sendTurn(agent, guest, brief);
 			await settled(agent);
 			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
@@ -191,12 +221,21 @@ describe("Pi builder on workerd", () => {
 				status: "ready",
 				previewShotId: expect.any(String),
 			});
-			expect(bodies).toHaveLength(3);
+			expect(bodies).toHaveLength(6);
 			expect(bodies[1]?.tools.map((tool) => tool.name)).toEqual(
 				expect.arrayContaining(["validate_site", "plan_site_schema", "review_site_preview"]),
 			);
-			expect(bodies[2]?.tools).toEqual([]);
+			expect(bodies[2]?.tools.map((tool) => tool.name)).toContain("write_file");
 			expect(JSON.stringify(bodies[2]?.input)).toContain("input_image");
+			expect(writeFile).toHaveBeenCalledWith(
+				"/home/user/site/src/pages/index.astro",
+				"<h1>Bonnie Bakes</h1>",
+			);
+			expect(JSON.stringify(bodies[3]?.input)).not.toContain("input_image");
+			expect(bodies[4]?.tools.map((tool) => tool.name)).toContain("write_file");
+			expect(JSON.stringify(bodies[4]?.input)).toContain("input_image");
+			expect(bodies[5]?.tools).toEqual([]);
+			expect(JSON.stringify(bodies[5]?.input)).toContain("input_image");
 			expect(JSON.stringify(agent.messages)).not.toContain("iVBOR");
 			await sendTurn(agent, guest, {
 				...brief,
@@ -204,13 +243,106 @@ describe("Pi builder on workerd", () => {
 				parts: [{ type: "text", text: "What is this site about?" }],
 			});
 			await settled(agent);
-			expect(bodies).toHaveLength(4);
+			expect(bodies).toHaveLength(8);
 			expect(
-				bodies[3]?.tools.some(
+				bodies[6]?.tools.some(
 					(t) => t.name === "plan_site_schema" || t.name === "review_site_preview",
 				),
 			).toBe(false);
-			expect(JSON.stringify(bodies[3]?.input)).not.toContain("input_image");
+			expect(JSON.stringify(bodies[6]?.input)).not.toContain("input_image");
+			expect(JSON.stringify(bodies[7]?.input)).toContain("menu-file-tail");
+		});
+	});
+
+	it("stops after two unavailable final screenshots even if an exploratory capture succeeded", async () => {
+		const bodies = gateway(
+			"I will start.",
+			{ name: "view_preview", args: {} },
+			{ name: "validate_site", args: {} },
+			{ name: "view_preview", args: {} },
+			{ name: "view_preview", args: {} },
+			"The visual check was unavailable.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			const capture = agent["capturePreview"];
+			const shots = vi
+				.fn<typeof capture>()
+				.mockResolvedValue({ ok: false, error: "Screenshot unavailable" })
+				.mockImplementationOnce(capture);
+			Object.assign(agent, { capturePreview: shots });
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect(shots).toHaveBeenCalledTimes(4);
+			expect(bodies).toHaveLength(6);
+			expect(bodies[3]?.tool_choice).toEqual({ type: "function", name: "view_preview" });
+			expect(bodies[4]?.tool_choice).toEqual({ type: "function", name: "view_preview" });
+			expect(bodies[5]?.tools).toEqual([]);
+			expect(agent.state.initialGeneration?.status).toBe("failed");
+			expect((await agent.getClientRecoveryState()).error).toMatch(/verified/);
+		});
+	});
+
+	it("repairs stringified CMS arguments before Pi validates the model's call", async () => {
+		const bodies = gateway(
+			{ name: "content_create", args: { collection: "pages", data: '{"title":"Welcome"}' } },
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
+			"The welcome page is ready.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			const { tools } = agent.getMcpServers();
+			Object.assign(agent, {
+				getMcpServers: () => ({
+					servers: {},
+					tools: [
+						...tools,
+						{
+							name: "content_create",
+							serverId: "cms",
+							inputSchema: {
+								type: "object",
+								properties: { collection: { type: "string" }, data: { type: "object" } },
+								required: ["collection", "data"],
+							},
+						},
+					],
+				}),
+			});
+			const callTool = vi.fn(agent.mcp.callTool);
+			Object.assign(agent.mcp, { callTool });
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect(callTool).toHaveBeenCalledWith(
+				expect.objectContaining({
+					name: "content_create",
+					arguments: { collection: "pages", data: { title: "Welcome" } },
+				}),
+			);
+			expect(bodies).toHaveLength(4);
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	});
+
+	it("releases the guest's sign-in reservation after rejecting an oversized brief", async () => {
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			const response = await sendTurn(agent, guest, {
+				...brief,
+				parts: [{ type: "text", text: "a".repeat(1_500_001) }],
+			});
+			expect(response.error).toContain("too large");
+			expect(agent.messages).toEqual([]);
+			expect(
+				await testEnv.ProjectCatalog.getByName(guest).beginClaim(guest, "account:test", 10),
+			).toMatchObject({ status: "started" });
 		});
 	});
 
@@ -220,6 +352,7 @@ describe("Pi builder on workerd", () => {
 			{ name: "plan_site_schema", args: { focus: "Plan the pastry catalogue" } },
 			JSON.stringify({ collections: [], entries: [], notes: ["Show seasonal pastries"] }),
 			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
 			"Built the bakery.",
 		);
 		const stub = testEnv.BuilderAgent.getByName(project);
@@ -240,7 +373,7 @@ describe("Pi builder on workerd", () => {
 			expect((await sendTurn(agent, guest, message)).error).toBeUndefined();
 			await settled(agent);
 			expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
-			expect(bodies).toHaveLength(5);
+			expect(bodies).toHaveLength(6);
 			expect(bodies[2]?.tools).toEqual([]);
 			expect(JSON.stringify(bodies[2]?.input)).toContain("Warm");
 			expect(JSON.stringify(bodies[3]?.input)).toContain("Show seasonal pastries");
@@ -249,7 +382,7 @@ describe("Pi builder on workerd", () => {
 				"answer",
 			]);
 			expect(agent.state.lastTurnMetrics?.subcalls.calls).toBe(1);
-			expect(agent.state.lastTurnMetrics?.modelHttp.requests).toBe(4);
+			expect(agent.state.lastTurnMetrics?.modelHttp.requests).toBe(5);
 		});
 	});
 
@@ -269,10 +402,16 @@ describe("Pi builder on workerd", () => {
 	});
 
 	it("does not repeat an accepted write when the Worker disappears before its reply", async () => {
-		const bodies = gateway("I will start.", {
-			name: "write_file",
-			args: { path: "src/pages/index.astro", content: "<h1>Bonnie Bakes</h1>" },
-		});
+		const bodies = gateway(
+			"I will start.",
+			{
+				name: "write_file",
+				args: { path: "src/pages/index.astro", content: "<h1>Bonnie Bakes</h1>" },
+			},
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
+			"Built the bakery.",
+		);
 		const stub = testEnv.BuilderAgent.getByName(project);
 		await stub.initializeOwnership(guest);
 		const writes: string[] = [];
@@ -294,6 +433,9 @@ describe("Pi builder on workerd", () => {
 			});
 			await sendTurn(agent, guest, brief);
 			await started;
+			expect(
+				(await sendTurn(agent, guest, { ...brief, id: "already-queued" })).error,
+			).toBeUndefined();
 		});
 		await abortAllDurableObjects();
 		const reopened = testEnv.BuilderAgent.getByName(project);
@@ -306,7 +448,10 @@ describe("Pi builder on workerd", () => {
 			expect((await sendTurn(agent, guest, { ...brief, id: "retry" })).error).toContain("Review");
 			expect(writes).toEqual(["<h1>Bonnie Bakes</h1>"]);
 			expect(bodies).toHaveLength(2);
+			expect((await agent.getClientRecoveryState()).pendingMessageIds).toEqual(["already-queued"]);
 			expect(await agent.acknowledgeInterruptedChange("write_file")).toBe(true);
+			await settled(agent);
+			expect(agent.messages.map(({ id }) => id)).toContain("already-queued");
 			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
 		});
 	});
@@ -344,6 +489,51 @@ describe("Pi builder on workerd", () => {
 		});
 	}, 12000);
 
+	it("restores a settled reply and finishes saving without rebuilding the agent's tools", async () => {
+		const bodies = gateway("The bakery is called Bonnie Bakes.");
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			const append = agent["appendMessage"].bind(agent);
+			let ready!: () => void;
+			const completing = new Promise<void>((resolve) => {
+				ready = resolve;
+			});
+			Object.assign(agent, {
+				appendMessage: async (message: Parameters<typeof append>[0]) => {
+					if (message.role === "user") return append(message);
+					ready();
+					await new Promise(() => {});
+				},
+			});
+			await sendTurn(agent, guest, brief);
+			await completing;
+		});
+		await abortAllDurableObjects();
+		await runInDurableObject(testEnv.BuilderAgent.getByName(project), async (agent) => {
+			const recover = vi.fn(async () => {
+				throw new Error("The Sandbox is starting.");
+			});
+			const save = vi.fn(async () => undefined);
+			Object.assign(agent, { provisionSite: recover, backupSite: save });
+			await agent.lifecycle.start();
+			await settled(agent);
+			expect(recover).not.toHaveBeenCalled();
+			expect(save).toHaveBeenCalledOnce();
+			expect(bodies).toHaveLength(1);
+			expect(agent.messages).toMatchObject([
+				brief,
+				{
+					role: "assistant",
+					parts: [{ type: "text", text: "The bakery is called Bonnie Bakes." }],
+				},
+			]);
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	}, 12000);
+
 	it("cancels the provider from a second tab and starts the next input on a fresh signal", async () => {
 		let began!: () => void;
 		const running = new Promise<void>((resolve) => {
@@ -364,6 +554,7 @@ describe("Pi builder on workerd", () => {
 					);
 				}),
 			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
 			"Here it is.",
 		);
 		const stub = testEnv.BuilderAgent.getByName(project);
@@ -385,6 +576,7 @@ describe("Pi builder on workerd", () => {
 		const bodies = gateway(
 			{ name: "write_file", args: { path: "src/pages/index.astro", content: "unverified" } },
 			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
 			"The restored site is valid.",
 		);
 		const stub = testEnv.BuilderAgent.getByName(project);

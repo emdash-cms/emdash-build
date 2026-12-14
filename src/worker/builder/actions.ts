@@ -6,6 +6,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { mutationKey, type BuildConvergence } from "../build-convergence.js";
 import { MUTATING_BUILD_TOOLS } from "../readiness.js";
+import { READ_FILES_MAX_BYTES } from "../tools.js";
+import { ALLOWED_MCP_TOOLS, prepareMcpModelArgs } from "./cms/direct.js";
 import type { TurnMetrics } from "../turn-metrics.js";
 import { digest } from "./inbox.js";
 
@@ -34,6 +36,9 @@ const READ_ONLY = new Set([
 	"menu_get",
 	"menu_list",
 ]);
+
+// JSON can take six bytes per source byte, plus the surrounding file metadata.
+const SOURCE_OUTPUT_LIMITS = { maxBytes: 6 * READ_FILES_MAX_BYTES + 16 * 1024 };
 
 export type ActionSpec = Pick<ToolRegistration, "name" | "description" | "parameters">;
 
@@ -132,6 +137,15 @@ export class SiteActions {
 			...spec,
 			replay: read ? "safe" : "unsafe",
 			executionMode: read ? "parallel" : "sequential",
+			...(spec.name === "read_file" || spec.name === "read_files"
+				? { outputLimits: SOURCE_OUTPUT_LIMITS }
+				: {}),
+			...(ALLOWED_MCP_TOOLS.has(spec.name)
+				? {
+						prepareArguments: (args: unknown) =>
+							prepareMcpModelArgs(spec.name, args, spec.parameters),
+					}
+				: {}),
 			execute: async (args, api, context) => {
 				const scope = await getScope();
 				const signal = context.abortSignal

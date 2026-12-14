@@ -12,13 +12,14 @@ import {
 import {
 	MUTATING_MCP_TOOLS,
 	UncertainCmsWriteError,
+	coerceJsonArgs,
 	mcpResultJson,
 	type CmsClient,
 } from "./client.js";
 import { blockUpdateMatches } from "./schema-contract.js";
 import { runReconciledSchemaWrite } from "./schema-write.js";
 
-const ALLOWED_MCP_TOOLS = new Set([
+export const ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
 	"schema_list_collections",
 	"schema_get_collection",
 	"schema_list_block_types",
@@ -54,6 +55,26 @@ const ALLOWED_MCP_TOOLS = new Set([
 	"menu_update",
 	"menu_set_items",
 ]);
+
+export function prepareMcpModelArgs(name: string, args: unknown, schema: object) {
+	if (!args || typeof args !== "object" || Array.isArray(args))
+		throw new Error("Expected an object for CMS tool arguments.");
+	const coerced = coerceJsonArgs(args as Record<string, unknown>, schema);
+	const params = { ...normalizeMcpToolArgs(name, coerced.args).args };
+	const { properties } = schema as { properties?: Record<string, unknown> };
+	if (properties && Object.hasOwn(properties, "cursor") && !Object.hasOwn(params, "cursor"))
+		params.cursor = null;
+	if (name === "menu_set_items" && Array.isArray(params.items))
+		params.items = params.items.map((item) =>
+			item &&
+			typeof item === "object" &&
+			!Array.isArray(item) &&
+			!Object.hasOwn(item, "parentIndex")
+				? { ...item, parentIndex: null }
+				: item,
+		);
+	return params;
+}
 
 export function buildMcpTools(
 	cms: CmsClient,

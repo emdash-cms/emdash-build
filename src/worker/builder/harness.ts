@@ -10,7 +10,7 @@ import {
 	type Extension,
 	type UserInput,
 } from "@earendil-works/pi-durable";
-import { PiHarness } from "agents/harness/pi";
+import { PiHarness, type PiSession } from "agents/harness/pi";
 
 import type { SavedBuildProgress } from "../build-convergence.js";
 import { BUILDER_MODEL_ID } from "../model.js";
@@ -18,7 +18,7 @@ import { describeActions, SiteActions, type ActionSpec } from "./actions.js";
 import { usageForMetrics } from "./context.js";
 import { builderModels } from "./gateway.js";
 import { generationHooks, type Runtime, type RunScope } from "./generation.js";
-import { createBuilderProjection } from "./projection.js";
+import { createBuilderProjection, finishInterruptedReply } from "./projection.js";
 import { createBuilderSpecialists } from "./specialists.js";
 
 export const BUILD_STEP_CAP = 256;
@@ -29,6 +29,23 @@ function readyScope() {
 		resolve = done;
 	});
 	return { resolve, promise };
+}
+
+async function seedProjection(
+	session: PiSession,
+	projection: ReturnType<typeof createBuilderProjection>,
+	afterEntryId: number,
+) {
+	let cursor = afterEntryId;
+	while (true) {
+		const page = await session.entries(
+			{ minEntryId: (cursor + 1) as EntryId, order: "ascending" },
+			80,
+		);
+		projection.seed(page.items);
+		if (page.items.length < 80) return;
+		cursor = page.items[page.items.length - 1]!.id;
+	}
 }
 
 /** Pi may wake a tool before the project has reconnected its Sandbox and MCP client. */
@@ -123,12 +140,66 @@ export class BuilderHarness {
 		this.active = undefined;
 	}
 
+	async settledReply(id: string, afterEntryId: number, initialGenerationId?: string) {
+		const storage = await this.pi.storage();
+		const submission = await storage.submissionByRequest(
+			ROOT_CONVERSATION_ID,
+			id,
+			BACKGROUND_CONTEXT,
+		);
+		if (submission?.status !== "done" && submission?.status !== "unanswered") return;
+		const session = this.pi.session();
+		const projection = createBuilderProjection({
+			messageId: id,
+			initialGenerationId,
+			afterEntryId: afterEntryId as EntryId,
+		});
+		await seedProjection(session, projection, afterEntryId);
+		const view = await session.watch({ min: 1 });
+		try {
+			const { committed } = projection.update(view.value);
+			return {
+				submission,
+				reply: submission.status === "done" ? committed : finishInterruptedReply(committed),
+			};
+		} finally {
+			await view.stop();
+		}
+	}
+
+	async recoveredBuild(id: string, revision: (localRevision: number) => Promise<string | null>) {
+		const saved = this.db
+			.exec<{ progress: string | null; certified: string | null; specs: string }>(
+				"SELECT progress, certified, specs FROM builder_runtime WHERE id=1 AND operation=?",
+				id,
+			)
+			.toArray()[0];
+		const progress: { site: SavedBuildProgress } | undefined = saved?.progress
+			? JSON.parse(saved.progress)
+			: undefined;
+		const proof: { stamp: string; shotId?: string } | undefined = saved?.certified
+			? JSON.parse(saved.certified)
+			: undefined;
+		const localRevision = progress?.site.revision ?? 0;
+		const certified = Boolean(
+			proof && proof.stamp === (await revision(localRevision).catch(() => null)),
+		);
+		const tools: ActionSpec[] = saved ? JSON.parse(saved.specs) : [];
+		return {
+			changed: localRevision > 0 || this.actions.changed(id),
+			certified,
+			shotId: certified ? proof?.shotId : undefined,
+			toolNames: tools.map(({ name }) => name),
+		};
+	}
+
 	private checkpoint(scope: Runtime) {
 		this.db.exec(
 			"UPDATE builder_runtime SET progress=? WHERE id=1 AND operation=?",
 			JSON.stringify({
 				site: scope.convergence.snapshot(),
 				repairs: scope.repairs,
+				previewChecks: scope.previewChecks,
 			}),
 			scope.id,
 		);
@@ -210,9 +281,14 @@ export class BuilderHarness {
 		if (previous) {
 			this.db.exec("UPDATE builder_runtime SET specs=? WHERE id=1", JSON.stringify(specs));
 			if (previous.progress) {
-				const saved: { site: SavedBuildProgress; repairs: number } = JSON.parse(previous.progress);
+				const saved: {
+					site: SavedBuildProgress;
+					repairs: number;
+					previewChecks?: Runtime["previewChecks"];
+				} = JSON.parse(previous.progress);
 				scope.convergence.restore(saved.site);
 				scope.repairs = saved.repairs;
+				scope.previewChecks = saved.previewChecks;
 			}
 		} else
 			this.db.exec(
@@ -242,17 +318,7 @@ export class BuilderHarness {
 		const watch = await session.watch({ min: 24, max: 80 });
 		try {
 			if (resuming) {
-				let cursor = afterEntryId;
-				while (true) {
-					const page = await session.entries(
-						{ minEntryId: (cursor + 1) as EntryId, order: "ascending" },
-						80,
-					);
-					if (!page.items.length) break;
-					projection.seed(page.items);
-					cursor = page.items[page.items.length - 1]!.id;
-					if (page.items.length < 80) break;
-				}
+				await seedProjection(session, projection, afterEntryId);
 				const initial = projection.update(watch.value);
 				scope.emit(initial.visible, initial.committed);
 			}

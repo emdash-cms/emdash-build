@@ -144,7 +144,7 @@ async function waitToRetry(transport: CmsTransport, signal?: AbortSignal): Promi
  * the parsed value. Nested object properties are coerced one level deep too
  * (e.g. a stringified field inside `data`).
  */
-function coerceJsonArgs(
+export function coerceJsonArgs(
 	args: Record<string, unknown>,
 	inputSchema: unknown,
 ): { args: Record<string, unknown>; repaired: string[] } {

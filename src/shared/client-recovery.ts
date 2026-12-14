@@ -1,6 +1,8 @@
 import type { UIMessage } from "ai";
 import type { InitialGeneration } from "./initial-generation.js";
 
+export class ChatRejection extends Error {}
+
 export interface ClientRecoveryState {
 	messages: UIMessage[];
 	turnActive: boolean;

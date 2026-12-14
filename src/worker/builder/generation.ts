@@ -14,6 +14,7 @@ import { addPreview, builderContext, nextCheck, usageForMetrics } from "./contex
 import type { Phase } from "./inbox.js";
 
 const MAX_COMPLETION_RETRIES = 3;
+const MAX_FINAL_PREVIEW_ATTEMPTS = 2;
 
 export interface RunScope {
 	id: string;
@@ -40,11 +41,14 @@ export type Runtime = RunScope & {
 	screenshot?: { id: string; stamp: string; base64: string };
 	validated?: string;
 	delivered?: string;
+	reviewed?: string;
 	providerSession?: string;
 	inputTime?: number;
 	afterEntryId: number;
 	force?: string;
 	closing?: boolean;
+	previewUnavailable?: boolean;
+	previewChecks?: { revision: number; attempts: number };
 	repairs: number;
 	requestedCheck?: boolean;
 };
@@ -58,9 +62,9 @@ interface GenerationHost {
 
 async function attachCurrentPreview(scope: Runtime, messages: Message[]) {
 	const { convergence, screenshot } = scope;
+	scope.delivered = undefined;
 	if (!screenshot && !scope.validated) return;
 	const stamp = await scope.revision();
-	scope.delivered = undefined;
 	if (!stamp || (scope.validated && scope.validated !== stamp)) {
 		convergence.noteSiteReplaced();
 		scope.validated = undefined;
@@ -74,6 +78,7 @@ async function attachCurrentPreview(scope: Runtime, messages: Message[]) {
 		return;
 	}
 	addPreview(messages, { base64: screenshot.base64, mediaType: "image/png" });
+	return stamp;
 }
 
 interface ResponsesRequest {
@@ -87,12 +92,8 @@ function providerRequest(request: unknown, scope: Runtime) {
 		store: false,
 		max_output_tokens: scope.phase === "interview" ? 8192 : 32768,
 	};
-	if (!scope.closing)
-		return scope.force
-			? { ...payload, tool_choice: { type: "function", name: scope.force } }
-			: payload;
 	const shot = scope.screenshot;
-	if (
+	scope.delivered =
 		shot &&
 		body.input?.some(
 			(item) =>
@@ -101,9 +102,11 @@ function providerRequest(request: unknown, scope: Runtime) {
 					(part) => part.type === "input_image" && part.image_url?.endsWith(shot.base64),
 				),
 		)
-	)
-		scope.delivered = shot.stamp;
-	return { ...payload, tools: [], tool_choice: "none" };
+			? shot.stamp
+			: undefined;
+	if (scope.closing) return { ...payload, tools: [], tool_choice: "none" };
+	if (scope.force) return { ...payload, tool_choice: { type: "function", name: scope.force } };
+	return payload;
 }
 
 export function generationHooks(host: GenerationHost): Partial<GenerationHooks> {
@@ -127,12 +130,19 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 			const { convergence } = scope;
 			scope.metrics.stepStarted({ effort: "low" });
 			if (scope.phase === "interview") return { messages };
-			await attachCurrentPreview(scope, messages);
+			const preview = await attachCurrentPreview(scope, messages);
 			const check = nextCheck(convergence);
-			scope.closing = !check;
+			const revision = convergence.currentRevision();
+			const needsFinalPreview = check?.name === "view_preview" && !check.key;
+			const previewAttempts =
+				scope.previewChecks?.revision === revision ? scope.previewChecks.attempts : 0;
+			scope.previewUnavailable = needsFinalPreview && previewAttempts >= MAX_FINAL_PREVIEW_ATTEMPTS;
+			scope.closing =
+				scope.previewUnavailable || (!check && preview !== undefined && scope.reviewed === preview);
 			const deferred = formatDeferredRepairs(convergence);
 			if (deferred) messages.push({ role: "user", content: deferred, timestamp: Date.now() });
 			scope.force =
+				!scope.closing &&
 				check &&
 				(check.key || convergence.hasCurrentValidation() || scope.requestedCheck) &&
 				Object.hasOwn(scope.tools, check.name)
@@ -147,8 +157,16 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 			if (scope.closing)
 				messages.push({
 					role: "user",
+					content: scope.previewUnavailable
+						? "The final screenshot is unavailable. Summarize the changes and tell the user that visual verification could not be completed."
+						: "Review the validated screenshot and summarize the changes and any remaining limitations. Do not claim a deployment.",
+					timestamp: Date.now(),
+				});
+			else if (preview && !check)
+				messages.push({
+					role: "user",
 					content:
-						"Review the validated screenshot and summarize the changes and any remaining limitations. Do not claim a deployment.",
+						"Inspect the validated screenshot now. Fix any visible defects with the available tools. If it looks sound, briefly say the visual check is complete.",
 					timestamp: Date.now(),
 				});
 			return { messages };
@@ -200,6 +218,17 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 			};
 			scope.steps.push(step);
 			scope.convergence.finishStep(step);
+			if (
+				scope.force === "view_preview" &&
+				scope.convergence.hasCurrentValidation() &&
+				!scope.screenshot &&
+				toolResults.some(({ toolName }) => toolName === "view_preview")
+			) {
+				const revision = scope.convergence.currentRevision();
+				const attempts =
+					scope.previewChecks?.revision === revision ? scope.previewChecks.attempts : 0;
+				scope.previewChecks = { revision, attempts: attempts + 1 };
+			}
 			host.checkpoint(scope);
 			scope.checking(scope.convergence.hasCurrentValidation());
 			return undefined;
@@ -208,6 +237,7 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 			if (api.conversationId !== ROOT_CONVERSATION_ID) return;
 			const scope = await host.scope();
 			if (scope.phase === "interview" || host.actions.pending()) return;
+			if (scope.previewUnavailable) return;
 			const { convergence } = scope;
 			if (
 				scope.phase === "follow-up" &&
@@ -219,7 +249,6 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 				return;
 			const stamp = await scope.revision();
 			if (
-				scope.closing &&
 				stamp &&
 				scope.validated === stamp &&
 				scope.delivered === stamp &&
@@ -230,8 +259,12 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 				answer.stopReason === "stop" &&
 				answer.content.some((part) => part.type === "text" && part.text.trim())
 			) {
-				host.certify(scope, stamp);
-				return;
+				if (scope.closing) {
+					host.certify(scope, stamp);
+					return;
+				}
+				scope.reviewed = stamp;
+				return { kind: "continue", continue: "Summarize the reviewed site for the user." };
 			}
 			if (scope.validated && stamp !== scope.validated) convergence.noteSiteReplaced();
 			if (

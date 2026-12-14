@@ -34,6 +34,7 @@ import { Markdown } from "./Markdown.js";
 import { Composer } from "./Composer.js";
 import { storedPhotos } from "../photo-attachments.js";
 import {
+	ChatRejection,
 	messageDeliveryStatus,
 	readClientRecoveryState,
 	stopDeliveryStatus,
@@ -289,7 +290,21 @@ export function ChatPanel({
 				closeRecoveryToast(pending.messageId);
 				pending.onSuccess?.();
 			})
-			.catch(() => reconcileMessage(pending));
+			.catch((error: unknown) => {
+				if (!(error instanceof ChatRejection)) return reconcileMessage(pending);
+				if (pending.recoveryEpoch !== recoveryEpochRef.current) return;
+				pending.onNotReceived?.();
+				if (!pending.payload.metadata) {
+					setInput((draft) => [pending.payload.text, draft].filter(Boolean).join("\n"));
+					setPhotos((draft) => [...(pending.payload.files ?? []), ...draft]);
+					inputRef.current?.focus();
+				}
+				toasts.add({
+					title: "Message was not sent",
+					description: error.message,
+					variant: "error",
+				});
+			});
 	};
 	const sendMessage = (payload: SendPayload) => {
 		sendRecoverably({
