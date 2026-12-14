@@ -1,14 +1,15 @@
-import { env, reset, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { env } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
 import type { ExecuteResult, Executor, ResolvedProvider } from "@cloudflare/codemode";
 import { BuildConvergence } from "../src/worker/build-convergence.js";
 import { McpToolFailureGuard } from "../src/worker/mcp-tool-guard.js";
 import { createCmsScriptExecutor } from "../src/worker/cms-script.js";
 import { TurnMetrics } from "../src/worker/turn-metrics.js";
-import type { BuilderAgent } from "../src/worker/agent.js";
+import { createCmsClient } from "../src/worker/builder/cms/client.js";
+import { buildCmsScriptTool, createCmsTools } from "../src/worker/builder/cms/tools.js";
+import { ImageSources } from "../src/worker/image-sources.js";
 
 const testEnv = env as typeof env & {
-	BuilderAgent: DurableObjectNamespace<BuilderAgent>;
 	LOADER: WorkerLoader;
 };
 
@@ -50,56 +51,42 @@ interface McpCall {
 	args: Record<string, unknown>;
 }
 
-const mcpJson = (data: unknown) => ({
-	status: "ok" as const,
-	result: { content: [{ type: "text", text: JSON.stringify(data) }] },
-});
+const SCRIPT_MCP_TOOLS = ["settings_update", "content_create", "menu_set_items", "content_get"];
 
-type ScriptTool = {
-	execute: (input: { code: string }, options: unknown) => Promise<Record<string, unknown>>;
-};
-
-function install(instance: BuilderAgent, programs: Record<string, Program>) {
+function install(programs: Record<string, Program>) {
 	const calls: McpCall[] = [];
 	const refresh = vi.fn(async () => {});
 	const checkpoint = vi.fn(async () => undefined);
-	const harness = instance as unknown as {
-		createCmsScriptExecutor: () => Promise<Executor>;
-		getMcpServers: () => unknown;
-		mcpToolMeta: (name: string) => { serverId: string; inputSchema: unknown } | null;
-		callMcpTool: (
-			name: string,
-			serverId: string,
-			inputSchema: unknown,
-			args: Record<string, unknown>,
-		) => Promise<unknown>;
-		refreshAndReloadPreview: typeof refresh;
-		checkpointSite: typeof checkpoint;
-		buildCmsScriptTool: (turn: unknown) => Promise<Record<string, ScriptTool>>;
-	};
-	harness.createCmsScriptExecutor = async () => new ScriptedExecutor(programs);
-	harness.getMcpServers = () => ({
-		tools: ["settings_update", "content_create", "menu_set_items", "content_get"].map((name) => ({
-			name,
-			serverId: "emdash",
-			description: name,
-			inputSchema: { type: "object" },
-		})),
+	const log = () => {};
+	const cms = createCmsClient({
+		listTools: () =>
+			SCRIPT_MCP_TOOLS.map((name) => ({
+				name,
+				serverId: "emdash",
+				description: name,
+				inputSchema: { type: "object" },
+			})),
+		async callTool({ name, arguments: args }, _signal, markDispatched) {
+			markDispatched();
+			calls.push({ name, args });
+			if (name === "content_create" && args.slug === "bad") {
+				return {
+					isError: true,
+					content: [{ type: "text", text: "[VALIDATION_ERROR] title: Required" }],
+				};
+			}
+			if (name === "content_create" && args.slug === "lost") {
+				throw new Error("Response lost after saving entry");
+			}
+			if (!SCRIPT_MCP_TOOLS.includes(name)) throw new Error(`Unexpected CMS call ${name}`);
+			const item = { id: `id-${String(args.slug ?? name)}`, slug: args.slug };
+			return { content: [{ type: "text", text: JSON.stringify({ item }) }] };
+		},
+		waitForDevServer: async () => {
+			throw new Error("Unexpected CMS reconnect");
+		},
+		log,
 	});
-	harness.mcpToolMeta = () => ({ serverId: "emdash", inputSchema: { type: "object" } });
-	harness.callMcpTool = async (name, _serverId, _inputSchema, args) => {
-		calls.push({ name, args });
-		if (name === "content_create" && args.slug === "bad") {
-			return {
-				status: "toolError",
-				text: "[VALIDATION_ERROR] title: Required",
-				result: { content: [{ type: "text", text: "[VALIDATION_ERROR] title: Required" }] },
-			};
-		}
-		return mcpJson({ item: { id: `id-${String(args.slug ?? name)}`, slug: args.slug } });
-	};
-	harness.refreshAndReloadPreview = refresh;
-	harness.checkpointSite = checkpoint;
 	const convergence = new BuildConvergence();
 	const metrics = new TurnMetrics({
 		turnId: "turn-1",
@@ -108,137 +95,164 @@ function install(instance: BuilderAgent, programs: Record<string, Program>) {
 		model: "test",
 		stepCap: 256,
 	});
+	const options = {
+		cms,
+		convergence,
+		metrics,
+		abortSignal: new AbortController().signal,
+		imageSources: new ImageSources(),
+		apiToken: "test-token",
+		cmsBaseUrl: "https://preview.test/",
+		sync: { refreshPreview: refresh, checkpoint },
+		statusLine: () => ({ set: () => {}, clear: () => {} }),
+		log,
+	};
 	const build = () =>
-		harness.buildCmsScriptTool({
-			convergence,
-			failureGuard: new McpToolFailureGuard(),
-			metrics,
-			abortSignal: new AbortController().signal,
-			toolNames: ["settings_update", "content_create", "menu_set_items", "content_get"],
-		});
-	return { harness, calls, refresh, checkpoint, convergence, metrics, build };
+		buildCmsScriptTool(options, new ScriptedExecutor(programs), new McpToolFailureGuard(), [
+			...SCRIPT_MCP_TOOLS,
+			"upload_media",
+		]);
+	return { options, calls, refresh, checkpoint, convergence, metrics, build };
 }
 
-const options = { toolCallId: "script-1", messages: [] };
+const options = { toolCallId: "script-1", messages: [], context: {} };
 
 describe("run_cms_script", () => {
-	beforeEach(async () => {
-		await reset();
-	});
-
 	it("runs a program's CMS calls in order with one refresh, one checkpoint and one revision", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000051");
-		await runInDurableObject(agent, async (instance) => {
-			const { calls, refresh, checkpoint, convergence, metrics, build } = install(instance, {
-				seed: async (cms) => {
-					await cms.settings_update!({ title: "Crumb & Co." });
-					for (const slug of ["rye", "spelt", "oat"]) {
-						await cms.content_create!({ collection: "posts", slug, status: "published", data: {} });
-					}
-					await cms.menu_set_items!({ name: "primary", items: [] });
-					return { done: true };
-				},
-			});
-
-			const tools = await build();
-			const output = await tools.run_cms_script!.execute({ code: "seed" }, options);
-
-			expect(output).toMatchObject({
-				success: true,
-				changed: true,
-				result: { done: true },
-				calls: 5,
-			});
-			expect(calls.map((call) => call.name)).toEqual([
-				"settings_update",
-				"content_create",
-				"content_create",
-				"content_create",
-				"menu_set_items",
-			]);
-			expect(refresh).toHaveBeenCalledOnce();
-			expect(checkpoint).toHaveBeenCalledOnce();
-			expect(convergence.currentRevision()).toBe(1);
-			expect(metrics.finish("finished")?.scriptCalls.content_create).toMatchObject({ calls: 3 });
+		const { calls, refresh, checkpoint, convergence, metrics, build } = install({
+			seed: async (cms) => {
+				await cms.settings_update!({ title: "Crumb & Co." });
+				for (const slug of ["rye", "spelt", "oat"]) {
+					await cms.content_create!({ collection: "posts", slug, status: "published", data: {} });
+				}
+				await cms.menu_set_items!({ name: "primary", items: [] });
+				return { done: true };
+			},
 		});
+
+		const tools = build();
+		const output = await tools.run_cms_script!.execute({ code: "seed" }, options);
+
+		expect(output).toMatchObject({
+			success: true,
+			changed: true,
+			result: { done: true },
+			calls: 5,
+		});
+		expect(calls.map((call) => call.name)).toEqual([
+			"settings_update",
+			"content_create",
+			"content_create",
+			"content_create",
+			"menu_set_items",
+		]);
+		expect(refresh).toHaveBeenCalledOnce();
+		expect(checkpoint).toHaveBeenCalledOnce();
+		expect(convergence.currentRevision()).toBe(1);
+		expect(metrics.finish("finished")?.scriptCalls.content_create).toMatchObject({ calls: 3 });
 	});
 
 	it("leaves a read-only program without sync or a new revision", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000052");
-		await runInDurableObject(agent, async (instance) => {
-			const { refresh, checkpoint, convergence, build } = install(instance, {
-				read: async (cms) => cms.content_get!({ collection: "posts", id: "rye" }),
-			});
-
-			const output = await (await build()).run_cms_script!.execute({ code: "read" }, options);
-
-			expect(output).toMatchObject({ success: true, changed: false });
-			expect(refresh).not.toHaveBeenCalled();
-			expect(checkpoint).not.toHaveBeenCalled();
-			expect(convergence.currentRevision()).toBe(0);
+		const { refresh, checkpoint, convergence, build } = install({
+			read: async (cms) => cms.content_get!({ collection: "posts", id: "rye" }),
 		});
+
+		const output = await build().run_cms_script.execute({ code: "read" }, options);
+
+		expect(output).toMatchObject({ success: true, changed: false });
+		expect(refresh).not.toHaveBeenCalled();
+		expect(checkpoint).not.toHaveBeenCalled();
+		expect(convergence.currentRevision()).toBe(0);
 	});
 
 	it("reports a failed inner call, keeps what completed, and still saves once", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000053");
-		await runInDurableObject(agent, async (instance) => {
-			const { checkpoint, convergence, build } = install(instance, {
-				partial: async (cms) => {
-					await cms.content_create!({ collection: "posts", slug: "rye", data: { title: "Rye" } });
-					await cms.content_create!({ collection: "posts", slug: "bad", data: { title: "Bad" } });
-					return "unreachable";
-				},
-			});
-
-			const output = await (await build()).run_cms_script!.execute({ code: "partial" }, options);
-
-			expect(output).toMatchObject({
-				success: false,
-				changed: true,
-				error: expect.stringContaining("content_create failed: [VALIDATION_ERROR]"),
-			});
-			expect(output.log).toEqual([
-				{ tool: "content_create", ok: true, ref: "rye" },
-				expect.objectContaining({ tool: "content_create", ok: false }),
-			]);
-			expect(checkpoint).toHaveBeenCalledOnce();
-			// The failed entity still forces a direct repair next step.
-			expect(convergence.hasUnresolvedFailures()).toBe(true);
+		const { checkpoint, convergence, build } = install({
+			partial: async (cms) => {
+				await cms.content_create!({ collection: "posts", slug: "rye", data: { title: "Rye" } });
+				await cms.content_create!({ collection: "posts", slug: "bad", data: { title: "Bad" } });
+				return "unreachable";
+			},
 		});
+
+		const output = await build().run_cms_script.execute({ code: "partial" }, options);
+
+		expect(output).toMatchObject({
+			success: false,
+			changed: true,
+			error: expect.stringContaining("content_create failed: [VALIDATION_ERROR]"),
+		});
+		expect(output).toHaveProperty("log", [
+			{ tool: "content_create", ok: true, ref: "rye" },
+			expect.objectContaining({ tool: "content_create", ok: false }),
+		]);
+		expect(checkpoint).toHaveBeenCalledOnce();
+		// The failed entity still forces a direct repair next step.
+		expect(convergence.hasUnresolvedFailures()).toBe(true);
 	});
 
 	it("reuses an identical successful program instead of running it again", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000054");
-		await runInDurableObject(agent, async (instance) => {
-			const { calls, build } = install(instance, {
-				once: async (cms) => cms.settings_update!({ title: "Crumb & Co." }),
-			});
-			const tools = await build();
-
-			await tools.run_cms_script!.execute({ code: "once" }, options);
-			const again = await tools.run_cms_script!.execute({ code: "once" }, options);
-
-			expect(again).toMatchObject({ cached: true, changed: false });
-			expect(calls).toHaveLength(1);
+		const { calls, build } = install({
+			once: async (cms) => cms.settings_update!({ title: "Crumb & Co." }),
 		});
+		const tools = build();
+
+		await tools.run_cms_script!.execute({ code: "once" }, options);
+		const again = await tools.run_cms_script!.execute({ code: "once" }, options);
+
+		expect(again).toMatchObject({ cached: true, changed: false });
+		expect(calls).toHaveLength(1);
+	});
+
+	it("refuses a program's later uploads after a CMS write loses its response", async () => {
+		const { build, calls, checkpoint } = install({
+			lost: async (cms) => {
+				await cms.content_create!({ collection: "posts", slug: "lost", data: {} }).catch(() => {});
+				return cms.upload_media!({ images: [{ url: "https://assets.test/rye.jpg" }] });
+			},
+		});
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected upload"));
+		try {
+			await expect(
+				build().run_cms_script.execute({ code: "lost" }, options),
+			).resolves.toMatchObject({
+				success: false,
+				changed: true,
+				log: [
+					expect.objectContaining({ tool: "content_create", ok: false }),
+					expect.objectContaining({
+						tool: "upload_media",
+						ok: false,
+						error: expect.stringContaining("writes are paused"),
+					}),
+				],
+			});
+			expect(calls.map(({ name }) => name)).toEqual(["content_create"]);
+			expect(fetch).not.toHaveBeenCalled();
+			expect(checkpoint).toHaveBeenCalledOnce();
+		} finally {
+			fetch.mockRestore();
+		}
 	});
 
 	it("is offered only when the loader and the switch are both present", async () => {
-		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000055");
-		await runInDurableObject(agent, async (instance) => {
-			const harness = instance as unknown as {
-				createCmsScriptExecutor: () => Promise<Executor | undefined>;
-			};
-			await expect(harness.createCmsScriptExecutor()).resolves.toBeDefined();
-			const agentEnv = Reflect.get(instance, "env") as Record<string, unknown>;
-			const flag = agentEnv.ENABLE_CMS_SCRIPTS;
-			agentEnv.ENABLE_CMS_SCRIPTS = "false";
-			try {
-				await expect(harness.createCmsScriptExecutor()).resolves.toBeUndefined();
-			} finally {
-				agentEnv.ENABLE_CMS_SCRIPTS = flag;
-			}
-		});
+		const { options } = install({});
+		const base = {
+			...options,
+			runSandboxRead: async (): Promise<never> => {
+				throw new Error("Unexpected sandbox read");
+			},
+			createEntryBodyModel: () => "test/model" as const,
+			availableToolNames: [],
+		};
+		expect(
+			await createCmsTools({ ...base, loader: testEnv.LOADER, scriptsEnabled: true }),
+		).toHaveProperty("run_cms_script");
+		expect(
+			await createCmsTools({ ...base, loader: testEnv.LOADER, scriptsEnabled: false }),
+		).not.toHaveProperty("run_cms_script");
+		expect(await createCmsTools({ ...base, scriptsEnabled: true })).not.toHaveProperty(
+			"run_cms_script",
+		);
 	});
 });
 

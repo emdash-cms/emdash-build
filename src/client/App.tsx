@@ -10,7 +10,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useAgent } from "agents/react";
-import { useAgentChat } from "@cloudflare/ai-chat/react";
+import { useBuilderChat } from "./use-builder-chat.js";
 import { Sidebar, useSidebar } from "@cloudflare/kumo";
 import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
 import { ArrowUpRight } from "@phosphor-icons/react/ArrowUpRight";
@@ -70,6 +70,7 @@ import { useProjectListRefresh } from "./use-project-refresh.js";
 import { useSandboxHeartbeat } from "./sandbox-heartbeat.js";
 import { toasts } from "./toasts.js";
 import {
+	ChatRejection,
 	messageDeliveryStatus,
 	readClientRecoveryState,
 	type ClientRecoveryState,
@@ -125,7 +126,7 @@ function persistRecentProjects(projects?: ProjectSummary[]) {
 	}
 }
 
-function projectTitleFromChat(messages: ReturnType<typeof useAgentChat>["messages"]): string {
+function projectTitleFromChat(messages: ReturnType<typeof useBuilderChat>["messages"]): string {
 	const firstUser = messages.find((message) => message.role === "user");
 	const text = firstUser?.parts
 		?.filter((part) => part.type === "text")
@@ -195,7 +196,7 @@ interface ProjectSession {
 	publishingEnabled?: boolean;
 	projects?: ProjectSummary[];
 	previewUrl?: string;
-	initialMessages?: ReturnType<typeof useAgentChat>["messages"];
+	initialMessages?: ReturnType<typeof useBuilderChat>["messages"];
 }
 
 interface AuthToast {
@@ -278,6 +279,7 @@ function BuilderApp() {
 	const loginPopup = useRef<Window | null>(null);
 	const sessionRef = useRef(session);
 	const navigationSequence = useRef(0);
+	const focusProjectId = useRef<string | undefined>(undefined);
 	const projectPreload = useRef<
 		{ projectId: string; promise: Promise<ProjectSession> } | undefined
 	>(undefined);
@@ -380,10 +382,8 @@ function BuilderApp() {
 			.then((nextSession) => {
 				if (navigationSequence.current !== sequence) return;
 				if (history === "push") window.history.pushState(null, "", `/s/${projectId}`);
+				focusProjectId.current = projectId;
 				setSession(nextSession);
-				window.requestAnimationFrame(() => {
-					document.querySelector<HTMLElement>("[data-project-title]")?.focus();
-				});
 			})
 			.catch(() => {
 				if (navigationSequence.current !== sequence) return;
@@ -394,6 +394,12 @@ function BuilderApp() {
 				if (navigationSequence.current === sequence) setOpeningProjectId(undefined);
 			});
 	}, []);
+
+	useEffect(() => {
+		if (!focusProjectId.current || focusProjectId.current !== session?.projectId) return;
+		focusProjectId.current = undefined;
+		document.querySelector<HTMLElement>("[data-project-title]")?.focus();
+	}, [session?.projectId]);
 
 	useEffect(() => {
 		const onPopState = () => {
@@ -635,6 +641,7 @@ function AppInner({
 	const [serverTurnActive, setServerTurnActive] = useState(false);
 	const [provisionError, setProvisionError] = useState<string>();
 	const [persistenceError, setPersistenceError] = useState<string>();
+	const [interruptedChange, setInterruptedChange] = useState<string>();
 	const saveRetryInFlight = useRef(false);
 	const [consoleLines, setConsoleLines] = useState<string[]>([]);
 	const [consoleOpen, setConsoleOpen] = useState(false);
@@ -883,6 +890,7 @@ function AppInner({
 			}
 			setProvisionError(state.provisionError);
 			setPersistenceError(state.persistenceError);
+			setInterruptedChange(state.interruptedChange);
 			const nextLiveUrl = publishingEnabled
 				? (state.publication?.liveUrl ?? state.deploy?.liveUrl)
 				: undefined;
@@ -946,29 +954,20 @@ function AppInner({
 	}, [agent, persistenceError, persistenceToastId]);
 	useEffect(() => () => toasts.close(persistenceToastId), [persistenceToastId]);
 
-	const chat = useAgentChat({
+	const chat = useBuilderChat({
 		agent,
 		messages: session.initialMessages,
-		getInitialMessages: session.initialMessages !== undefined ? null : resuming ? undefined : null,
-		// Server-initiated build turns can replay a burst of buffered text/tool
-		// parts. Batch external-store notifications so React never receives dozens
-		// of nested synchronous message updates ("maximum update depth exceeded").
-		experimental_throttle: 50,
-		// Switching projects detaches this client without stopping server work.
-		// The explicit Stop action still cancels the active server turn.
-		cancelOnClientAbort: false,
-		// Tell the agent which host the app is loaded from so it can build a
-		// preview URL that routes back here. In dev this is localhost:<port>
-		// (so the preview proxy hits the local worker); in prod it's the real
-		// host. Available on the agent as `options.body.appHost`.
-		body: { appHost: window.location.host },
+		historyUrl: `/agents/builder-agent/${sessionId}/get-messages`,
+		appHost: window.location.host,
 	});
 	const loadRecoveryState = useCallback(
 		() => agent.call<ClientRecoveryState>("getClientRecoveryState"),
 		[agent],
 	);
+	const [initialSendError, setInitialSendError] = useState<string>();
 	const sendInitialMessage = useCallback(
 		(text: string, files: FileUIPart[]) => {
+			setInitialSendError(undefined);
 			const recoveryEpoch = initialRecoveryEpoch.current;
 			const messageId = crypto.randomUUID();
 			const toastId = `initial-send-error:${sessionId}:${messageId}`;
@@ -1028,7 +1027,10 @@ function AppInner({
 				void Promise.resolve()
 					.then(() => chat.sendMessage(message))
 					.then(closeToast)
-					.catch(reconcile);
+					.catch((error: unknown) => {
+						if (!(error instanceof ChatRejection)) return reconcile();
+						if (recoveryEpoch === initialRecoveryEpoch.current) setInitialSendError(error.message);
+					});
 			}
 			send();
 		},
@@ -1205,7 +1207,7 @@ function AppInner({
 	useEffect(() => {
 		activeProject.current = { title: projectTitle, status: projectStatus };
 	}, [projectTitle, projectStatus]);
-	const hasMessages = chat.messages.length > 0;
+	const hasMessages = chat.messages.length > 0 && (started || chat.status !== "submitted");
 	// Bumped by local renames and deletions: a refresh that started before one
 	// carries the old list and must not undo it.
 	const localListChange = useRef(0);
@@ -1315,7 +1317,7 @@ function AppInner({
 	// Track when the first message is sent. Use View Transitions API
 	// for the landing → build morph when available.
 	useEffect(() => {
-		if (chat.messages.length === 0 || started) return;
+		if (!hasMessages || started) return;
 		if (window.location.pathname !== `/s/${sessionId}`) {
 			window.history.replaceState(null, "", `/s/${sessionId}`);
 		}
@@ -1329,10 +1331,10 @@ function AppInner({
 		} else {
 			setStarted(true);
 		}
-	}, [chat.messages.length, sessionId, started]);
+	}, [hasMessages, sessionId, started]);
 
 	useEffect(() => {
-		if (chat.messages.length === 0) return;
+		if (!hasMessages) return;
 		const title = projectTitleFromChat(chat.messages);
 		if (customProjectTitle.current) return;
 		if (initialProjectTitle.current !== "Untitled site" && initialProjectTitle.current !== title) {
@@ -1340,10 +1342,10 @@ function AppInner({
 			return;
 		}
 		setProjectTitle(title);
-	}, [chat.messages]);
+	}, [chat.messages, hasMessages]);
 
 	useEffect(() => {
-		if (chat.messages.length === 0) return;
+		if (!hasMessages) return;
 		setRecentProjects((projects) => {
 			const next = upsertActiveProject(
 				projects,
@@ -1353,17 +1355,17 @@ function AppInner({
 			if (next !== projects) persistRecentProjects(next);
 			return next;
 		});
-	}, [chat.messages.length, projectTitle, projectStatus, sessionId, resuming]);
+	}, [hasMessages, projectTitle, projectStatus, sessionId, resuming]);
 
 	useEffect(() => {
-		if (chat.messages.length === 0) return;
+		if (!hasMessages) return;
 		projectUpdateTimer.current = window.setTimeout(() => {
 			void writeProject(projectTitle, projectStatus).catch(() =>
 				showProjectWriteFailure(projectTitle, projectStatus),
 			);
 		}, 500);
 		return () => window.clearTimeout(projectUpdateTimer.current);
-	}, [chat.messages.length, projectStatus, projectTitle, showProjectWriteFailure, writeProject]);
+	}, [hasMessages, projectStatus, projectTitle, showProjectWriteFailure, writeProject]);
 
 	const renameProject = useCallback(
 		async (title: string) => {
@@ -1606,14 +1608,15 @@ function AppInner({
 		initialGeneration,
 		status,
 	});
-	const stopGeneration = useCallback(async () => {
-		const generationId =
-			initialGeneration && isInitialGenerationActive(initialGeneration.status)
-				? initialGeneration.id
-				: undefined;
-		const stopped = await agent.call<boolean>("stopGeneration", [generationId], WAIT_FOR_RESULT);
-		if (!stopped) throw new Error("Could not confirm the build stopped. Check its activity.");
-	}, [agent, initialGeneration?.id, initialGeneration?.status]);
+	const acknowledgeInterruptedChange = useCallback(async () => {
+		if (!interruptedChange) return;
+		const acknowledged = await agent.call<boolean>("acknowledgeInterruptedChange", [
+			interruptedChange,
+		]);
+		if (!acknowledged) throw new Error("Could not confirm the review.");
+		setInterruptedChange((current) => (current === interruptedChange ? undefined : current));
+		chat.clearError();
+	}, [agent, chat.clearError, interruptedChange]);
 	const setupAnswer = setupAnswerForDetails(replyMessages, detailsMessage?.id ?? detailsId);
 	const loadPreviewThumbnail = useCallback(
 		(shotId: string) => {
@@ -1643,6 +1646,8 @@ function AppInner({
 		return (
 			<LandingView
 				onSubmitMessage={sendInitialMessage}
+				submitting={chat.status === "submitted"}
+				sendError={initialSendError}
 				account={account}
 				appearance={appearance}
 				onAppearanceChange={onAppearanceChange}
@@ -1690,6 +1695,8 @@ function AppInner({
 					<LandingView
 						embedded
 						onSubmitMessage={sendInitialMessage}
+						submitting={chat.status === "submitted"}
+						sendError={initialSendError}
 						account={account}
 						appearance={appearance}
 						onAppearanceChange={onAppearanceChange}
@@ -1779,7 +1786,9 @@ function AppInner({
 										buildDurationMs={buildDurationMs}
 										suggestions={suggestions}
 										draftStorageKey={`emdash-build:chat-draft:${sessionId}`}
-										onStopGeneration={stopGeneration}
+										onAcknowledgeInterruptedChange={
+											interruptedChange ? acknowledgeInterruptedChange : undefined
+										}
 										loadRecoveryState={loadRecoveryState}
 										loadPreviewThumbnail={loadPreviewThumbnail}
 										onPreviewSite={() => {
@@ -1922,6 +1931,8 @@ function NewSiteSidebarTrigger() {
 
 function LandingView({
 	onSubmitMessage,
+	submitting,
+	sendError,
 	account,
 	embedded = false,
 	appearance,
@@ -1931,6 +1942,8 @@ function LandingView({
 	onOpenProjects,
 }: {
 	onSubmitMessage: (text: string, photos: FileUIPart[]) => void;
+	submitting: boolean;
+	sendError?: string;
 	account: AccountStatus;
 	embedded?: boolean;
 	appearance: Appearance;
@@ -1952,9 +1965,7 @@ function LandingView({
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
 		const text = input.trim();
-		if (!text || photosPending) return;
-		setInput("");
-		setPhotos([]);
+		if (!text || photosPending || submitting) return;
 		onSubmitMessage(text, photos);
 	};
 
@@ -2080,7 +2091,7 @@ function LandingView({
 									actions={
 										<button
 											type="submit"
-											disabled={!input.trim() || photosPending}
+											disabled={!input.trim() || photosPending || submitting}
 											className="flex h-9 items-center gap-1.5 rounded-full bg-text-primary ps-4 pe-3 text-sm font-medium text-surface-raised transition-[background-color,color,scale] duration-150 hover:opacity-90 active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:bg-border disabled:text-text-tertiary disabled:active:scale-100"
 										>
 											Build <ArrowUp size={15} weight="bold" aria-hidden="true" />
@@ -2088,6 +2099,11 @@ function LandingView({
 									}
 								/>
 							</div>
+							{sendError ? (
+								<p className="mt-2 text-sm text-danger" role="alert">
+									{sendError}
+								</p>
+							) : null}
 						</form>
 						<div className="landing-form mt-4 flex flex-wrap justify-center gap-2">
 							{LANDING_PROMPTS.map((suggestion) => (

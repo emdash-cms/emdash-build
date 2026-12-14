@@ -14,11 +14,11 @@ async function saveThumbnail(
 	mediaType = "image/png",
 ) {
 	await runInDurableObject(agent, (instance) => {
-		const save = Reflect.get(instance, "savePreviewThumbnail") as (
-			id: string,
-			shot: { base64: string; mediaType: string },
-		) => void;
-		save.call(instance, shotId(index), { base64, mediaType });
+		instance["preview"].saveThumbnail(
+			shotId(index),
+			{ base64, mediaType },
+			instance.state.initialGeneration?.previewShotId,
+		);
 	});
 }
 
@@ -29,17 +29,13 @@ describe("builder preview thumbnails", () => {
 		const agent = testEnv.BuilderAgent.getByName("55555555-5555-4555-8555-555555555555");
 		const screenshot = "cGljdHVyZQ==";
 		const result = await runInDurableObject(agent, async (instance) => {
-			const save = Reflect.get(instance, "savePreviewThumbnail") as (
-				id: string,
-				shot: { base64: string; mediaType: string },
-			) => void;
 			const callbacks: Parameters<typeof createTools>[1] = {
 				reloadPreview: async () => {},
 				checkpointSite: async () => {},
 				restartDevServer: async () => ({ success: true }),
 				offerClone: () => ({ success: true }),
 				capturePreview: async () => ({ ok: true, base64: screenshot, mediaType: "image/png" }),
-				savePreviewThumbnail: (id, shot) => save.call(instance, id, shot),
+				savePreviewThumbnail: (id, shot) => instance["preview"].saveThumbnail(id, shot),
 			};
 			const tools = createTools({} as never, callbacks, { previewImagesEnabled: true });
 			const output = await (tools.view_preview.execute as () => Promise<unknown>)();

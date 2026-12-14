@@ -124,16 +124,9 @@ async function chat({
 	socketUrl.protocol = socketUrl.protocol === "https:" ? "wss:" : "ws:";
 	const socket = new WebSocket(socketUrl, { headers: { Cookie: cookie } });
 
-	function sendChat(id, messages) {
+	function sendChat(id, message) {
 		socket.send(
-			JSON.stringify({
-				type: "cf_agent_use_chat_request",
-				id,
-				init: {
-					method: "POST",
-					body: JSON.stringify({ messages, trigger: "submit-message", appHost: baseUrl.host }),
-				},
-			}),
+			JSON.stringify({ type: "builder_chat_submit", id, message, appHost: baseUrl.host }),
 		);
 	}
 
@@ -181,12 +174,10 @@ async function chat({
 			if (questionnaireAnswered || !questionsPending(messages)) return;
 			questionnaireObserved = true;
 			questionnaireAnswered = true;
-			sendChat(`smoke-answer-${Date.now()}`, [...messages, userMessage(brief.answer)]);
+			sendChat(`smoke-answer-${Date.now()}`, userMessage(brief.answer));
 		}
 
-		// The SDK doesn't echo a connection's own turns back to it as
-		// cf_agent_chat_messages, so read the saved history instead. The reply
-		// can be saved just after its turn record, so retry briefly.
+		// The interview is ready for an answer once its questionnaire is in saved history.
 		async function answerSavedQuestions() {
 			const deadline = Date.now() + 15_000;
 			while (!questionnaireAnswered && phase !== "done" && Date.now() < deadline) {
@@ -284,12 +275,12 @@ async function chat({
 				fail("Could not read the message history when the build started.");
 				return;
 			}
-			const messages = await waitForReply(countBefore);
+			await waitForReply(countBefore);
 			if (phase === "done") return;
 			followUpId = `smoke-follow-up-${Date.now()}`;
 			phase = "following-up";
 			console.error("smoke: follow-up");
-			sendChat(followUpId, [...messages, userMessage(brief.followUp)]);
+			sendChat(followUpId, userMessage(brief.followUp));
 		}
 
 		async function completeFollowUp(state, turn) {
@@ -352,8 +343,12 @@ async function chat({
 			if (message.type === "console" && /^Setup attempt \d+:/.test(message.text)) {
 				console.error(`smoke: ${message.text}`);
 			}
-			if (message.type === "cf_agent_chat_messages") {
-				answerQuestions(Array.isArray(message.messages) ? message.messages : []);
+			if (message.type === "builder_chat_ack" && message.error) {
+				fail(`Chat admission failed: ${message.error}`);
+				return;
+			}
+			if (message.type === "builder_chat_update" && message.error) {
+				fail(`Chat turn failed: ${message.error}`);
 				return;
 			}
 			if (message.type !== "cf_agent_state" || phase === "done") return;
@@ -374,8 +369,10 @@ async function chat({
 				return;
 			}
 			const turn = latestState?.lastTurnMetrics;
-			if (!turn || turns.has(turn.turnId)) return;
-			turns.set(turn.turnId, turn);
+			if (!turn) return;
+			const turnKey = `${turn.turnId}:${turn.kind}`;
+			if (turns.has(turnKey)) return;
+			turns.set(turnKey, turn);
 			console.error(`smoke: ${turn.kind} turn ${turn.outcome} in ${turn.wallMs}ms`);
 			try {
 				if (askedQuestions(turn)) {
@@ -400,7 +397,7 @@ async function chat({
 			}
 		});
 		socket.addEventListener("open", () => {
-			sendChat(`smoke-${Date.now()}`, [userMessage(brief.prompt)]);
+			sendChat(`smoke-${Date.now()}`, userMessage(brief.prompt));
 		});
 	});
 }

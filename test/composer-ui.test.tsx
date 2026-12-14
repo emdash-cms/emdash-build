@@ -575,11 +575,11 @@ describe("chat action recovery", () => {
 					status: "streaming",
 					setMessages: vi.fn(),
 					clearError: vi.fn(),
+					stop: async () => {
+						throw new Error("RPC response dropped");
+					},
 				})}
 				initialGeneration={{ id: "generation-1", status: "building" }}
-				onStopGeneration={async () => {
-					throw new Error("RPC response dropped");
-				}}
 				loadRecoveryState={loadRecoveryState}
 			/>,
 		);

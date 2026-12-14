@@ -354,12 +354,8 @@ describe("chat transcript", () => {
 		const user = userEvent.setup();
 		const sendMessage = vi.fn(async () => {});
 		const stop = vi.fn();
-		const onStopGeneration = vi.fn(async () => {});
 		const view = render(
-			<ChatPanel
-				chat={chat([], { isStreaming: true, status: "streaming", sendMessage, stop })}
-				onStopGeneration={onStopGeneration}
-			/>,
+			<ChatPanel chat={chat([], { isStreaming: true, status: "streaming", sendMessage, stop })} />,
 		);
 		const composer = screen.getByRole("textbox", { name: "Message EmDash" });
 		const action = screen.getByRole("button", { name: "Stop generating" });
@@ -380,7 +376,6 @@ describe("chat transcript", () => {
 
 		await user.click(screen.getByRole("button", { name: "Stop generating" }));
 		expect(stop).toHaveBeenCalledOnce();
-		expect(onStopGeneration).toHaveBeenCalledOnce();
 		expect(document.activeElement).toBe(composer);
 		view.rerender(<ChatPanel chat={chat([], { sendMessage, stop })} />);
 		expect(sendMessage).not.toHaveBeenCalled();

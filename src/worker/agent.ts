@@ -1,22 +1,24 @@
-/**
- * BuilderAgent Durable Object.
- *
- * Extends AIChatAgent to get automatic message persistence,
- * resumable streaming, and useAgentChat compatibility on the client.
- *
- * Owns a sandbox container where the EmDash site runs.
- */
-
-import { AIChatAgent } from "@cloudflare/ai-chat";
-import type {
-	ChatRecoveryConfig,
-	ChatRecoveryContext,
-	ChatRecoveryExhaustedContext,
-	ChatRecoveryOptions,
-	ChatResponseResult,
-	OnChatMessageOptions,
-} from "@cloudflare/ai-chat";
+import { Sessions } from "agents/sessions";
+import type { UIMessage } from "ai";
+import { BuilderHarness, BUILD_STEP_CAP } from "./builder/harness.js";
+import { BuilderInbox, digest, type Turn, type Phase } from "./builder/inbox.js";
+import { createBuilderReplyUpdate, finishInterruptedReply } from "./builder/projection.js";
 import {
+	readHistory,
+	seedRoot,
+	userContent,
+	streamDisplayHistory,
+	trimDisplayHistory,
+} from "./builder/history.js";
+import { createCmsClient } from "./builder/cms/client.js";
+import { createCmsTools, validateLiveBlockContracts } from "./builder/cms/tools.js";
+import {
+	parseBuilderChatRequest,
+	type BuilderChatRequest,
+	type BuilderChatUpdate,
+} from "../shared/builder-chat.js";
+import {
+	Agent,
 	callable,
 	getCurrentAgent,
 	type AgentContext,
@@ -25,30 +27,10 @@ import {
 	type WSMessage,
 } from "agents";
 import { artifactsCloneCommand, artifactsGitEnv, redactArtifactsToken } from "./artifacts-auth.js";
+import { SessionCheckpoints, type BackupOptions } from "./builder/checkpoints.js";
+import { BuilderPreview } from "./builder/preview.js";
 import {
-	isAdminPreviewPath,
-	normalizePreviewPath,
-	previewDocumentPath,
-} from "../shared/preview-navigation.js";
-import { settleWithin } from "./preview-cache.js";
-import {
-	streamText,
-	generateText,
-	convertToModelMessages,
-	createUIMessageStream,
-	createUIMessageStreamResponse,
-	hasToolCall,
-	isStepCount,
-	jsonSchema,
-	tool,
-	toUIMessageStream,
-	type ToolSet,
-} from "ai";
-import { z } from "zod";
-import {
-	createMediaTools,
 	createTools,
-	mapLimit,
 	SITE_PATH,
 	CANONICAL_WORKER_TS,
 	CANONICAL_WRANGLER_JSONC,
@@ -59,17 +41,12 @@ import {
 	ensureBuilderViteConfig,
 	previewScreenshotCommand,
 	readFilesFromSandbox,
-	refreshLiveTypes,
-	reportingRestores,
-	typeDeclarationsForModel,
 	type DeployResult,
 } from "./tools.js";
-import { buildInterviewPrompt, buildHoldingPrompt, buildBuildPrompt } from "./prompts.js";
+import { buildInterviewPrompt, buildBuildPrompt } from "./prompts.js";
 import {
 	recordBuilderMilestone,
 	recordPersonalizationMilestone,
-	classifyBuildTurn,
-	capturedPreviewShotId,
 	summarizeInitialBuildBenchmark,
 	type BuilderMilestone,
 	type BuilderReadinessState,
@@ -82,35 +59,17 @@ import type { ClientRecoveryState } from "../shared/client-recovery.js";
 import { EXPORTED_SITE_NODE_VERSIONS } from "../shared/exported-site.js";
 import { previewTokenForRoute, previewTokenFromUrl } from "./recovery.js";
 import { SerialTaskQueue } from "./serial-task-queue.js";
-import {
-	createAskQuestionsTool,
-	FIRST_INTERVIEW_TOOL_CHOICE,
-	shouldRecordBuildEligibility,
-} from "./questionnaire.js";
+import { createAskQuestionsTool } from "./questionnaire.js";
 import { findPendingQuestionnaire, readQuestionnaireSubmission } from "../shared/questionnaire.js";
 import {
 	isInitialGenerationActive,
 	type InitialGeneration,
 	type InitialGenerationStatus,
 } from "../shared/initial-generation.js";
-import { withReasoningDurations } from "./reasoning-duration.js";
-import {
-	closeInterruptedToolCalls,
-	markChatTurnFinished,
-	markChatTurnStarted,
-	planChatRecovery,
-	replyErrors,
-	replyStreamOptions,
-	shouldAutoStartInitialBuild,
-	shouldSkipSiteReadyTurn,
-	stashedTurnMetrics,
-	toolCallOutcome,
-	type ChatRecoveryPlan,
-} from "./turn-gate.js";
 import { AccountAuthStore, type IdentityBindings } from "./account-auth.js";
 import { readVerifiedAgentAuth, type VerifiedAgentAuth } from "./agent-authorization.js";
 import { BUILD_ACTIVITY_TTL_MS, type ProjectCatalogItem } from "./project-catalog-contract.js";
-import { imageSourcesFrom, type ImageSources } from "./image-sources.js";
+import { imageSourcesFrom } from "./image-sources.js";
 import { suggestNextSteps, suggestionContext, type Suggestion } from "./suggestions.js";
 import {
 	INITIAL_SCAFFOLD_PATHS,
@@ -120,56 +79,16 @@ import {
 	type InitialScaffoldContext,
 } from "./initial-scaffold.js";
 import { drainProvisionTasks, preparedDependenciesCommand } from "./provisioning.js";
-import {
-	CMS_SCRIPT_TOOL,
-	CMS_SCRIPT_TOOLS,
-	CmsScriptRun,
-	DeferredSiteSync,
-	cmsScriptOutput,
-	createCmsScriptExecutor,
-	createCmsScriptTool,
-	type CmsScriptTarget,
-} from "./cms-script.js";
-import type { Executor } from "@cloudflare/codemode";
-import {
-	BuildConvergence,
-	canCompleteBuild,
-	mutationKey,
-	prepareBuildStep,
-	releaseStepPreviewImages,
-	type MutationScope,
-} from "./build-convergence.js";
-import {
-	BUILDER_MODEL_ID,
-	BUILDER_REASONING_EFFORT,
-	builderProviderOptions,
-	createBuilderModel,
-	prepareBuildTurnStep,
-	requestedReasoningEffort,
-} from "./model.js";
-import {
-	McpToolFailureGuard,
-	ToolInputWhitespaceGuard,
-	adaptMcpToolSchema,
-	batchEntryCreateArgs,
-	contentMutationFailureKey,
-	mcpToolDescription,
-	normalizeMcpToolArgs,
-	reserveBatchSlugs,
-	stagedLiveUpdate,
-} from "./mcp-tool-guard.js";
+import { CMS_SCRIPT_TOOL } from "./cms-script.js";
+import { BuildConvergence } from "./build-convergence.js";
+import { BUILDER_MODEL_ID, createBuilderModel } from "./model.js";
 import {
 	snapshotCloneCommand,
 	canReuseFinalSnapshotForTurn,
-	canSkipFinalSnapshot,
 	publishStagingCommand,
-	SNAPSHOT_GIT_DIR,
-	snapshotCommitCommand,
-	snapshotPushCommand,
-	snapshotStagingCommand,
+	SNAPSHOT_PATH,
 } from "./session-snapshot.js";
 import { renderErrorSummary } from "./render-diagnostics.js";
-import { compactFollowUpContext } from "./follow-up-context.js";
 import {
 	assertSnapshotGeneration,
 	captureStaticSiteSnapshot,
@@ -196,17 +115,9 @@ import { ProviderControlPlaneError, type ProviderControlPlane } from "./provider
 import {
 	TurnMetrics,
 	timeSync,
-	type TurnMetricsInit,
 	type TurnMetricsRecord,
 	turnMetricsForState,
 } from "./turn-metrics.js";
-import {
-	validateBlockRendererContract,
-	type BlockContractEvidence,
-	type BlockRendererValidationResult,
-	type ValidatedBlocksField,
-} from "./block-renderer-validation.js";
-
 import {
 	DEV_SERVER_PROCESS_PREFIX,
 	isSandboxInterruption,
@@ -272,14 +183,11 @@ interface CloneInfo {
 
 const PREPARED_TEMPLATES_PATH = "/home/user/.prepared";
 const BUILDER_TEMPLATE_DIR = "builder-cloudflare";
-const SNAPSHOT_PATH = "/tmp/emdash-build-session-snapshot";
 const PUBLISH_PATH = "/tmp/emdash-build-publish";
 const DEPLOY_PATH = "/tmp/emdash-build-deploy";
 const DEPLOY_HOME = "/tmp/emdash-build-deploy-home";
-const SNAPSHOT_PUSH_TIMEOUT_SECONDS = 45;
 const ARTIFACTS_WRITE_TOKEN_TTL_SECONDS = 900;
 const PUBLISH_STAGING_TIMEOUT_SECONDS = 110;
-const BACKUP_FAILURE_COOLDOWN_MS = 60_000;
 /** How long opening a site waits in the queue for a sandbox slot before giving up. */
 const SANDBOX_WAIT_MAX_MS = 10 * 60_000;
 const SLOTS_BUSY = "Every build slot is still busy. Try again in a few minutes.";
@@ -299,17 +207,6 @@ type PublishRunPhase =
 const BUILD_ACTIVITY_RENEW_MS = BUILD_ACTIVITY_TTL_MS / 3;
 /** Work running longer than this is presumed hung and stops counting as building. */
 const BUILD_ACTIVITY_MAX_MS = 60 * 60_000;
-
-function isTransientSnapshotPushFailure(result: {
-	exitCode?: number;
-	stdout?: string;
-	stderr?: string;
-}): boolean {
-	if (result.exitCode === 124) return false;
-	return /\bHTTP 5\d\d\b|unexpected disconnect|remote end hung up|network connection lost/i.test(
-		`${result.stderr ?? ""}\n${result.stdout ?? ""}`,
-	);
-}
 
 /**
  * Pre-include EmDash's content validation `zod` entry in the SSR dep optimizer.
@@ -335,42 +232,9 @@ const SSR_OPTIMIZE_EXCLUDES = ["astro/app/manifest"];
 
 /** TTL for the read token handed to the user for a local `git clone` (1 hour). */
 const CLONE_TOKEN_TTL_SECONDS = 3600;
-/** Step cap for one build turn; see the streamText call in onChatMessage. */
-const BUILD_STEP_CAP = 256;
-/**
- * Entry bodies are independent model calls with no tools, so they draft in
- * parallel; publishing them through the dev server stays serial.
- */
-const ENTRY_BODY_CONCURRENCY = 6;
-/** Reasoning counts against the limit, so leave room for it on top of 3-6 paragraphs. */
-const ENTRY_BODY_MAX_OUTPUT_TOKENS = 4096;
 
 /** Max console lines retained in memory for reload rehydration. */
 const CONSOLE_BUFFER_MAX = 500;
-const PREVIEW_THUMBNAIL_MAX_BASE64_LENGTH = 1_800_000;
-/** Non-root preview routes re-rendered after each mutation, alongside `/`. */
-const MAX_VIEWED_PREVIEW_PATHS = 2;
-/** Connections whose current route is remembered (covers reconnects and a few tabs). */
-const MAX_TRACKED_PREVIEW_CLIENTS = 4;
-/**
- * Bound an on-demand route render so a hung dev server cannot pin the caller.
- * Generous on purpose: the toolbar releases its lock after 8s and reloads a
- * second time when this resolves, so a slow render still reaches the user.
- */
-const PREVIEW_ROUTE_REFRESH_TIMEOUT_MS = 60_000;
-/** Restarts of one turn whose stream failed in place before it ends with the error. */
-const MAX_IN_PLACE_RESTARTS = 2;
-/**
- * Restarts of one turn that evictions keep interrupting before it streams:
- * five attempts in all, as the chat SDK allows a turn it recovers itself.
- */
-const MAX_WAKE_RESTARTS = 4;
-/** What restartInterruptedTurn tells the turn it enqueues. */
-type InterruptedTurnRestart = { pastGate: boolean } | { giveUp: "error" | "superseded" };
-/** The error a turn ends with once evictions have interrupted it too often. */
-const INTERRUPTED_TOO_OFTEN =
-	"This reply was interrupted too many times, so it stopped. Send your message again to retry.";
-const PREVIEW_THUMBNAIL_LIMIT = 6;
 
 /**
  * Committed into every scaffolded site so a local clone is self-explanatory.
@@ -414,55 +278,6 @@ EmDash docs for deploying to your own account: https://emdashcms.com/docs
   \`pnpm dev\`/\`pnpm build\` recreate them.
 - Secrets in \`.dev.vars\` are not included, by design.
 `;
-
-/** Artifacts repos hold session state as git; node_modules etc. ride the .gitignore. */
-const ARTIFACTS_GIT_USER = "EmDash Build";
-const ARTIFACTS_GIT_EMAIL = "agent@emdash.build";
-
-const MUTATING_MCP_TOOLS = new Set([
-	"schema_create_collection",
-	"schema_create_field",
-	"schema_update_block_type",
-	"content_create",
-	"content_update",
-	"content_publish",
-	"content_unpublish",
-	"content_delete",
-	"content_permanent_delete",
-	"content_duplicate",
-	"taxonomy_create",
-	"taxonomy_create_term",
-	"taxonomy_update_term",
-	"taxonomy_delete_term",
-	"byline_create",
-	"byline_update",
-	"settings_update",
-	"menu_create",
-	"menu_update",
-	"menu_set_items",
-]);
-
-async function withBuildMutation<T>(
-	convergence: MutationScope,
-	operation: () => Promise<T>,
-	key?: string,
-	cacheResult: (result: T) => boolean = () => true,
-): Promise<T> {
-	return convergence.runMutation(operation, { key, cacheResult });
-}
-
-/** What a mutation syncs afterwards; a CMS program defers it to the program's end. */
-export interface SiteSync {
-	refreshPreview(): Promise<void>;
-	checkpoint(): Promise<void>;
-}
-
-interface BackupOptions {
-	quiet?: boolean;
-	skipIfUnchanged?: boolean;
-	/** Return once the snapshot is committed; upload it in the background. */
-	background?: boolean;
-}
 
 interface SiteRecoveryResult {
 	ready: boolean;
@@ -575,31 +390,10 @@ function releaseArtifactsRepo(repo: Disposable): void {
 	repo[Symbol.dispose]?.();
 }
 
-function isChatRequestMessage(message: WSMessage): boolean {
-	if (typeof message !== "string") return false;
-	try {
-		return (JSON.parse(message) as { type?: unknown }).type === "cf_agent_use_chat_request";
-	} catch {
-		return false;
-	}
-}
-
-function isChatResumeRequest(message: WSMessage): boolean {
-	if (typeof message !== "string") return false;
-	try {
-		return (JSON.parse(message) as { type?: unknown }).type === "cf_agent_stream_resume_request";
-	} catch {
-		return false;
-	}
-}
-
-function cancelledChatRequestId(message: WSMessage): string | undefined {
+function readFrame(message: WSMessage): { type?: string; id?: string } | undefined {
 	if (typeof message !== "string") return;
 	try {
-		const parsed = JSON.parse(message) as { type?: unknown; id?: unknown };
-		return parsed.type === "cf_agent_chat_request_cancel" && typeof parsed.id === "string"
-			? parsed.id
-			: undefined;
+		return JSON.parse(message);
 	} catch {
 		return;
 	}
@@ -608,6 +402,7 @@ function cancelledChatRequestId(message: WSMessage): string | undefined {
 /** Persisted, client-broadcast session state. Must not hold secrets. */
 export interface BuilderState extends BuilderReadinessState {
 	siteReady: boolean;
+	interruptedChange?: string;
 	initialGeneration?: InitialGeneration;
 	/** Whether the first full build turn has begun (persists across DO eviction). */
 	buildStarted?: boolean;
@@ -721,98 +516,6 @@ function isLocalHostname(host: string): boolean {
 }
 
 /**
- * Extract human-readable text from an MCP tool result. MCP results carry a
- * `content` array of typed parts; text parts hold the message (including error
- * details when `isError` is set).
- */
-/**
- * Repair tool arguments where the model serialized a structured value to a
- * JSON string. Smaller models frequently send `data: "{...}"` for an object
- * (or `"[...]"` for an array) parameter, which MCP rejects with a type error.
- * Schema-driven: for each top-level property typed `object`/`array`, if the
- * received value is a string that parses to the expected shape, replace it with
- * the parsed value. Nested object properties are coerced one level deep too
- * (e.g. a stringified field inside `data`).
- */
-function coerceJsonArgs(
-	args: Record<string, unknown>,
-	inputSchema: unknown,
-): { args: Record<string, unknown>; repaired: string[] } {
-	const props = (
-		inputSchema as {
-			properties?: Record<
-				string,
-				{ type?: string; additionalProperties?: unknown; properties?: unknown; items?: unknown }
-			>;
-		}
-	)?.properties;
-	if (!props || typeof args !== "object" || args === null) return { args, repaired: [] };
-	const out: Record<string, unknown> = { ...args };
-	const repaired: string[] = [];
-	for (const [key, schema] of Object.entries(props)) {
-		if (typeof out[key] !== "string") continue;
-		const type = schema?.type;
-		const isArray = type === "array" || schema?.items != null;
-		const isObject =
-			type === "object" ||
-			(type == null && (schema?.additionalProperties != null || schema?.properties != null));
-		if (isArray || isObject) {
-			const parsed = tryParseShaped(out[key] as string, isArray ? "array" : "object");
-			if (parsed !== undefined) {
-				out[key] = parsed;
-				repaired.push(key);
-			}
-		}
-	}
-	// One level deeper into a top-level object (e.g. content_create `data`),
-	// where individual field values may also arrive as stringified JSON.
-	for (const key of Object.keys(out)) {
-		const val = out[key];
-		if (val && typeof val === "object" && !Array.isArray(val)) {
-			const inner = val as Record<string, unknown>;
-			const copy: Record<string, unknown> = { ...inner };
-			for (const [k, v] of Object.entries(inner)) {
-				if (typeof v === "string" && (v.startsWith("{") || v.startsWith("["))) {
-					const parsed = tryParseShaped(v, v.startsWith("[") ? "array" : "object");
-					if (parsed !== undefined) {
-						copy[k] = parsed;
-						repaired.push(`${key}.${k}`);
-					}
-				}
-			}
-			if (repaired.some((r) => r.startsWith(`${key}.`))) out[key] = copy;
-		}
-	}
-	return { args: out, repaired };
-}
-
-/** Parse `text` as JSON and return it only if it matches the expected shape. */
-function tryParseShaped(text: string, type: "object" | "array"): unknown {
-	try {
-		const parsed = JSON.parse(text);
-		const ok =
-			type === "array"
-				? Array.isArray(parsed)
-				: parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
-		return ok ? parsed : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * Heuristic: does an MCP error message look like a transient dev-server hiccup
- * (the Vite SSR optimizer re-bundling a newly-discovered dep, a mid-reload
- * 500, or a dropped connection) rather than a real tool-level error? Those
- * self-heal, so we retry through them instead of surfacing them to the model.
- */
-function isTransientDevServerError(text: string): boolean {
-	return /optimize deps|deps_ssr|does not exist|program reload|internal server error|server error|econnrefused|connection refused|fetch failed|socket hang up|502|503|504/i.test(
-		text,
-	);
-}
-
-/**
  * Turn a thrown turn error into a short, user-facing message. Container drains
  * on a new-version rollout (and cold-start races) are transient -- the fix is
  * to wait a moment and resend -- so we say so rather than showing a raw stack
@@ -821,7 +524,12 @@ function isTransientDevServerError(text: string): boolean {
 function friendlyTurnError(error: unknown): string {
 	const m = error instanceof Error ? error.message : String(error);
 	// The owner can act on this one as it stands.
-	if (m === SLOTS_BUSY) return m;
+	if (
+		m === SLOTS_BUSY ||
+		m === "Guest project limit reached. Sign in to keep building." ||
+		m === "Project ownership is changing. Sign in again to continue."
+	)
+		return m;
 	if (
 		/rollout|signalled the container to exit|container .*(exit|not ready|unavailable|starting)|no container instance|failed to start|container is not running|network connection lost|blockConcurrencyWhile|durable object.*reset|internal error/i.test(
 			m,
@@ -832,548 +540,35 @@ function friendlyTurnError(error: unknown): string {
 	return "Something went wrong on that turn. Please try again in a moment.";
 }
 
-/** True for retryable Workers AI errors (capacity/rate limits, transient unavailability). */
-function isTransientAiError(message: string): boolean {
-	return /capacity temporarily exceeded|\b3040\b|rate.?limit|too many requests|\b429\b|overloaded|temporarily unavailable|no healthy|please try again/i.test(
-		message,
-	);
-}
-
-function mcpResultText(result: unknown): string {
-	const content = (result as { content?: Array<{ type?: string; text?: string }> })?.content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter((p) => p?.type === "text" && typeof p.text === "string")
-		.map((p) => p.text)
-		.join(" ")
-		.trim();
-}
-
-/** Parse the JSON text block of an MCP success envelope; `undefined` if it isn't JSON. */
-function mcpResultJson(result: unknown): unknown {
-	const text = mcpResultText(result);
-	if (!text) return undefined;
-	try {
-		return JSON.parse(text);
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * Best-effort extraction of the created item's id from a content_create MCP
- * result (the payload is JSON text, and the envelope shape varies:
- * `{ item }`, `{ data: { item } }`, or a bare id). Only used for the batch
- * result summary, so a miss is non-fatal.
- */
-function extractContentId(result: unknown): string | undefined {
-	const text = mcpResultText(result);
-	if (!text) return undefined;
-	try {
-		const parsed = JSON.parse(text) as {
-			id?: string;
-			item?: { id?: string };
-			data?: { id?: string; item?: { id?: string } };
-		};
-		return parsed.item?.id ?? parsed.data?.item?.id ?? parsed.id ?? parsed.data?.id;
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * Collect the field slugs from a `schema_get_collection` MCP result. The
- * envelope shape varies (`{ fields }`, `{ item: { fields } }`,
- * `{ data: { fields } }`, ...), so probe the likely roots. Used to filter a
- * batch entry's data down to real schema fields.
- */
-function collectFieldSlugs(parsed: unknown): Set<string> {
-	const slugs = new Set<string>();
-	const p = parsed as Record<string, any>;
-	const roots = [p, p?.item, p?.data, p?.data?.item, p?.collection, p?.data?.collection];
-	for (const root of roots) {
-		const fields = (root as { fields?: unknown } | undefined)?.fields;
-		if (!Array.isArray(fields)) continue;
-		for (const f of fields) {
-			const slug = (f as { slug?: unknown; name?: unknown })?.slug ?? (f as any)?.name;
-			if (typeof slug === "string") slugs.add(slug);
-		}
-	}
-	return slugs;
-}
-
-const schemaSlug = z
-	.string()
-	.min(1)
-	.max(63)
-	.regex(/^[a-z][a-z0-9_]*$/);
-// Mirrors EmDash 1.1's RESERVED_FIELD_SLUGS for collection-plan preflight.
-// Core remains authoritative; this prevents an otherwise-valid batch from
-// partially mutating before schema_create_field reports the reserved name.
-const RESERVED_COLLECTION_FIELD_SLUGS = new Set([
-	"id",
-	"slug",
-	"status",
-	"author_id",
-	"primary_byline_id",
-	"created_at",
-	"updated_at",
-	"published_at",
-	"scheduled_at",
-	"deleted_at",
-	"version",
-	"live_revision_id",
-	"draft_revision_id",
-	"terms",
-	"bylines",
-	"byline",
-]);
-const collectionFieldSlug = schemaSlug
-	.refine(
-		(slug) => !RESERVED_COLLECTION_FIELD_SLUGS.has(slug),
-		"Do not declare built-in entry fields such as id, slug, status, timestamps, terms, or bylines",
-	)
-	.describe(
-		"Field slug. Do not declare built-in entry fields: id, slug, status, timestamps, terms, or bylines.",
-	);
-// Mirrors EmDash 1.1's RESERVED_COLLECTION_SLUGS, names its own routes shadow, so a
-// plan cannot create its earlier collections and then fail on this one.
-const RESERVED_COLLECTION_SLUGS = new Set([
-	"content",
-	"media",
-	"users",
-	"revisions",
-	"taxonomies",
-	"options",
-	"audit_logs",
-	"reorder",
-	"relations",
-]);
-const stringOptions = z.array(z.string().min(1)).min(1);
-const mimeTypes = z.array(z.string().min(1)).min(1).max(64);
-const blockFieldBase = z.object({
-	slug: schemaSlug,
-	label: z.string().min(1).max(200),
-	required: z.boolean().optional(),
-	defaultValue: z.unknown().optional(),
-});
-const blockTextValidation = z
-	.object({
-		minLength: z.number().int().min(0).optional(),
-		maxLength: z.number().int().min(0).optional(),
-		pattern: z.string().optional(),
-	})
-	.strict()
-	.optional();
-const blockNumberValidation = z
-	.object({ min: z.number().optional(), max: z.number().optional() })
-	.strict()
-	.optional();
-const blockMimeValidation = z
-	.object({ allowedMimeTypes: mimeTypes.optional() })
-	.strict()
-	.optional();
-const repeaterSubFieldSchema = z.discriminatedUnion("type", [
-	z
-		.object({
-			slug: schemaSlug,
-			label: z.string().min(1).max(200),
-			type: z.literal("select"),
-			required: z.boolean().optional(),
-			options: stringOptions,
-		})
-		.strict(),
-	z
-		.object({
-			slug: schemaSlug,
-			label: z.string().min(1).max(200),
-			type: z.enum(["string", "text", "url", "number", "integer", "boolean", "datetime", "image"]),
-			required: z.boolean().optional(),
-		})
-		.strict(),
-]);
-const blockFieldSchema = z.discriminatedUnion("type", [
-	blockFieldBase
-		.extend({ type: z.enum(["string", "text", "url"]), validation: blockTextValidation })
-		.strict(),
-	blockFieldBase
-		.extend({ type: z.enum(["number", "integer"]), validation: blockNumberValidation })
-		.strict(),
-	blockFieldBase.extend({ type: z.enum(["boolean", "datetime", "portableText"]) }).strict(),
-	blockFieldBase
-		.extend({
-			type: z.enum(["select", "multiSelect"]),
-			validation: z.object({ options: stringOptions }).strict(),
-		})
-		.strict(),
-	blockFieldBase
-		.extend({
-			type: z.literal("image"),
-			validation: blockMimeValidation,
-			options: z.object({ darkVariant: z.boolean().optional() }).strict().optional(),
-		})
-		.strict(),
-	blockFieldBase.extend({ type: z.literal("file"), validation: blockMimeValidation }).strict(),
-	blockFieldBase
-		.extend({
-			type: z.literal("repeater"),
-			validation: z
-				.object({
-					subFields: z.array(repeaterSubFieldSchema).min(1),
-					minItems: z.number().int().min(0).optional(),
-					maxItems: z.number().int().min(1).optional(),
-				})
-				.strict(),
-		})
-		.strict(),
-]);
-
-const ordinaryFieldSchema = z.object({
-	slug: collectionFieldSlug,
-	label: z.string().min(1),
-	// Block fields have a url type and collection fields do not, so the model
-	// mixes them up: a collection's link field is a string.
-	type: z
-		.enum([
-			"string",
-			"text",
-			"number",
-			"integer",
-			"boolean",
-			"datetime",
-			"select",
-			"multiSelect",
-			"portableText",
-			"image",
-			"file",
-			"reference",
-			"json",
-			"slug",
-			"url",
-		])
-		.transform((type) => (type === "url" ? "string" : type)),
-	required: z.boolean().optional(),
-	unique: z.boolean().optional(),
-	defaultValue: z.unknown().optional(),
-	validation: z
-		.object({
-			min: z.number().optional(),
-			max: z.number().optional(),
-			minLength: z.number().optional(),
-			maxLength: z.number().optional(),
-			pattern: z.string().optional(),
-			options: z.array(z.string()).optional(),
-		})
-		.optional(),
-	options: z.record(z.string(), z.unknown()).optional(),
-	searchable: z.boolean().optional(),
-	indexed: z.boolean().optional(),
-	translatable: z.boolean().optional(),
-});
-
-const blocksFieldSchema = z
-	.object({
-		slug: collectionFieldSlug,
-		label: z.string().min(1),
-		type: z.literal("blocks"),
-		translatable: z.boolean().optional(),
-		validation: z
-			.object({
-				allowedTypes: z.array(schemaSlug),
-				minItems: z.number().int().min(0).optional(),
-				maxItems: z.number().int().min(1).optional(),
-			})
-			.strict(),
-	})
-	.strict();
-
-const collectionPlanSchema = z.object({
-	slug: schemaSlug.refine(
-		(slug) => !RESERVED_COLLECTION_SLUGS.has(slug),
-		`Collection slugs cannot be ${[...RESERVED_COLLECTION_SLUGS].join(", ")}`,
-	),
-	label: z.string().min(1),
-	labelSingular: z.string().optional(),
-	description: z.string().optional(),
-	icon: z.string().trim().max(64).optional(),
-	supports: z
-		.array(z.enum(["drafts", "revisions", "preview", "scheduling", "search", "seo"]))
-		.optional(),
-	routable: z.boolean().optional(),
-	editLocking: z.boolean().optional(),
-	urlPattern: z
-		.string()
-		.regex(/^\/(?!\/)[^{}]*(?:\{(?:slug|id)\}[^{}]*)+$/)
-		// EmDash 1.1 refuses two in one segment, and only once it has created the collection.
-		.refine(
-			(pattern) =>
-				pattern
-					.split("/")
-					.every((segment) => (segment.match(/\{(?:slug|id)\}/g) ?? []).length <= 1),
-			"Use at most one placeholder per path segment, e.g. /journal/{slug}, not /journal/{slug}-{id}. To keep an existing collection's URLs, leave urlPattern out",
-		)
-		.optional()
-		.describe(
-			'Public URL of one entry, matching its Astro detail route, e.g. "/{slug}" for ' +
-				'pages or "/journal/{slug}". Menus and the sitemap link entries here; without ' +
-				"it they use /{collection}/{slug}. Placeholders: {slug}, {id}, at most one per path segment.",
-		),
-	fields: z
-		.array(z.union([ordinaryFieldSchema, blocksFieldSchema]))
-		.min(1)
-		.describe(
-			"Collection fields. Do not use repeater here: the current schema MCP cannot create collection repeaters. For ordered structured values such as a gallery, declare a subject-specific block type and use a blocks field. Repeater is valid only inside blockTypes[].fields.",
-		),
-});
-
-const schemaPlanInput = z
-	.object({
-		blockTypes: z
-			.array(
-				z
-					.object({
-						slug: schemaSlug,
-						label: z.string().min(1).max(200),
-						description: z.string().optional(),
-						icon: z.string().optional(),
-						category: z.string().optional(),
-						// EmDash takes only absolute URLs in a url field, and the model fills
-						// its link fields with internal paths such as "/events": a string.
-						fields: z
-							.array(blockFieldSchema)
-							.transform((fields) =>
-								fields.map((field) =>
-									field.type === "url" ? { ...field, type: "string" as const } : field,
-								),
-							),
-					})
-					.strict(),
-			)
-			.default([]),
-		collections: z.array(collectionPlanSchema).default([]),
-	})
-	.refine(
-		({ blockTypes, collections }) => blockTypes.length > 0 || collections.length > 0,
-		"The schema plan must contain at least one block type or collection",
-	);
-
-const blocksFieldUpdateInput = z
-	.object({
-		collection: schemaSlug,
-		fieldSlug: schemaSlug,
-		label: z.string().min(1).optional(),
-		sortOrder: z.number().int().min(0).optional(),
-		translatable: z.boolean().optional(),
-		validation: z
-			.object({
-				allowedTypes: z
-					.array(schemaSlug)
-					.refine(
-						(values) => new Set(values).size === values.length,
-						"allowedTypes must be unique",
-					),
-				minItems: z.number().int().min(0).max(100),
-				maxItems: z.number().int().min(1).max(100),
-			})
-			.strict()
-			.refine(
-				(validation) => validation.minItems <= validation.maxItems,
-				"maxItems must be greater than or equal to minItems",
-			)
-			.optional(),
-	})
-	.strict()
-	.refine(
-		(input) =>
-			input.label !== undefined ||
-			input.sortOrder !== undefined ||
-			input.translatable !== undefined ||
-			input.validation !== undefined,
-		"Provide at least one blocks-field change",
-	);
-
-type SchemaPlan = z.infer<typeof schemaPlanInput>;
-type BlockTypePlan = SchemaPlan["blockTypes"][number];
-type BlocksFieldPlan = Extract<
-	SchemaPlan["collections"][number]["fields"][number],
-	{ type: "blocks" }
->;
-
-function recordValue(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
-}
-
-function extractedBlockType(parsed: unknown): Record<string, unknown> | undefined {
-	const item = recordValue(recordValue(parsed)?.item);
-	return typeof item?.slug === "string" && Array.isArray(item.versions) ? item : undefined;
-}
-
-function extractedCollection(parsed: unknown): Record<string, unknown> | undefined {
-	const collection = recordValue(parsed);
-	return typeof collection?.slug === "string" && Array.isArray(collection.fields)
-		? collection
-		: undefined;
-}
-
-function canonicalContract(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(canonicalContract);
-	const record = recordValue(value);
-	if (!record) return value;
-	return Object.fromEntries(
-		Object.entries(record)
-			.filter(([, child]) => child !== undefined)
-			.sort(([left], [right]) => left.localeCompare(right))
-			.map(([key, child]) => [key, canonicalContract(child)]),
-	);
-}
-
-function comparableBlockField(field: unknown): unknown {
-	const record = recordValue(canonicalContract(field));
-	if (!record) return field;
-	record.required = record.required === true;
-	return canonicalContract(record);
-}
-
-/** A live block field as a plan would declare it now: plans make url fields strings. */
-function asPlanned(field: unknown): unknown {
-	const record = recordValue(field);
-	return comparableBlockField(record?.type === "url" ? { ...record, type: "string" } : field);
-}
-
-function inspectBlockType(
-	parsed: unknown,
-	plan?: BlockTypePlan,
-): { ok: true; urlFields: string[] } | { ok: false; reason: string } {
-	const item = extractedBlockType(parsed);
-	if (!item) return { ok: false, reason: "the block type response was incomplete" };
-	const versions = item.versions as unknown[];
-	const active = versions
-		.map(recordValue)
-		.find((version) => version?.version === item.currentVersion);
-	if (!active)
-		return { ok: false, reason: `active version ${String(item.currentVersion)} is missing` };
-	if (Array.isArray(active.unsupportedTypes) && active.unsupportedTypes.length > 0) {
-		return { ok: false, reason: "its active version contains unsupported field types" };
-	}
-	if (!Array.isArray(active.fields)) {
-		return { ok: false, reason: "its active fields are missing" };
-	}
-	if (!plan) return { ok: true, urlFields: [] };
-	if (item.slug !== plan.slug || item.label !== plan.label) {
-		return { ok: false, reason: "its slug or label differs from the plan" };
-	}
-	for (const key of ["description", "icon", "category"] as const) {
-		if (plan[key] !== undefined && item[key] !== plan[key]) {
-			return { ok: false, reason: `its ${key} differs from the plan` };
-		}
-	}
-	if (
-		JSON.stringify((active.fields as unknown[]).map(asPlanned)) !==
-		JSON.stringify(plan.fields.map(comparableBlockField))
-	) {
-		return { ok: false, reason: "its active fields differ from the plan" };
-	}
-	const urlFields = (active.fields as unknown[])
-		.map(recordValue)
-		.filter((field) => field?.type === "url")
-		.map((field) => String(field?.slug));
-	return { ok: true, urlFields };
-}
-
-function collectionFieldMap(
-	collection: Record<string, unknown>,
-): Map<string, Record<string, unknown>> {
-	const fields = new Map<string, Record<string, unknown>>();
-	for (const value of collection.fields as unknown[]) {
-		const field = recordValue(value);
-		if (typeof field?.slug === "string") fields.set(field.slug, field);
-	}
-	return fields;
-}
-
-function blocksFieldMatches(actual: Record<string, unknown>, plan: BlocksFieldPlan): boolean {
-	const validation = recordValue(actual.validation);
-	return (
-		actual.type === "blocks" &&
-		actual.label === plan.label &&
-		(actual.translatable ?? true) === (plan.translatable ?? true) &&
-		JSON.stringify(validation?.allowedTypes ?? []) ===
-			JSON.stringify(plan.validation.allowedTypes) &&
-		(validation?.minItems ?? 0) === (plan.validation.minItems ?? 0) &&
-		(validation?.maxItems ?? 100) === (plan.validation.maxItems ?? 100)
-	);
-}
-
-function blockUpdateMatches(parsed: unknown, args: Record<string, unknown>): boolean {
-	const item = extractedBlockType(parsed);
-	if (!item || typeof args.slug !== "string" || item.slug !== args.slug) return false;
-	for (const key of ["label", "description", "icon", "category"] as const) {
-		if (!(key in args)) continue;
-		const expected = args[key] === null ? undefined : args[key];
-		if (item[key] !== expected) return false;
-	}
-	const versions = Array.isArray(item.versions) ? item.versions.map(recordValue) : [];
-	const active = versions.find((version) => version?.version === item.currentVersion);
-	if (!active || (Array.isArray(active.unsupportedTypes) && active.unsupportedTypes.length > 0)) {
-		return false;
-	}
-	if (!Array.isArray(args.fields)) return active.fingerprint === args.expectedFingerprint;
-	const desired = JSON.stringify(args.fields.map(comparableBlockField));
-	if (
-		Array.isArray(active.fields) &&
-		JSON.stringify(active.fields.map(comparableBlockField)) === desired
-	) {
-		return true;
-	}
-	if (args.breaking !== true || active.fingerprint !== args.expectedFingerprint) return false;
-	return (
-		versions.filter(
-			(version) =>
-				version?.active !== true &&
-				Array.isArray(version?.fields) &&
-				JSON.stringify(version.fields.map(comparableBlockField)) === desired &&
-				(!Array.isArray(version.unsupportedTypes) || version.unsupportedTypes.length === 0),
-		).length === 1
-	);
-}
-
-function blocksFieldUpdateMatches(
-	actual: Record<string, unknown>,
-	args: Record<string, unknown>,
-): boolean {
-	if (actual.type !== "blocks") return false;
-	for (const key of ["label", "sortOrder", "translatable"] as const) {
-		if (args[key] !== undefined && actual[key] !== args[key]) return false;
-	}
-	const desired = recordValue(args.validation);
-	if (!desired) return true;
-	const validation = recordValue(actual.validation);
-	return (
-		JSON.stringify(validation?.allowedTypes ?? []) === JSON.stringify(desired.allowedTypes) &&
-		(validation?.minItems ?? 0) === desired.minItems &&
-		(validation?.maxItems ?? 100) === desired.maxItems
-	);
-}
-
-function mcpItems(parsed: unknown): Record<string, unknown>[] {
-	const items = recordValue(parsed)?.items;
-	return Array.isArray(items) ? items.map(recordValue).filter((item) => item !== undefined) : [];
-}
-
-export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
-	// Block the turn on MCP (re)connection so CMS tools are available on the
-	// first turn and after hibernation, instead of racing tool enumeration.
-	override waitForMcpConnections = { timeout: 20_000 };
-	// A class field: the SDK reads it on wake, before onStart runs.
-	override chatRecovery: ChatRecoveryConfig = {
-		onExhausted: (ctx) => this.settleExhaustedRecovery(ctx),
-	};
+export class BuilderAgent extends Agent<Env, BuilderState> {
+	private readonly sessions = new Sessions();
+	private readonly history = this.sessions.session();
+	private readonly inbox: BuilderInbox;
+	private readonly builder: BuilderHarness;
+	private readonly chatAdmission = new SerialTaskQueue();
+	private admittingChat = false;
+	messages: UIMessage[] = [];
+	private historyBefore?: string | null;
+	private visible?: UIMessage;
+	private running?: Promise<void>;
+	private controller?: AbortController;
+	private stopPromise: Promise<void> | null = null;
+	private activeInitialUserMessageId?: string;
+	private activeBuild?: BuildConvergence;
 	override initialState: BuilderState = { siteReady: false };
 
 	constructor(ctx: AgentContext, env: Env) {
 		super(ctx, env);
+
+		this.inbox = new BuilderInbox(ctx.storage.sql);
+		this.builder = new BuilderHarness(
+			ctx.storage.sql,
+			env,
+			() => this.name,
+			(name) => this.interrupted(name),
+		);
+		this.lifecycle.use(this.sessions);
+		this.lifecycle.use(this.builder.pi);
 		this.releaseInterruptedActivity();
 		const frameworkOnConnect = this.onConnect.bind(this);
 		this.onConnect = async (connection: Connection, context: ConnectionContext) => {
@@ -1400,6 +595,10 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 			if (live !== "live") {
 				return Response.json({ error: "Project not found." }, { status: 404 });
 			}
+			if (request.method === "GET" && new URL(request.url).pathname.endsWith("/get-messages")) {
+				await this.lifecycle.start();
+				return streamDisplayHistory(this.history, this.visible);
+			}
 			return frameworkOnRequest(request);
 		};
 
@@ -1412,34 +611,63 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 				else connection.close(CLOSE_NOT_FOUND, "Project not found");
 				return;
 			}
-			if (
-				isChatRequestMessage(message) &&
-				!(await this.env.ProjectCatalog.getByName(auth.ownerKey).beginProjectTurn(
-					auth.ownerKey,
-					this.name,
-					auth.sessionHash,
-				))
-			) {
-				connection.close(CLOSE_NOT_FOUND, "Project not found");
+			const frame = readFrame(message);
+			if (frame?.type === "cf_agent_use_chat_request") {
+				connection.send(
+					JSON.stringify({
+						type: "cf_agent_use_chat_response",
+						id: frame.id,
+						done: true,
+						error: true,
+						body: "The builder has been updated. Reload this tab before sending your message.",
+					}),
+				);
 				return;
 			}
+			const request = parseBuilderChatRequest(frame);
 			const currentOwner = this.getOwnerRecord();
 			if (!currentOwner || !equalTokenDigest(currentOwner.ownerKey, auth.ownerKey)) {
 				connection.close(CLOSE_NOT_FOUND, "Project not found");
 				return;
 			}
-			if (isChatResumeRequest(message)) {
+
+			if (request) {
+				await this.chatAdmission.run(async () => {
+					if ("error" in request) {
+						connection.send(
+							JSON.stringify({ type: "builder_chat_ack", id: request.id, error: request.error }),
+						);
+						return;
+					}
+					const catalog = this.env.ProjectCatalog.getByName(auth.ownerKey);
+					this.admittingChat = true;
+					try {
+						if (!(await catalog.beginProjectTurn(auth.ownerKey, this.name, auth.sessionHash))) {
+							connection.close(CLOSE_NOT_FOUND, "Project not found");
+							return;
+						}
+						try {
+							const error = await this.acceptMessage(request, auth);
+							connection.send(JSON.stringify({ type: "builder_chat_ack", id: request.id, error }));
+						} finally {
+							if (!this.inbox.next()) await catalog.endProjectTurn(auth.ownerKey, this.name);
+						}
+					} finally {
+						this.admittingChat = false;
+					}
+				});
+				return;
+			}
+			if (frame?.type === "cf_agent_stream_resume_request") {
 				connection.send(
 					JSON.stringify({ type: "cf_agent_chat_messages", messages: this.messages }),
 				);
 			}
-			const cancelledId = cancelledChatRequestId(message);
-			if (
-				cancelledId &&
-				cancelledId === this.activeInitialRequestId &&
-				this.state.initialGeneration?.status !== "ready"
-			) {
-				void this.requestStop(this.state.initialGeneration?.id);
+			const cancelledId = frame?.type === "cf_agent_chat_request_cancel" ? frame.id : undefined;
+
+			if (cancelledId && this.inbox.next()?.requestId === cancelledId) {
+				await this.requestStop(this.state.initialGeneration?.id);
+				return;
 			}
 			return frameworkOnMessage(connection, message);
 		};
@@ -1550,45 +778,6 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	/** Bounded in-memory console history, for reload/late-connect rehydration. */
 	private consoleBuffer: string[] = [];
 	private devServerErrors: Array<{ at: number; text: string }> = [];
-
-	/**
-	 * Set when a build turn actually runs. Guards the auto-started build turn
-	 * that fires when background provisioning finishes (turns are otherwise
-	 * user-initiated, so a finished provision would just sit idle): if a queued
-	 * user message reached the build phase first, the auto-started turn must
-	 * no-op rather than re-run a full build against its own output. Checked at
-	 * turn *run* time, not enqueue time -- the queued user turn may only start
-	 * after the auto-turn is already enqueued.
-	 */
-	private buildStarted = false;
-	private activeInitialRequestId?: string;
-	private activeInitialUserMessageId?: string;
-	/** The running chat turn's request, which Stop cancels from any tab. */
-	private activeTurnRequestId?: string;
-	private activeBuildConvergences = new Map<string, BuildConvergence>();
-	private stopPromise: Promise<void> | null = null;
-	/**
-	 * Set by restartInterruptedTurn for the one turn it enqueues, which takes it:
-	 * whether that turn runs past the site-ready gate, or only ends a turn
-	 * evictions interrupted too often (with its error, or, superseded meanwhile,
-	 * with nothing).
-	 */
-	private interruptedTurnRestart?: InterruptedTurnRestart;
-	/** Chat recovery runs an interrupted turn again; set before onStart, which reads it. */
-	private recoveringTurn = false;
-	/**
-	 * Requests chat recovery took over in this instance, by plan. The chat SDK
-	 * still ends such a request, as aborted or as an error, but the turn that
-	 * settles it is the recovered one.
-	 */
-	private recoveredRequestPlans = new Map<string, ChatRecoveryPlan>();
-	/** onStart started the first build itself, so a recovered pre-build turn has been overtaken. */
-	private startedBuildOnStart = false;
-	/** The build onStart started has not ended yet. */
-	private autoStartPending = false;
-	/** Requests chat recovery gave up on in place; the SDK ends each as aborted. */
-	private exhaustedRequestIds = new Set<string>();
-
 	private latestUserMessageId(): string | undefined {
 		return [...this.messages].reverse().find((message) => message.role === "user")?.id;
 	}
@@ -1645,58 +834,51 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	private requestStop(generationId?: string): Promise<void> {
 		if (this.stopPromise) return this.stopPromise;
 		const generation = this.state.initialGeneration;
-		const stopsInitialGeneration =
-			generationId !== undefined &&
-			generation?.id === generationId &&
-			generation.status !== "ready";
-		const terminalMessageId = this.activeInitialUserMessageId ?? this.latestUserMessageId();
-		if (stopsInitialGeneration) this.setInitialGenerationStatus("stopping", terminalMessageId);
-
-		const pending = Promise.resolve().then(async () => {
-			if (this.activeInitialRequestId) this.abortRequest(this.activeInitialRequestId);
-			const provisionController = this.provisionController;
-			const provisionPromise = this.provisionPromise;
-			const activeProvisionPromise = this.activeProvisionPromise;
-			provisionController?.abort(new DOMException("Build stopped by the user.", "AbortError"));
-			this.initialScaffoldPrefetch.cancel();
-			const provisions = new Set(
-				[provisionPromise, activeProvisionPromise].filter(
-					(promise): promise is Promise<ProvisionResult> => promise !== null,
-				),
-			);
-			await Promise.allSettled([
-				...[...new Set(this.activeBuildConvergences.values())].map((convergence) =>
-					convergence.waitForIdle(),
-				),
-				...provisions,
-			]);
-			if (this.provisionController === provisionController) this.provisionController = null;
-			if (this.provisionPromise === provisionPromise) this.provisionPromise = null;
-			if (this.activeProvisionPromise === activeProvisionPromise) {
-				this.activeProvisionPromise = null;
-			}
-			if (stopsInitialGeneration && this.state.initialGeneration?.id === generationId) {
-				this.setInitialGenerationStatus("stopped", terminalMessageId);
-			}
-			this.sendStatus("");
-		});
-		let tracked!: Promise<void>;
-		tracked = pending.finally(() => {
-			if (this.stopPromise === tracked) this.stopPromise = null;
-		});
-		this.stopPromise = tracked;
-
-		return tracked;
+		if (generationId && generationId !== generation?.id) return Promise.resolve();
+		const initial = generation && generation.status !== "ready";
+		const stoppedAt = this.activeInitialUserMessageId ?? this.latestUserMessageId();
+		this.inbox.stop();
+		if (initial) this.setInitialGenerationStatus("stopping", stoppedAt);
+		this.controller?.abort();
+		this.provisionController?.abort();
+		this.initialScaffoldPrefetch.cancel();
+		this.stopPromise = Promise.resolve()
+			.then(async () => {
+				this.startQueue();
+				if (this.inbox.next()?.step.kind === "running") await this.builder.pi.abort();
+				const setup = this.provisionPromise;
+				const active = this.activeProvisionPromise;
+				await Promise.allSettled([this.running, setup, active, this.activeBuild?.waitForIdle()]);
+				if (this.provisionPromise === setup) this.provisionPromise = null;
+				if (this.activeProvisionPromise === active) this.activeProvisionPromise = null;
+				if (initial) this.setInitialGenerationStatus("stopped", stoppedAt);
+				this.sendStatus("");
+			})
+			.finally(() => {
+				this.stopPromise = null;
+			});
+		return this.stopPromise;
 	}
 
 	async stopGeneration(generationId?: string): Promise<boolean> {
-		// A tab that did not send the running turn's request, after a reload or on
-		// another device, has none to cancel, so the turn is stopped here.
-		if (this.activeTurnRequestId) this.abortRequest(this.activeTurnRequestId);
+		if (generationId && generationId !== this.state.initialGeneration?.id) return false;
 		await this.requestStop(generationId);
 		return true;
 	}
 
+	private interrupted(name: string) {
+		this.setState({ ...this.state, interruptedChange: name });
+	}
+
+	async acknowledgeInterruptedChange(name: string): Promise<boolean> {
+		if (this.state.interruptedChange !== name || this.running) return false;
+		this.builder.actions.acknowledge();
+		this.inbox.clearError();
+		this.updateChat([], { error: null });
+		this.setState({ ...this.state, interruptedChange: undefined });
+		this.startQueue();
+		return true;
+	}
 	async stopInitialGeneration(generationId: string): Promise<boolean> {
 		const generation = this.state.initialGeneration;
 		if (!generation || generation.id !== generationId || generation.status === "ready")
@@ -1719,22 +901,22 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	 * before provision is durable in this.state.
 	 */
 	private provisionPromise: Promise<ProvisionResult> | null = null;
-	/** The provision that last finished, so a stopped container can make the next turn recover. */
-	private settledProvision: Promise<ProvisionResult> | null = null;
 	private activeProvisionPromise: Promise<ProvisionResult> | null = null;
 	private provisionController: AbortController | null = null;
 
-	/** Serialize checkpoints so every caller waits for a snapshot containing its mutation. */
-	private backupChain: Promise<void> = Promise.resolve();
-	/** The latest committed snapshot and the preview generation it was staged at. */
-	private committedSnapshot?: { seq: number; generation: number | undefined };
-	private pushedSnapshotSeq = 0;
-	private pushTail: Promise<void> = Promise.resolve();
-	/** The committed snapshot a later checkpoint failed after; uploads up to it do not clear the error. */
-	private unsavedAfterSeq?: number;
+	private readonly checkpoints = new SessionCheckpoints({
+		sandbox: () => this.sandboxOps(),
+		previewGeneration: () => this.env.Sandbox.getByName(this.name).getPreviewGeneration(),
+		canSave: () => !this.isDeletionPending() && this.state.siteReady,
+		mintWriteAccess: () => this.ensureArtifactsRepo(),
+		readPhase: () => this.readSecret("checkpointPhase"),
+		writePhase: (phase) => this.writeSecret("checkpointPhase", phase),
+		getError: () => this.state.persistenceError,
+		setError: (persistenceError) => this.setState({ ...this.state, persistenceError }),
+		status: (status) => this.sendStatus(status),
+		log: (line) => this.sendConsole(line),
+	});
 	private deletionPromise?: Promise<"deleted" | "retry">;
-	private backupRetryAfter = 0;
-	private lastSavedPreviewGeneration?: number;
 
 	/** Coalesce sidebar, chat-recovery and restart requests for the same sleeping site. */
 	private recoveryPromise: Promise<SiteRecoveryResult> | null = null;
@@ -1746,14 +928,18 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 
 	/** Astro's Cloudflare dev runner becomes unresponsive under parallel MCP requests. */
 	private mcpCallQueue = new SerialTaskQueue();
-	/** The background preview render after mutations, and whether another is due. */
-	private previewRefreshRunning?: Promise<void>;
-	private previewRenderInFlight?: Promise<void>;
-	/** A render one CMS call already waited out; later calls go ahead beside it. */
-	private previewRenderOutwaited?: Promise<void>;
-	private previewRefreshQueued?: { initialBuild: boolean };
-	/** How long a CMS call waits for a background render before going ahead. */
-	private previewRenderWaitMs = 5_000;
+
+	private readonly preview = new BuilderPreview({
+		sql: (strings, ...values) => this.sql(strings, ...values),
+		sandbox: () => this.env.Sandbox.getByName(this.name),
+		waitUntil: (work) => this.ctx.waitUntil(work),
+		reload: (initialBuild, refreshed) => {
+			const update = recordPersonalizationMilestone(this.state, initialBuild, refreshed);
+			if (update) this.publishMilestone("personalized", update);
+			this.broadcast(JSON.stringify({ type: "reload" }));
+		},
+		log: (line) => this.sendConsole(line),
+	});
 
 	/**
 	 * Cached template AGENTS.md (per-template body included). Populated
@@ -1769,39 +955,10 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		this.sql`CREATE TABLE IF NOT EXISTS builder_secrets (k TEXT PRIMARY KEY, v TEXT NOT NULL)`;
 	}
 
-	private ensurePreviewThumbnailsTable() {
-		this.sql`CREATE TABLE IF NOT EXISTS builder_preview_thumbnails (
-			shot_id TEXT PRIMARY KEY,
-			base64 TEXT NOT NULL,
-			created_at INTEGER NOT NULL
-		)`;
-	}
-
-	private savePreviewThumbnail(shotId: string, shot: { base64: string; mediaType: string }) {
-		if (shot.mediaType !== "image/png" || shot.base64.length > PREVIEW_THUMBNAIL_MAX_BASE64_LENGTH)
-			return;
-		try {
-			this.ensurePreviewThumbnailsTable();
-			const pinnedShotId = this.state.initialGeneration?.previewShotId ?? "";
-			this.sql`INSERT OR REPLACE INTO builder_preview_thumbnails (shot_id, base64, created_at)
-				VALUES (${shotId}, ${shot.base64}, ${Date.now()})`;
-			this.sql`DELETE FROM builder_preview_thumbnails WHERE shot_id != ${pinnedShotId} AND shot_id NOT IN (
-				SELECT shot_id FROM builder_preview_thumbnails WHERE shot_id != ${pinnedShotId} ORDER BY created_at DESC, rowid DESC LIMIT ${PREVIEW_THUMBNAIL_LIMIT}
-			)`;
-		} catch {
-			console.warn("[BuilderAgent] Could not retain preview thumbnail");
-		}
-	}
-
 	async getPreviewThumbnail(
 		shotId: string,
 	): Promise<{ base64: string; mediaType: "image/png" } | null> {
-		if (!/^[0-9a-f-]{36}$/i.test(shotId)) return null;
-		this.ensurePreviewThumbnailsTable();
-		const row = this.sql<{
-			base64: string;
-		}>`SELECT base64 FROM builder_preview_thumbnails WHERE shot_id = ${shotId}`[0];
-		return row ? { base64: row.base64, mediaType: "image/png" } : null;
+		return this.preview.getThumbnail(shotId);
 	}
 
 	/**
@@ -2066,8 +1223,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	/**
 	 * Activity rows outlive the instance that ran the work. A new instance
 	 * runs none of it, so rows it inherits are left over from eviction. Chat
-	 * turns are the exception: chat recovery resumes them, so their rows stay
-	 * until recovery settles the turn (see onChatRecovery and onChatMessage).
+	 * turns retain a durable input record that the next instance checks on startup.
 	 */
 	private releaseInterruptedActivity() {
 		this.ensureOwnerActivityTable();
@@ -2138,6 +1294,16 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 			) {
 				connection.close(CLOSE_NOT_FOUND, "Session ended");
 			}
+		}
+		// Inputs are durable and resume after eviction, so closing sockets is not enough.
+		const cancelled = this.inbox.cancelSession(sessionHash);
+		if (cancelled.length) {
+			const current = this.inbox.next();
+			if (current && cancelled.includes(current.id)) {
+				this.controller?.abort();
+				if (current.step.kind === "running") await this.builder.pi.abort().catch(() => undefined);
+			}
+			this.startQueue();
 		}
 	}
 
@@ -2228,6 +1394,12 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		return (await this.authorizeOwner(ownerKey)).authorized;
 	}
 
+	canReleaseProjectTurn(ownerKey: string): boolean {
+		return (
+			this.getOwnerRecord()?.ownerKey !== ownerKey || (!this.admittingChat && !this.inbox.next())
+		);
+	}
+
 	async confirmedPublicationUrlForOwner(ownerKey: string): Promise<string | undefined> {
 		return (await this.authorizeProject(ownerKey)) ? this.state.publication?.liveUrl : undefined;
 	}
@@ -2258,10 +1430,10 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 				this.hasOwnerActivityKind("provision") ||
 				this.provisionPromise ||
 				this.activeProvisionPromise ||
-				this.activeBuildConvergences.size,
+				this.activeBuild,
 			);
-			if (hasBuildWork) {
-				this.abortAllRequests();
+			// Includes input held behind an interrupted change, which would never drain.
+			if (hasBuildWork || this.inbox.next()) {
 				await this.requestStop(this.state.initialGeneration?.id);
 			}
 			// A recovery still queued for a slot would start a container for a site being deleted.
@@ -2270,7 +1442,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 				slotWait.abort();
 				await this.recoveryPromise?.catch(() => undefined);
 			}
-			const stable = await this.waitUntilStable({ timeout: 10_000 });
+			const stable = !this.inbox.next() && !this.running;
 			if (stable) {
 				for (const row of this.sql<{
 					id: string;
@@ -2298,8 +1470,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 			this.closeAgentConnections(CLOSE_GONE, "Project deleted");
 		}
 		this.deletionPromise ??= (async () => {
-			await this.backupChain;
-			await this.pushTail;
+			await this.checkpoints.drain();
 			try {
 				await this.eraseProjectData();
 				return "deleted" as const;
@@ -2336,6 +1507,8 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		await deletePublishedSlug(this.env.AUTH_DB, this.name);
 		await this.env.ARTIFACTS.delete(this.name);
 		await this.env.Sandbox.getByName(this.name).deleteProjectData();
+		await this.lifecycle.disableAlarms();
+		await this.lifecycle.dispose();
 		await this.ctx.storage.deleteAll();
 	}
 
@@ -2357,7 +1530,8 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 			(this.stateWrittenHere && this.hasProgressInState()) ||
 			this.provisionPromise ||
 			this.recoveryPromise ||
-			!(await this.waitUntilStable({ timeout: 1 }))
+			this.inbox.next() ||
+			this.state.interruptedChange
 		) {
 			return "busy";
 		}
@@ -2559,29 +1733,6 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		const { remote } = await repo.info();
 		this.persistArtifactsRemote(remote);
 		return remote;
-	}
-
-	/**
-	 * Get this session's Artifacts repo for writing, creating it on first save.
-	 * The repo name is the DO id; the namespace is the binding's. Returns the
-	 * git remote and a fresh write token.
-	 */
-	/** A write token cached across checkpoints; minting one per checkpoint costs a round trip. */
-	private artifactsWriteAccess?: { remote: string; token: string; expiresAt: number };
-
-	private async writableArtifactsRepo(): Promise<{ remote: string; token: string }> {
-		const cached = this.artifactsWriteAccess;
-		if (cached && Date.now() < cached.expiresAt) return cached;
-		const access = await this.ensureArtifactsRepo();
-		// Only a token of known lifetime is reused, and renewed well before a long push outlives it.
-		if (access.ttlSeconds) {
-			this.artifactsWriteAccess = {
-				remote: access.remote,
-				token: access.token,
-				expiresAt: Date.now() + Math.min(10 * 60_000, (access.ttlSeconds * 1000) / 2),
-			};
-		}
-		return access;
 	}
 
 	private async ensureArtifactsRepo(): Promise<{
@@ -2849,198 +2000,32 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		};
 	}
 
-	/** Refresh the last-known-good public HTML without routing through the slow preview path. */
-	private async refreshPreviewCache(path = "/", ensureOnly = false): Promise<boolean> {
-		try {
-			const sandbox = this.env.Sandbox.getByName(this.name);
-			if (ensureOnly && (await sandbox.hasCachedPreview(path))) return true;
-			const result = await sandbox.refreshPreview(path);
-			// A route that renders but is uncacheable (negotiated Vary) is served live.
-			if (result.success || result.rendered) return true;
-			this.sendConsole(
-				result.error
-					? `Warning: preview snapshot failed: ${result.error}`
-					: `Warning: preview snapshot returned HTTP ${result.status ?? "unknown"}.`,
-			);
-		} catch (error) {
-			this.sendConsole(
-				`Warning: preview snapshot failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
-		return false;
+	private refreshPreviewCache(path = "/", ensureOnly = false): Promise<boolean> {
+		return this.preview.refreshSnapshot(path, ensureOnly);
 	}
 
-	/**
-	 * After a mutation: mark every preview snapshot stale before the tool
-	 * returns, then re-render and reload the preview in the background. Renders
-	 * are coalesced: mutations during one lead to one more render of the newest
-	 * revision. The model's own checks read the dev server directly, so they
-	 * never wait for this.
-	 */
-	private async refreshAndReloadPreview(initialBuild = false): Promise<void> {
-		try {
-			await this.env.Sandbox.getByName(this.name).invalidatePreviewSnapshots();
-		} catch (error) {
-			this.sendConsole(
-				`Warning: preview snapshot failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
-		this.previewRefreshQueued = {
-			initialBuild: initialBuild || (this.previewRefreshQueued?.initialBuild ?? false),
-		};
-		if (this.previewRefreshRunning) return;
-		const running = (async () => {
-			try {
-				while (this.previewRefreshQueued) {
-					const queued = this.previewRefreshQueued;
-					this.previewRefreshQueued = undefined;
-					const render = this.refreshAndReloadPreviewInternal(queued.initialBuild, {
-						invalidate: false,
-					});
-					this.previewRenderInFlight = render;
-					try {
-						await render;
-					} catch (error) {
-						console.warn("[BuilderAgent] background preview refresh failed:", error);
-					}
-				}
-			} finally {
-				// Cleared as the queue drains, so a refresh queued from here on starts a new loop.
-				this.previewRefreshRunning = undefined;
-				this.previewRenderInFlight = undefined;
-			}
-		})();
-		this.previewRefreshRunning = running;
-		this.ctx.waitUntil(running);
+	private refreshAndReloadPreview(initialBuild = false): Promise<void> {
+		return this.preview.refreshAfterMutation(initialBuild);
 	}
 
-	/**
-	 * The dev server stalls under concurrent renders and CMS requests, so a CMS
-	 * call lets the render in flight finish first: only that one, for a bounded
-	 * time, and not past a Stop. Once a call has waited a render out, later
-	 * calls go ahead, so a wedged render cannot hold every call.
-	 */
-	private async previewRendersIdle(signal?: AbortSignal): Promise<void> {
-		const render = this.previewRenderInFlight;
-		if (!render || render === this.previewRenderOutwaited || signal?.aborted) return;
-		const stopped = new Promise<void>((resolve) =>
-			signal?.addEventListener("abort", () => resolve(), { once: true }),
-		);
-		const settled = await Promise.race([settleWithin(render, this.previewRenderWaitMs), stopped]);
-		if (settled?.status === "timeout") this.previewRenderOutwaited = render;
-	}
-
-	/**
-	 * After a content or source change: mark every snapshot stale, then
-	 * re-render `/` and the routes open in the builder so the reload that
-	 * follows shows current HTML on whatever page the user is viewing.
-	 */
-	private async refreshPreviewSnapshots({
-		invalidate = true,
-	}: { invalidate?: boolean } = {}): Promise<boolean> {
-		try {
-			const sandbox = this.env.Sandbox.getByName(this.name);
-			const [home] = await sandbox.refreshPreviews(
-				["/", ...this.viewedPreviewPaths()],
-				invalidate ? { invalidate: true } : {},
-			);
-			if (home?.success || home?.rendered) return true;
-			this.sendConsole(
-				home?.error
-					? `Warning: preview snapshot failed: ${home.error}`
-					: `Warning: preview snapshot returned HTTP ${home?.status ?? "unknown"}.`,
-			);
-		} catch (error) {
-			this.sendConsole(
-				`Warning: preview snapshot failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
-		return false;
+	private refreshPreviewSnapshots(): Promise<boolean> {
+		return this.preview.refreshSnapshots();
 	}
 
 	/** Record the route a builder client is viewing so mutations refresh it too. */
 	async setPreviewPath(path: unknown): Promise<void> {
-		const normalized = normalizePreviewPath(path);
-		if (!normalized) return;
-		const documentPath = previewDocumentPath(normalized);
-		if (isAdminPreviewPath(documentPath)) return;
-		// One row per builder connection: each tab's latest route replaces its
-		// previous one, and `/` (always refreshed) just retires it.
-		const client = getCurrentAgent().connection?.id ?? "server";
-		this.ensurePreviewRoutesTable();
-		if (documentPath === "/") {
-			this.sql`DELETE FROM builder_preview_routes WHERE client = ${client}`;
-			return;
-		}
-		this.sql`INSERT OR REPLACE INTO builder_preview_routes (client, path, viewed_at)
-			VALUES (${client}, ${documentPath}, ${Date.now()})`;
-		this.sql`DELETE FROM builder_preview_routes WHERE client NOT IN (
-			SELECT client FROM builder_preview_routes ORDER BY viewed_at DESC, rowid DESC
-			LIMIT ${MAX_TRACKED_PREVIEW_CLIENTS}
-		)`;
-	}
-
-	/** Durable so hibernation does not silently drop the routes to keep fresh. */
-	private ensurePreviewRoutesTable() {
-		this.sql`CREATE TABLE IF NOT EXISTS builder_preview_routes (
-			client TEXT PRIMARY KEY,
-			path TEXT NOT NULL,
-			viewed_at INTEGER NOT NULL
-		)`;
-	}
-
-	private viewedPreviewPaths(): string[] {
-		this.ensurePreviewRoutesTable();
-		const rows = this.sql<{ path: string }>`SELECT path FROM builder_preview_routes
-			ORDER BY viewed_at DESC, rowid DESC`;
-		return [...new Set(rows.map((row) => row.path))].slice(0, MAX_VIEWED_PREVIEW_PATHS);
+		this.preview.setPath(path, getCurrentAgent().connection?.id ?? "server");
 	}
 
 	/** Re-render one route on demand, for the preview toolbar's Reload button. */
 	async refreshPreviewRoute(path: unknown): Promise<{ refreshed: boolean }> {
-		const normalized = normalizePreviewPath(path);
-		if (!normalized || !this.state.previewUrl || this.state.previewRestarting) {
-			return { refreshed: false };
-		}
-		const documentPath = previewDocumentPath(normalized);
-		if (isAdminPreviewPath(documentPath)) return { refreshed: false };
-		await this.setPreviewPath(documentPath);
-		const settled = await settleWithin(
-			this.env.Sandbox.getByName(this.name).refreshPreview(documentPath),
-			PREVIEW_ROUTE_REFRESH_TIMEOUT_MS,
-		);
-		return {
-			refreshed:
-				settled.status === "fulfilled" &&
-				(settled.value.success || settled.value.rendered === true),
-		};
+		if (!this.state.previewUrl || this.state.previewRestarting) return { refreshed: false };
+		return this.preview.refreshRoute(path, getCurrentAgent().connection?.id ?? "server");
 	}
 
-	/**
-	 * Whether a route's snapshot is current, for a preview still showing a
-	 * STALE copy: a cheap read the toolbar polls before reloading, so a render
-	 * that lands late still reaches the open page without blind reloads.
-	 */
-	async getPreviewRouteSnapshot(path: unknown): Promise<"current" | "stale" | "missing"> {
-		const normalized = normalizePreviewPath(path);
-		if (!normalized) return "missing";
-		const documentPath = previewDocumentPath(normalized);
-		if (isAdminPreviewPath(documentPath)) return "missing";
-		try {
-			return await this.env.Sandbox.getByName(this.name).previewSnapshotState(documentPath);
-		} catch {
-			return "stale";
-		}
-	}
-
-	private async refreshAndReloadPreviewInternal(
-		initialBuild = false,
-		options: { invalidate?: boolean } = {},
-	): Promise<void> {
-		const refreshed = await this.refreshPreviewSnapshots(options);
-		const update = recordPersonalizationMilestone(this.state, initialBuild, refreshed);
-		if (update) this.publishMilestone("personalized", update);
-		this.broadcast(JSON.stringify({ type: "reload" }));
+	/** Whether a route's snapshot is current, for a preview still showing a stale copy. */
+	async getPreviewRouteSnapshot(path: unknown) {
+		return this.preview.snapshotState(path);
 	}
 
 	private publishMilestone(
@@ -3252,7 +2237,10 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	async getClientRecoveryState(): Promise<ClientRecoveryState> {
 		this.ensureOwnerActivityTable();
 		return {
-			messages: this.messages,
+			messages: this.displayMessages(),
+			error: this.inbox.lastError(),
+			pendingMessageIds: this.inbox.pendingIds(),
+			historyBefore: this.historyBefore,
 			turnActive:
 				this.sql<{ id: string }>`SELECT id FROM owner_activity WHERE kind = 'chat' LIMIT 1`.length >
 				0,
@@ -3633,6 +2621,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 					}
 					signal?.throwIfAborted();
 					return this.addMcpServer("emdash", mcpUrl, {
+						retry: { maxAttempts: 1 },
 						transport: {
 							headers: { Authorization: `Bearer ${apiToken}` },
 							type: "streamable-http",
@@ -3684,7 +2673,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 
 	private async doRecoverSite(hostname: string): Promise<SiteRecoveryResult> {
 		// A build under way when the container stopped may be stopped while this waits.
-		const duringBuild = this.activeBuildConvergences.size > 0;
+		const duringBuild = this.activeBuild !== undefined;
 		const slotWait = new AbortController();
 		this.recoverySlotWait = slotWait;
 		const started = await this.waitForSandbox(slotWait.signal)
@@ -3767,6 +2756,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 
 		if (!hasSite.success) {
 			// Site dir is gone (sandbox slept). Restore from the Artifacts repo.
+			await this.checkpoints.drain();
 			const repo = await this.getArtifactsRepoForRead();
 			if (!repo) {
 				return {
@@ -3788,12 +2778,17 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 			}
 			// The site is its checkpoint now, whatever happens next. What the model changed
 			// since may be gone: mid-build, or before a build when the last save failed.
-			if (duringBuild || this.activeBuildConvergences.size > 0 || this.state.persistenceError) {
+			if (
+				duringBuild ||
+				this.activeBuild !== undefined ||
+				this.state.persistenceError ||
+				this.checkpoints.hasUnconfirmedCheckpoint()
+			) {
 				this.restoreUnreported = true;
 			}
-			for (const convergence of this.activeBuildConvergences.values()) {
-				convergence.noteSiteReplaced();
-			}
+			this.checkpoints.siteRestored();
+			this.writeSecret("checkout", crypto.randomUUID());
+			this.activeBuild?.noteSiteReplaced();
 			const installCode = await this.restoreDependencies();
 			if (installCode !== 0) {
 				this.sendConsole(`pnpm install failed during restore (exit ${installCode})`);
@@ -3922,10 +2917,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	/** The Sandbox stopped the container; the preview shows itself paused until it resumes. */
 	async markSandboxStopped(): Promise<void> {
 		this.resetProgressLeftByEviction();
-		// A finished provision no longer means a warm container: the next turn must recover.
-		if (this.provisionPromise && this.provisionPromise === this.settledProvision) {
-			this.provisionPromise = null;
-		}
+
 		if (this.state.siteReady && !this.state.sandboxPaused) {
 			this.setState({ ...this.state, sandboxPaused: true });
 		}
@@ -3988,7 +2980,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	 * message when the backup failed (it is also kept as `persistenceError`).
 	 */
 	private backupSite(options: BackupOptions = {}): Promise<string | undefined> {
-		return this.enqueueBackupSite(options);
+		return this.checkpoints.save(options);
 	}
 
 	/**
@@ -3998,184 +2990,6 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 	 */
 	private checkpointSite(): Promise<string | undefined> {
 		return this.backupSite({ quiet: true, background: true });
-	}
-
-	private enqueueBackupSite(options: BackupOptions = {}): Promise<string | undefined> {
-		const queued = this.backupChain.then(() => this.performBackupSite(options));
-		this.backupChain = queued.then(
-			() => {},
-			() => {},
-		);
-		return queued;
-	}
-
-	private async performBackupSite({
-		quiet = false,
-		skipIfUnchanged = false,
-		background = false,
-	}: BackupOptions): Promise<string | undefined> {
-		if (this.isDeletionPending()) return;
-		if (!this.state.siteReady || (quiet && Date.now() < this.backupRetryAfter)) return;
-		// A waited save judges "unchanged" against what has actually been uploaded.
-		if (!background) await this.pushTail;
-		const sandbox = this.sandboxOps();
-		const previewGeneration = await this.env.Sandbox.getByName(this.name)
-			.getPreviewGeneration()
-			.catch(() => undefined);
-		if (
-			skipIfUnchanged &&
-			canSkipFinalSnapshot(
-				this.lastSavedPreviewGeneration,
-				previewGeneration,
-				Boolean(this.state.persistenceError),
-			)
-		) {
-			return;
-		}
-		if (!quiet) this.sendStatus("Saving session...");
-		try {
-			try {
-				// Git must never scan the live Vite/SQLite tree: files can change beneath
-				// its object reader and produce an unusable snapshot. Copy at a completed
-				// tool/turn boundary, then commit only the stable staging tree.
-				let staged = await sandbox.exec(snapshotStagingCommand(SITE_PATH, SNAPSHOT_PATH), {
-					timeout: 120000,
-					background: true,
-				});
-				if (!staged.success) {
-					this.sendConsole("Session snapshot staging was interrupted; retrying once...");
-					await new Promise((resolve) => setTimeout(resolve, 250));
-					staged = await sandbox.exec(snapshotStagingCommand(SITE_PATH, SNAPSHOT_PATH), {
-						timeout: 120000,
-						background: true,
-					});
-				}
-				if (!staged.success) {
-					throw new Error(staged.stderr || staged.stdout || "session staging copy failed");
-				}
-				const commit = snapshotCommitCommand({
-					snapshotPath: SNAPSHOT_PATH,
-					gitDir: SNAPSHOT_GIT_DIR,
-					message: `session snapshot ${new Date().toISOString()}`,
-					name: ARTIFACTS_GIT_USER,
-					email: ARTIFACTS_GIT_EMAIL,
-				});
-				let committed = await sandbox.exec(commit, {
-					cwd: SNAPSHOT_PATH,
-					timeout: 60_000,
-					background: true,
-				});
-				if (!committed.success) {
-					// A damaged snapshot repository costs only one full upload to rebuild.
-					this.sendConsole("Session snapshot commit failed; rebuilding its repository...");
-					// An upload still reading it would fail, and report a save that worked as lost.
-					await this.pushTail;
-					await sandbox
-						.exec(`rm -rf ${shellQuote(SNAPSHOT_GIT_DIR)}`, { timeout: 30_000, background: true })
-						.catch(() => undefined);
-					committed = await sandbox.exec(commit, {
-						cwd: SNAPSHOT_PATH,
-						timeout: 60_000,
-						background: true,
-					});
-				}
-				if (!committed.success) {
-					throw new Error(committed.stderr || committed.stdout || "session snapshot commit failed");
-				}
-			} catch (err) {
-				// Uploads of earlier snapshots must not report this one as saved.
-				this.unsavedAfterSeq = this.committedSnapshot?.seq ?? 0;
-				return this.recordBackupFailure(err);
-			}
-			this.committedSnapshot = {
-				seq: (this.committedSnapshot?.seq ?? 0) + 1,
-				generation: previewGeneration,
-			};
-			const pushed = this.pushLatestSnapshot(quiet);
-			if (background) return;
-			return await pushed;
-		} finally {
-			if (!quiet) this.sendStatus("");
-		}
-	}
-
-	/**
-	 * Upload the latest committed snapshot. Uploads run one at a time, so an
-	 * older snapshot never lands after a newer one, and a queued upload that
-	 * finds its snapshot already sent returns at once.
-	 */
-	private pushLatestSnapshot(quiet: boolean): Promise<string | undefined> {
-		const run = this.pushTail.then(async () => {
-			const target = this.committedSnapshot;
-			if (!target || target.seq <= this.pushedSnapshotSeq) return undefined;
-			try {
-				const { remote, token } = await this.writableArtifactsRepo();
-				const push = snapshotPushCommand({
-					gitDir: SNAPSHOT_GIT_DIR,
-					remote,
-					timeoutSeconds: SNAPSHOT_PUSH_TIMEOUT_SECONDS,
-				});
-				// Not the staging copy: the next checkpoint may be rebuilding it.
-				const options = {
-					cwd: "/tmp",
-					timeout: 65_000,
-					env: artifactsGitEnv(token),
-					background: true,
-				};
-				let result = await this.execSnapshotPush(push, options);
-				if (!result.success && isTransientSnapshotPushFailure(result)) {
-					this.sendConsole("Session snapshot upload was interrupted; retrying once...");
-					await new Promise((resolve) => setTimeout(resolve, 1000));
-					result = await this.execSnapshotPush(push, options);
-				}
-				if (!result.success) {
-					// A rejected token must not be reused for the next checkpoint.
-					this.artifactsWriteAccess = undefined;
-					throw new Error(
-						result.exitCode === 124
-							? "Session snapshot upload timed out."
-							: redactArtifactsToken(result.stderr || result.stdout || "git push failed"),
-					);
-				}
-			} catch (err) {
-				return this.recordBackupFailure(err);
-			}
-			this.pushedSnapshotSeq = target.seq;
-			this.lastSavedPreviewGeneration = target.generation;
-			// A later checkpoint failed before it could be committed; it is still unsaved.
-			if (this.unsavedAfterSeq !== undefined && target.seq <= this.unsavedAfterSeq) {
-				return undefined;
-			}
-			this.unsavedAfterSeq = undefined;
-			this.backupRetryAfter = 0;
-			if (!quiet) this.sendConsole("Session saved.");
-			if (this.state.persistenceError) {
-				this.setState({ ...this.state, persistenceError: undefined });
-			}
-			return undefined;
-		});
-		this.pushTail = run.then(
-			() => {},
-			() => {},
-		);
-		return run;
-	}
-
-	/** Uploads run as their own process, beside the model's commands. */
-	private execSnapshotPush(
-		command: string,
-		options: { cwd: string; timeout: number; env: Record<string, string>; background: boolean },
-	) {
-		return this.sandboxOps().exec(command, options);
-	}
-
-	private recordBackupFailure(err: unknown): string {
-		this.backupRetryAfter = Date.now() + BACKUP_FAILURE_COOLDOWN_MS;
-		const detail = redactArtifactsToken(err instanceof Error ? err.message : String(err));
-		const message = "The latest session checkpoint could not be saved.";
-		this.sendConsole(`Warning: session backup failed: ${detail}`);
-		this.setState({ ...this.state, persistenceError: message });
-		return message;
 	}
 
 	private async prepareStaticSiteSnapshot(
@@ -4469,7 +3283,7 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		) {
 			return { ok: false, code: "SITE_NOT_READY", message: "The site is not ready to publish." };
 		}
-		if (this.hasOwnerActivity()) {
+		if (this.hasOwnerActivity() || this.state.interruptedChange || this.inbox.next()) {
 			return {
 				ok: false,
 				code: "SITE_BUSY",
@@ -4484,7 +3298,8 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 				(this.stateWrittenHere && this.hasProgressInState()) ||
 				this.provisionPromise ||
 				this.recoveryPromise ||
-				!(await this.waitUntilStable({ timeout: 1 }))
+				this.inbox.next() ||
+				this.state.interruptedChange
 			) {
 				return {
 					ok: false,
@@ -4861,7 +3676,8 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 				(this.stateWrittenHere && this.hasProgressInState()) ||
 				this.provisionPromise ||
 				this.recoveryPromise ||
-				!(await this.waitUntilStable({ timeout: 1 }))
+				this.inbox.next() ||
+				this.state.interruptedChange
 			) {
 				return busy;
 			}
@@ -5174,1917 +3990,6 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		}
 	}
 
-	/** Extract the plain text from the latest user message */
-	private getLatestUserText(): string {
-		for (let i = this.messages.length - 1; i >= 0; i--) {
-			const msg = this.messages[i];
-			if (msg?.role !== "user") continue;
-			const parts = (msg as { parts?: Array<{ type?: string; text?: string }> }).parts;
-			if (Array.isArray(parts)) {
-				return parts
-					.filter((p) => p?.type === "text" && typeof p.text === "string")
-					.map((p) => p.text)
-					.join(" ");
-			}
-			const content = (msg as { content?: unknown }).content;
-			if (typeof content === "string") return content;
-		}
-		return "";
-	}
-
-	/** Look up a connected MCP tool's server id + input schema by name. */
-	private mcpToolMeta(name: string): { serverId: string; inputSchema: unknown } | undefined {
-		const t = this.getMcpServers().tools.find((x) => x.name === name);
-		if (!t) return undefined;
-		return { serverId: t.serverId, inputSchema: (t as any).inputSchema ?? { type: "object" } };
-	}
-
-	/**
-	 * Call an MCP tool with the shared arg-repair and transient-retry behaviour.
-	 * Smaller models often serialize object/array params to JSON strings (which
-	 * MCP rejects), so we repair them first. We then retry through transient
-	 * dev-server hiccups (a thrown transport error, or an `isError` result whose
-	 * message looks like the Vite SSR optimizer mid-reload) so they never reach
-	 * the model, which would misread them as a broken environment. A genuine
-	 * tool error (bad args, validation) is returned as `toolError` so the caller
-	 * can react. Throws only when the transport itself keeps failing.
-	 */
-	private callMcpTool(
-		name: string,
-		serverId: string,
-		inputSchema: unknown,
-		args: Record<string, unknown>,
-		abortSignal?: AbortSignal,
-	): Promise<
-		| { status: "ok"; result: unknown }
-		| { status: "toolError"; text: string; result: unknown }
-		| { status: "unstable" }
-	> {
-		return this.callMcpToolUnchecked(name, serverId, inputSchema, args, abortSignal);
-	}
-
-	private async callMcpToolUnchecked(
-		name: string,
-		serverId: string,
-		inputSchema: unknown,
-		args: Record<string, unknown>,
-		abortSignal?: AbortSignal,
-	): Promise<
-		| { status: "ok"; result: unknown }
-		| { status: "toolError"; text: string; result: unknown }
-		| { status: "unstable" }
-	> {
-		const { args: repairedArgs, repaired } = coerceJsonArgs(args, inputSchema);
-		if (repaired.length > 0) {
-			this.sendConsole(`Repaired stringified ${name} args: ${repaired.join(", ")}`);
-		}
-		const MAX_ATTEMPTS = 6;
-		for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-			abortSignal?.throwIfAborted();
-			let result: unknown;
-			try {
-				result = await this.mcpCallQueue.run(async () => {
-					await this.previewRendersIdle(abortSignal);
-					abortSignal?.throwIfAborted();
-					return this.mcp.callTool({ name, arguments: repairedArgs, serverId });
-				});
-			} catch (err) {
-				abortSignal?.throwIfAborted();
-				if (attempt < MAX_ATTEMPTS - 1) {
-					await this.waitForDevServer(abortSignal, this.toolSandboxOps(abortSignal));
-					await new Promise((r) => setTimeout(r, 1000));
-					continue;
-				}
-				throw err;
-			}
-			const mcpResult = result as { isError?: boolean } | null;
-			if (mcpResult?.isError) {
-				const text = mcpResultText(result) || `${name} failed`;
-				if (attempt < MAX_ATTEMPTS - 1 && isTransientDevServerError(text)) {
-					await this.waitForDevServer(abortSignal, this.toolSandboxOps(abortSignal));
-					await new Promise((r) => setTimeout(r, 1000));
-					continue;
-				}
-				return { status: "toolError", text, result };
-			}
-			return { status: "ok", result };
-		}
-		return { status: "unstable" };
-	}
-
-	private async checkUpdateDraft(
-		args: Record<string, unknown>,
-		abortSignal?: AbortSignal,
-	): Promise<
-		| {
-				result: { success: false; error: string };
-				recoveryTool?: "content_create" | "content_update";
-		  }
-		| undefined
-	> {
-		if (args.status !== undefined || !args.data) return;
-		const get = this.mcpToolMeta("content_get");
-		if (!get || typeof args.collection !== "string" || typeof args.id !== "string") {
-			return {
-				result: { success: false, error: "Cannot inspect the entry before updating it." },
-			};
-		}
-		const current = await this.callMcpTool(
-			"content_get",
-			get.serverId,
-			get.inputSchema,
-			{ collection: args.collection, id: args.id, ...(args.locale ? { locale: args.locale } : {}) },
-			abortSignal,
-		);
-		if (current.status === "toolError" && current.text.includes("[NOT_FOUND]")) {
-			return {
-				result: {
-					success: false,
-					error: `${args.collection}/${args.id} does not exist. content_update cannot create it; correct and retry content_create instead. No update was made.`,
-				},
-				recoveryTool: "content_create",
-			};
-		}
-		if (current.status !== "ok") {
-			const reason =
-				current.status === "toolError"
-					? current.text
-					: "the CMS connection did not stabilize in time";
-			return {
-				result: {
-					success: false,
-					error: `Could not inspect ${args.collection}/${args.id} before updating: ${reason}. No update was made.`,
-				},
-			};
-		}
-		const data = mcpResultJson(current.result) as
-			| {
-					_rev?: string;
-					item?: {
-						status?: string;
-						draftRevisionId?: string | null;
-						liveRevisionId?: string | null;
-						scheduledAt?: string | null;
-					};
-			  }
-			| undefined;
-		if (!data?.item || typeof data._rev !== "string") {
-			return {
-				result: {
-					success: false,
-					error: "Cannot verify the entry's draft state. Read it and retry. No update was made.",
-				},
-			};
-		}
-		if (data._rev !== args._rev) {
-			return {
-				result: {
-					success: false,
-					error: "The entry changed since it was read. Read it and retry. No update was made.",
-				},
-			};
-		}
-		if (data.item.status !== "published") return;
-		if (data.item.scheduledAt) {
-			return {
-				result: {
-					success: false,
-					error:
-						"This entry has a scheduled change. Resolve its schedule before changing the live site.",
-				},
-			};
-		}
-		if (
-			typeof data.item.draftRevisionId === "string" &&
-			data.item.draftRevisionId !== data.item.liveRevisionId
-		) {
-			return {
-				result: {
-					success: false,
-					error:
-						"This entry already has an unpublished draft. Resolve it before changing the live site; no update was made.",
-				},
-			};
-		}
-	}
-
-	private async publishStagedUpdate(
-		args: Record<string, unknown>,
-		result: unknown,
-		abortSignal?: AbortSignal,
-	): Promise<unknown> {
-		if (args.status !== undefined || typeof args.collection !== "string" || !args.data) {
-			return result;
-		}
-		const staged = stagedLiveUpdate(mcpResultJson(result));
-		if (!staged) return result;
-		const failed = (reason: string) => {
-			this.sendConsole(
-				`Publishing ${args.collection}/${staged.id} after content_update failed: ${reason}`,
-			);
-			return {
-				...(result as Record<string, unknown>),
-				success: false,
-				error: `The change was saved, but is not confirmed live: ${reason}. Read the entry before retrying content_publish; it may already be live.`,
-			};
-		};
-		if (staged.scheduled) return failed("the entry has a scheduled change");
-		if (abortSignal?.aborted) return failed("the turn was stopped before publishing");
-		const publish = this.mcpToolMeta("content_publish");
-		if (!publish) return failed("content_publish is not connected");
-		let reason: string;
-		try {
-			const outcome = await this.callMcpTool(
-				"content_publish",
-				publish.serverId,
-				publish.inputSchema,
-				{ collection: args.collection, id: staged.id, _rev: staged.rev },
-				abortSignal,
-			);
-			if (outcome.status === "ok") {
-				return {
-					...(outcome.result as Record<string, unknown>),
-					note: "The change was published automatically and is live.",
-				};
-			}
-			reason =
-				outcome.status === "toolError" ? outcome.text : "the dev server did not stabilize in time";
-		} catch (error) {
-			reason = error instanceof Error ? error.message : String(error);
-		}
-		return failed(reason);
-	}
-
-	/**
-	 * The Dynamic Worker executor for CMS programs, or undefined when the
-	 * Worker Loader binding or the ENABLE_CMS_SCRIPTS switch is off.
-	 */
-	private async createCmsScriptExecutor(): Promise<Executor | undefined> {
-		const env = this.env as Env & { LOADER?: WorkerLoader; ENABLE_CMS_SCRIPTS?: string };
-		if (!env.LOADER || env.ENABLE_CMS_SCRIPTS !== "true") return undefined;
-		return createCmsScriptExecutor(env.LOADER);
-	}
-
-	/**
-	 * `run_cms_script`: a program's calls run the same tool objects as direct
-	 * calls, rebuilt against the program's mutation scope and a deferred sync,
-	 * so the whole program is one mutation window with one preview refresh and
-	 * one checkpoint, both inside the window.
-	 */
-	private async buildCmsScriptTool(turn: {
-		convergence: BuildConvergence;
-		failureGuard: McpToolFailureGuard;
-		metrics: TurnMetrics;
-		abortSignal: AbortSignal;
-		toolNames: readonly string[];
-		imageSources: ImageSources;
-	}): Promise<ToolSet> {
-		const executor = await this.createCmsScriptExecutor();
-		if (!executor) return {};
-		const names = CMS_SCRIPT_TOOLS.filter((name) => turn.toolNames.includes(name));
-		const immediate = this.immediateSiteSync(turn.metrics);
-		return {
-			[CMS_SCRIPT_TOOL]: createCmsScriptTool(names, (code, { toolCallId, abortSignal }) => {
-				const signal = abortSignal ?? turn.abortSignal;
-				return turn.convergence.runScript(
-					async (scope) => {
-						const progress = this.statusLine();
-						const deferred = new DeferredSiteSync();
-						const run = new CmsScriptRun({
-							toolCallId,
-							abortSignal: signal,
-							onCall: (name, ms, ok) => turn.metrics.onScriptCall(name, ms, ok),
-							onActivity: () => progress.set("Updating content..."),
-						});
-						const inner = {
-							...this.buildMcpTools(turn.failureGuard, scope, turn.metrics, deferred, {
-								quiet: true,
-							}),
-							...createMediaTools({
-								mutations: scope,
-								checkpoint: () => deferred.checkpoint(),
-								abortSignal: run.signal,
-								unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
-								imageSources: turn.imageSources,
-								apiToken: this.getApiToken(),
-								cmsBaseUrl: this.state.previewUrl,
-							}),
-						} as Record<string, CmsScriptTarget>;
-						const fns = Object.fromEntries(
-							names
-								.filter((name) => inner[name])
-								.map((name) => [name, run.bind(name, inner[name]!)]),
-						);
-						let outcome: Awaited<ReturnType<CmsScriptRun["execute"]>> | undefined;
-						try {
-							outcome = await run.execute(executor, code, fns);
-						} finally {
-							await run.close(outcome ? outcome.stop : "aborted");
-							// Inside the mutation window, so no observation can certify pre-program HTML.
-							await deferred.flush(immediate, scope.mutated);
-							progress.clear();
-						}
-						if (outcome.stop === "aborted") signal.throwIfAborted();
-						return cmsScriptOutput(outcome, run, scope.mutated);
-					},
-					{
-						key: mutationKey(CMS_SCRIPT_TOOL, { code }),
-						cacheResult: (output) => output.success,
-					},
-				);
-			}),
-		};
-	}
-
-	/** Preview refresh and checkpoint after a mutation, as tools run them one call at a time. */
-	private immediateSiteSync(metrics?: TurnMetrics): SiteSync {
-		return {
-			refreshPreview: () =>
-				timeSync(metrics, "previewRefresh", () => this.refreshAndReloadPreview()),
-			checkpoint: async () => {
-				await timeSync(metrics, "backup", () => this.checkpointSite());
-			},
-		};
-	}
-
-	/**
-	 * Build the MCP-derived tool map for the current turn. MCP supplies the
-	 * tool descriptions and JSON schemas; we wrap each execute() with a small
-	 * retry that pings the dev server if it momentarily stopped responding.
-	 */
-	private buildMcpTools(
-		failureGuard: McpToolFailureGuard,
-		convergence: MutationScope,
-		metrics?: TurnMetrics,
-		sync: SiteSync = this.immediateSiteSync(metrics),
-		{ quiet = false }: { quiet?: boolean } = {},
-	) {
-		const ALLOWED_MCP_TOOLS = new Set([
-			"schema_list_collections",
-			"schema_get_collection",
-			"schema_list_block_types",
-			"schema_get_block_type",
-			"schema_update_block_type",
-			"content_create",
-			"content_get",
-			"content_update",
-			"content_publish",
-			"content_unpublish",
-			"content_list",
-			"content_delete",
-			"content_permanent_delete",
-			"content_duplicate",
-			"search",
-			"taxonomy_create",
-			"taxonomy_get",
-			"taxonomy_create_term",
-			"taxonomy_list",
-			"taxonomy_list_terms",
-			"taxonomy_update_term",
-			"taxonomy_delete_term",
-			"byline_list",
-			"byline_get",
-			"byline_create",
-			"byline_update",
-			"settings_get",
-			"settings_update",
-			"media_list",
-			"menu_list",
-			"menu_get",
-			"menu_create",
-			"menu_update",
-			"menu_set_items",
-		]);
-		const mcpState = this.getMcpServers();
-		const mcpToolEntries: Record<string, unknown> = {};
-		for (const t of mcpState.tools) {
-			if (!ALLOWED_MCP_TOOLS.has(t.name)) continue;
-			const inputSchema = (t as any).inputSchema ?? { type: "object" };
-			const modelInputSchema = adaptMcpToolSchema(t.name, inputSchema);
-			mcpToolEntries[t.name] = {
-				description: mcpToolDescription(t.name, t.description ?? t.name),
-				// AI SDK v6 tools key the schema as `inputSchema`, not `parameters`.
-				inputSchema: jsonSchema(modelInputSchema),
-				execute: async (
-					args: Record<string, unknown>,
-					{ abortSignal }: { abortSignal?: AbortSignal },
-				) => {
-					abortSignal?.throwIfAborted();
-					const normalized = normalizeMcpToolArgs(t.name, args);
-					if (normalized.repaired) {
-						this.sendConsole(`Normalized ${t.name} arguments.`);
-					}
-					if (failureGuard.isBlocked(t.name, normalized.args)) {
-						return {
-							success: false,
-							error: `${t.name} rejected this exact input twice. Change the input before retrying; the tool remains available for a corrected call.`,
-						};
-					}
-					const key = MUTATING_MCP_TOOLS.has(t.name)
-						? mutationKey(t.name, normalized.args)
-						: undefined;
-					const entityFailureKey = contentMutationFailureKey(t.name, normalized.args);
-					const executeCall = async () => {
-						if (t.name === "content_update") {
-							const unsafe = await this.checkUpdateDraft(normalized.args, abortSignal);
-							if (unsafe) {
-								if (entityFailureKey && unsafe.recoveryTool) {
-									convergence.recordUnresolvedFailure({
-										key: entityFailureKey,
-										toolName: unsafe.recoveryTool,
-										error: unsafe.result.error,
-									});
-								}
-								return unsafe.result;
-							}
-						}
-						const currentMeta = this.mcpToolMeta(t.name);
-						if (!currentMeta) {
-							return { success: false, error: `${t.name} is reconnecting. Try again shortly.` };
-						}
-						if (t.name === "schema_update_block_type") {
-							const update = await this.runReconciledSchemaWrite({
-								call: () =>
-									this.callMcpTool(
-										t.name,
-										currentMeta.serverId,
-										currentMeta.inputSchema,
-										normalized.args,
-										abortSignal,
-									),
-								reconcile: async () => {
-									const get = this.mcpToolMeta("schema_get_block_type");
-									if (!get) return;
-									const reread = await this.callMcpTool(
-										"schema_get_block_type",
-										get.serverId,
-										get.inputSchema,
-										{ slug: normalized.args.slug },
-										abortSignal,
-									);
-									return reread.status === "ok" &&
-										blockUpdateMatches(mcpResultJson(reread.result), normalized.args)
-										? reread.result
-										: undefined;
-								},
-								finish: async () => {
-									await sync.refreshPreview();
-									await sync.checkpoint();
-								},
-								abortSignal,
-								ambiguousCode: /CONFLICT/,
-							});
-							if (update.success === true) failureGuard.recordSuccess(t.name);
-							else
-								failureGuard.recordFailure(
-									t.name,
-									normalized.args,
-									String(update.error ?? "Block update failed"),
-								);
-							return update;
-						}
-						const outcome = await this.callMcpTool(
-							t.name,
-							currentMeta.serverId,
-							currentMeta.inputSchema,
-							normalized.args,
-							abortSignal,
-						);
-						if (outcome.status === "ok") {
-							failureGuard.recordSuccess(t.name);
-							const result =
-								t.name === "content_update"
-									? await this.publishStagedUpdate(normalized.args, outcome.result, abortSignal)
-									: outcome.result;
-							if (entityFailureKey) convergence.resolveUnresolvedFailure(entityFailureKey);
-							if (MUTATING_MCP_TOOLS.has(t.name)) {
-								await sync.refreshPreview();
-								await sync.checkpoint();
-							}
-							return result;
-						}
-						if (outcome.status === "toolError") {
-							// Genuine tool error: return it (tagged) so the model can
-							// react; the UI marks the tool failed.
-							this.sendConsole(`MCP ${t.name} error: ${outcome.text}`);
-							const blocked = failureGuard.recordFailure(t.name, normalized.args, outcome.text);
-							// With status "published", EmDash saves the draft before publishing it,
-							// so a publish-stage failure leaves an entry behind.
-							const publishStageFailure =
-								t.name === "content_create" &&
-								normalized.args.status === "published" &&
-								/Cannot publish|PUBLISH_REJECTED|CONTENT_PUBLISH_ERROR/.test(outcome.text);
-							const error = publishStageFailure
-								? `${outcome.text} The entry may already exist as an unpublished draft. Find it with content_list before retrying, then fix it (for example, give it a slug) and publish it with content_publish rather than creating a duplicate.`
-								: t.name === "content_create" && outcome.text.includes("[VALIDATION_ERROR]")
-									? `${outcome.text} No content was created. Correct the content_create data and retry content_create; do not use content_update for this missing entry.`
-									: outcome.text;
-							// Forcing content_create again would duplicate a saved draft.
-							if (
-								entityFailureKey &&
-								t.name === "content_create" &&
-								!publishStageFailure &&
-								outcome.text.includes("[VALIDATION_ERROR]")
-							) {
-								convergence.recordUnresolvedFailure({
-									key: entityFailureKey,
-									toolName: t.name,
-									error,
-								});
-							}
-							return {
-								...(outcome.result as Record<string, unknown>),
-								success: false,
-								error: blocked
-									? `${error} This exact input is now blocked; change it before retrying.`
-									: error,
-							};
-						}
-						// Exhausted retries on a still-reloading dev server.
-						return {
-							success: false,
-							error: `${t.name} failed: the dev server did not stabilize in time. It should recover shortly -- try again.`,
-						};
-					};
-					return key ? convergence.runMutation(executeCall, { key }) : executeCall();
-				},
-			};
-		}
-		if (!quiet) {
-			this.sendConsole(
-				`MCP tools: ${Object.keys(mcpToolEntries).length} of ${mcpState.tools.length}`,
-			);
-		}
-		return mcpToolEntries;
-	}
-
-	/**
-	 * Apply an idempotent collection/field plan through the live MCP contract.
-	 * Blank sites otherwise need one model step and one Artifacts checkpoint for
-	 * every field; this keeps the same schema authority while checkpointing once.
-	 */
-	private buildSchemaPlanTool(convergence: BuildConvergence, metrics?: TurnMetrics) {
-		const getCollection = this.mcpToolMeta("schema_get_collection");
-		const createCollection = this.mcpToolMeta("schema_create_collection");
-		const createField = this.mcpToolMeta("schema_create_field");
-		const updateCollection = this.mcpToolMeta("schema_update_collection");
-		const getBlockType = this.mcpToolMeta("schema_get_block_type");
-		const createBlockType = this.mcpToolMeta("schema_create_block_type");
-
-		return {
-			apply_schema_plan: tool({
-				description:
-					"Create the site's EmDash block types, collections, and fields in one idempotent pass. " +
-					"Block types are resolved before any blocks field references them. Existing ordinary " +
-					"fields are left intact; existing block types and blocks fields must exactly match. Give each " +
-					"collection with detail pages a urlPattern matching its route. Collection fields cannot use " +
-					"repeater because the current schema MCP does not expose it; model ordered structured values " +
-					"such as a project gallery as a subject-specific block type plus a blocks field. Repeater is " +
-					"valid only inside blockTypes[].fields. The plan is " +
-					"checkpointed once at the end. A successful plan regenerates emdash-env.d.ts and returns its " +
-					"declarations in `types`; use those names directly rather than calling refresh_types or reading the file.",
-				inputSchema: schemaPlanInput,
-				execute: async ({ blockTypes = [], collections = [] }, { abortSignal }) => {
-					const hasBlocksFields = collections.some((collection) =>
-						collection.fields.some((field) => field.type === "blocks"),
-					);
-					const missing = [
-						...(blockTypes.length > 0 || hasBlocksFields
-							? [
-									!getBlockType && "schema_get_block_type",
-									blockTypes.length > 0 && !createBlockType && "schema_create_block_type",
-								]
-							: []),
-						...(collections.length > 0
-							? [
-									!getCollection && "schema_get_collection",
-									!createCollection && "schema_create_collection",
-									!createField && "schema_create_field",
-								]
-							: []),
-						...(collections.some((collection) => collection.urlPattern !== undefined)
-							? [!updateCollection && "schema_update_collection"]
-							: []),
-					].filter((name): name is string => typeof name === "string");
-					if (missing.length > 0) {
-						return {
-							success: false as const,
-							changed: false as const,
-							error: `This project cannot apply the requested schema plan because ${missing.join(
-								", ",
-							)} ${missing.length === 1 ? "is" : "are"} unavailable. No schema changes were made.`,
-						};
-					}
-					const progress = this.statusLine();
-					return withBuildMutation(
-						convergence,
-						async () => {
-							let createdBlockTypes = 0;
-							let skippedBlockTypes = 0;
-							let createdCollections = 0;
-							let createdFields = 0;
-							let skippedFields = 0;
-							let createdBlockFields = 0;
-							let skippedBlockFields = 0;
-							let updatedUrlPatterns = 0;
-							const notes: string[] = [];
-							let mutationDispatched = false;
-							let ambiguousCommit = false;
-							let checkpointed = false;
-							const failureText = (outcome: { status: string; text?: string }) =>
-								outcome.text ?? "the EmDash MCP connection did not stabilize";
-							const counters = () => ({
-								createdBlockTypes,
-								skippedBlockTypes,
-								createdCollections,
-								createdFields,
-								skippedFields,
-								createdBlockFields,
-								skippedBlockFields,
-								updatedUrlPatterns,
-							});
-							const confirmedChanged = () =>
-								createdBlockTypes > 0 ||
-								createdCollections > 0 ||
-								createdFields > 0 ||
-								updatedUrlPatterns > 0;
-							const checkpointChanges = async () => {
-								if (checkpointed) return;
-								if (updatedUrlPatterns > 0) {
-									// Menus render entry links from the pattern.
-									await timeSync(metrics, "previewRefresh", () => this.refreshAndReloadPreview());
-								}
-								if (confirmedChanged() || mutationDispatched || ambiguousCommit) {
-									await timeSync(metrics, "backup", () => this.checkpointSite());
-								}
-								checkpointed = true;
-							};
-							const fail = async (error: string) => {
-								await checkpointChanges();
-								return {
-									success: false as const,
-									changed: confirmedChanged() || ambiguousCommit,
-									error,
-									...counters(),
-								};
-							};
-							const stopIfAborted = async () => {
-								if (!abortSignal?.aborted) return;
-								await checkpointChanges();
-								abortSignal.throwIfAborted();
-							};
-							const callSchema = async (
-								name: string,
-								serverId: string,
-								inputSchema: unknown,
-								args: Record<string, unknown>,
-								reconcileWrite = false,
-							) => {
-								try {
-									return await this.callMcpTool(name, serverId, inputSchema, args, abortSignal);
-								} catch (error) {
-									if (abortSignal?.aborted) {
-										await checkpointChanges();
-										abortSignal.throwIfAborted();
-									}
-									if (reconcileWrite) {
-										return {
-											status: "thrown" as const,
-											text: error instanceof Error ? error.message : String(error),
-										};
-									}
-									await checkpointChanges();
-									throw error;
-								}
-							};
-
-							const resolvedBlockTypes = new Set<string>();
-							for (const [index, blockType] of blockTypes.entries()) {
-								await stopIfAborted();
-								progress.set(
-									`Block type ${blockType.label}${blockTypes.length > 1 ? ` (${index + 1}/${blockTypes.length})` : ""}...`,
-								);
-								const existing = await callSchema(
-									"schema_get_block_type",
-									getBlockType!.serverId,
-									getBlockType!.inputSchema,
-									{ slug: blockType.slug },
-								);
-								if (existing.status === "ok") {
-									const inspected = inspectBlockType(mcpResultJson(existing.result), blockType);
-									if (!inspected.ok) {
-										return fail(
-											`Block type ${blockType.slug} already exists but ${inspected.reason}. Use the renderer-aware block update workflow instead.`,
-										);
-									}
-									for (const slug of inspected.urlFields) {
-										notes.push(
-											`${blockType.slug}.${slug} is still a url field, which takes only absolute URLs. Store absolute URLs in it, or change it with schema_update_block_type to store a path such as "/events".`,
-										);
-									}
-									skippedBlockTypes += 1;
-									resolvedBlockTypes.add(blockType.slug);
-									continue;
-								}
-								if (
-									existing.status !== "toolError" ||
-									!/BLOCK_TYPE_NOT_FOUND|not found/i.test(existing.text)
-								) {
-									return fail(
-										`Could not inspect block type ${blockType.slug}: ${failureText(existing)}`,
-									);
-								}
-
-								mutationDispatched = true;
-								const created = await callSchema(
-									"schema_create_block_type",
-									createBlockType!.serverId,
-									createBlockType!.inputSchema,
-									blockType,
-									true,
-								);
-								mutationDispatched = false;
-								if (created.status === "ok") {
-									createdBlockTypes += 1;
-									resolvedBlockTypes.add(blockType.slug);
-									continue;
-								}
-								ambiguousCommit =
-									created.status === "thrown" ||
-									created.status === "unstable" ||
-									(created.status === "toolError" && /BLOCK_TYPE_EXISTS/i.test(created.text));
-								await stopIfAborted();
-								const reread = await callSchema(
-									"schema_get_block_type",
-									getBlockType!.serverId,
-									getBlockType!.inputSchema,
-									{ slug: blockType.slug },
-								);
-								if (
-									reread.status === "ok" &&
-									inspectBlockType(mcpResultJson(reread.result), blockType).ok
-								) {
-									ambiguousCommit = false;
-									createdBlockTypes += 1;
-									resolvedBlockTypes.add(blockType.slug);
-									continue;
-								}
-								return fail(
-									`Could not create block type ${blockType.slug}: ${failureText(created)}. A reread did not confirm the requested definition.`,
-								);
-							}
-
-							for (const collection of collections) {
-								for (const field of collection.fields) {
-									if (field.type !== "blocks") continue;
-									for (const slug of field.validation.allowedTypes) {
-										if (resolvedBlockTypes.has(slug)) continue;
-										await stopIfAborted();
-										const referenced = await callSchema(
-											"schema_get_block_type",
-											getBlockType!.serverId,
-											getBlockType!.inputSchema,
-											{ slug },
-										);
-										if (referenced.status !== "ok") {
-											return fail(
-												`Blocks field ${collection.slug}.${field.slug} references unavailable block type ${slug}: ${failureText(referenced)}`,
-											);
-										}
-										const inspected = inspectBlockType(mcpResultJson(referenced.result));
-										if (!inspected.ok) {
-											return fail(
-												`Blocks field ${collection.slug}.${field.slug} cannot use ${slug}: ${inspected.reason}.`,
-											);
-										}
-										resolvedBlockTypes.add(slug);
-									}
-								}
-							}
-
-							for (const [index, collection] of collections.entries()) {
-								await stopIfAborted();
-								const place = collections.length > 1 ? ` (${index + 1}/${collections.length})` : "";
-								progress.set(`${collection.label}${place}...`);
-								const existing = await callSchema(
-									"schema_get_collection",
-									getCollection!.serverId,
-									getCollection!.inputSchema,
-									{ slug: collection.slug },
-								);
-								let existingFields = new Map<string, Record<string, unknown>>();
-								let currentPattern: unknown;
-								if (existing.status === "ok") {
-									const current = extractedCollection(mcpResultJson(existing.result));
-									if (!current) {
-										return fail(
-											`Could not inspect collection ${collection.slug}: response was incomplete`,
-										);
-									}
-									existingFields = collectionFieldMap(current);
-									currentPattern = current.urlPattern;
-								} else if (
-									existing.status === "toolError" &&
-									/NOT_FOUND|not found/i.test(existing.text)
-								) {
-									// schema_create_collection has no urlPattern; it is set below.
-									const { fields, urlPattern, ...collectionInput } = collection;
-									mutationDispatched = true;
-									const created = await callSchema(
-										"schema_create_collection",
-										createCollection!.serverId,
-										createCollection!.inputSchema,
-										collectionInput,
-									);
-									if (created.status !== "ok") {
-										mutationDispatched = false;
-										return fail(
-											`Could not create collection ${collection.slug}: ${failureText(created)}`,
-										);
-									}
-									mutationDispatched = false;
-									createdCollections += 1;
-								} else {
-									return fail(
-										`Could not inspect collection ${collection.slug}: ${failureText(existing)}`,
-									);
-								}
-
-								if (
-									collection.urlPattern !== undefined &&
-									collection.urlPattern !== currentPattern
-								) {
-									await stopIfAborted();
-									mutationDispatched = true;
-									const updated = await callSchema(
-										"schema_update_collection",
-										updateCollection!.serverId,
-										updateCollection!.inputSchema,
-										{ slug: collection.slug, urlPattern: collection.urlPattern },
-									);
-									if (updated.status !== "ok") {
-										mutationDispatched = false;
-										return fail(
-											`Could not set the URL pattern for ${collection.slug}: ${failureText(updated)}`,
-										);
-									}
-									mutationDispatched = false;
-									updatedUrlPatterns += 1;
-								}
-
-								for (const [fieldIndex, field] of collection.fields.entries()) {
-									await stopIfAborted();
-									const existingField = existingFields.get(field.slug);
-									if (existingField) {
-										if (field.type === "blocks" && !blocksFieldMatches(existingField, field)) {
-											return fail(
-												`Blocks field ${collection.slug}.${field.slug} already exists with a different contract. Inspect it and use update_blocks_field instead.`,
-											);
-										}
-										skippedFields += 1;
-										if (field.type === "blocks") skippedBlockFields += 1;
-										continue;
-									}
-									progress.set(
-										`${collection.label}${place}: field ${fieldIndex + 1} of ${collection.fields.length}...`,
-									);
-									mutationDispatched = true;
-									const created = await callSchema(
-										"schema_create_field",
-										createField!.serverId,
-										createField!.inputSchema,
-										{ collection: collection.slug, ...field },
-										field.type === "blocks",
-									);
-									mutationDispatched = false;
-									if (created.status === "ok") {
-										createdFields += 1;
-										if (field.type === "blocks") createdBlockFields += 1;
-										existingFields.set(field.slug, field);
-										continue;
-									}
-									if (field.type === "blocks") {
-										ambiguousCommit =
-											created.status === "thrown" ||
-											created.status === "unstable" ||
-											(created.status === "toolError" && /FIELD_EXISTS/i.test(created.text));
-										await stopIfAborted();
-										const reread = await callSchema(
-											"schema_get_collection",
-											getCollection!.serverId,
-											getCollection!.inputSchema,
-											{ slug: collection.slug },
-										);
-										const rereadCollection =
-											reread.status === "ok"
-												? extractedCollection(mcpResultJson(reread.result))
-												: undefined;
-										const rereadField = rereadCollection
-											? collectionFieldMap(rereadCollection).get(field.slug)
-											: undefined;
-										if (rereadField && blocksFieldMatches(rereadField, field)) {
-											ambiguousCommit = false;
-											createdFields += 1;
-											createdBlockFields += 1;
-											existingFields.set(field.slug, rereadField);
-											continue;
-										}
-									}
-									return fail(
-										`Could not create ${collection.slug}.${field.slug}: ${failureText(created)}${
-											field.type === "blocks"
-												? ". A reread did not confirm the requested blocks field."
-												: ""
-										}`,
-									);
-								}
-							}
-							progress.set("Generating types...");
-							let types: Awaited<ReturnType<BuilderAgent["regenerateSiteTypes"]>>;
-							try {
-								types = await this.regenerateSiteTypes(abortSignal);
-							} finally {
-								// A Stop here must not strand the schema changes outside the snapshot.
-								await checkpointChanges();
-							}
-							return {
-								success: true as const,
-								changed: confirmedChanged(),
-								...counters(),
-								...(notes.length > 0 ? { notes } : {}),
-								types,
-							};
-						},
-						mutationKey("apply_schema_plan", { blockTypes, collections }),
-					).finally(() => progress.clear());
-				},
-			}),
-		};
-	}
-
-	/**
-	 * Regenerate emdash-env.d.ts after a schema change and return what the model
-	 * needs from it. Never throws: a failed refresh leaves the schema change in
-	 * place and tells the model to run refresh_types.
-	 */
-	private async regenerateSiteTypes(
-		abortSignal?: AbortSignal,
-	): Promise<
-		| ({ success: true; file: string } & ReturnType<typeof typeDeclarationsForModel>)
-		| { success: true; file: string; note: string }
-		| { success: false; error: string }
-	> {
-		try {
-			const result = await this.runSandboxRead(
-				(sandbox) => refreshLiveTypes(sandbox, abortSignal),
-				abortSignal,
-			);
-			if (result.success && result.declarations) {
-				return {
-					success: true,
-					file: result.generatedFile ?? "emdash-env.d.ts",
-					...typeDeclarationsForModel(result.declarations),
-				};
-			}
-			if (result.success) {
-				// The legacy CLI writes the types without returning them.
-				const file = result.generatedFile ?? "emdash-env.d.ts";
-				return { success: true, file, note: `Read ${file} for the generated names.` };
-			}
-			return {
-				success: false,
-				error: `Types were not regenerated (${(result.stderr || result.stdout || "no declarations returned").slice(0, 300)}). Call refresh_types before writing typed code.`,
-			};
-		} catch (error) {
-			abortSignal?.throwIfAborted();
-			return {
-				success: false,
-				error: `Types were not regenerated (${error instanceof Error ? error.message : String(error)}). Call refresh_types before writing typed code.`,
-			};
-		}
-	}
-
-	private async runReconciledSchemaWrite(options: {
-		call: () => ReturnType<BuilderAgent["callMcpTool"]>;
-		reconcile: () => Promise<unknown | undefined>;
-		finish: () => Promise<void>;
-		abortSignal?: AbortSignal;
-		ambiguousCode: RegExp;
-		reconcileOnSuccess?: boolean;
-	}): Promise<Record<string, unknown>> {
-		let outcome:
-			| Awaited<ReturnType<BuilderAgent["callMcpTool"]>>
-			| { status: "thrown"; text: string };
-		try {
-			outcome = await options.call();
-		} catch (error) {
-			outcome = {
-				status: "thrown",
-				text: error instanceof Error ? error.message : String(error),
-			};
-		}
-		const ambiguous =
-			outcome.status === "thrown" ||
-			outcome.status === "unstable" ||
-			(outcome.status === "toolError" && options.ambiguousCode.test(outcome.text));
-		const committed = outcome.status === "ok";
-		if (options.abortSignal?.aborted) {
-			if (committed || ambiguous) await this.checkpointSite();
-			options.abortSignal.throwIfAborted();
-		}
-
-		let response =
-			outcome.status === "ok" && !options.reconcileOnSuccess ? outcome.result : undefined;
-		let reconciled = false;
-		if (ambiguous || (committed && options.reconcileOnSuccess)) {
-			try {
-				response = await options.reconcile();
-				reconciled = response !== undefined;
-			} catch (error) {
-				if (committed || ambiguous) await this.checkpointSite();
-				throw error;
-			}
-		}
-		if (!response) {
-			if (committed || ambiguous) await this.checkpointSite();
-			const detail =
-				outcome.status === "toolError" || outcome.status === "thrown"
-					? outcome.text
-					: "The MCP connection did not stabilize";
-			return {
-				success: false,
-				changed: committed || ambiguous,
-				error: `${detail}. A live reread did not confirm the requested schema state.`,
-			};
-		}
-		await options.finish();
-		return { success: true, changed: true, reconciled, result: response };
-	}
-
-	private buildBlockEvolutionTools(convergence: BuildConvergence, metrics?: TurnMetrics) {
-		const getBlockType = this.mcpToolMeta("schema_get_block_type");
-		const activateBlockType = this.mcpToolMeta("schema_activate_block_type_version");
-		const getCollection = this.mcpToolMeta("schema_get_collection");
-		const updateField = this.mcpToolMeta("schema_update_field");
-		const result: Record<string, unknown> = {};
-		const finishMutation = async () => {
-			await timeSync(metrics, "previewRefresh", () => this.refreshAndReloadPreview());
-			await timeSync(metrics, "backup", () => this.checkpointSite());
-		};
-		const reject = (error: string) => ({
-			changed: false as const,
-			result: { success: false as const, changed: false as const, error },
-		});
-
-		if (getCollection && updateField) {
-			result.update_blocks_field = tool({
-				description:
-					"Safely update an existing blocks field. Validation changes must include the complete " +
-					"allowedTypes/minItems/maxItems contract. This tool preserves core-owned retired types and refuses tighter limits.",
-				inputSchema: blocksFieldUpdateInput,
-				execute: async (args, { abortSignal }) =>
-					convergence.runConditionalMutation<Record<string, unknown>>(
-						async () => {
-							const current = await this.callMcpTool(
-								"schema_get_collection",
-								getCollection.serverId,
-								getCollection.inputSchema,
-								{ slug: args.collection },
-								abortSignal,
-							);
-							const collection =
-								current.status === "ok"
-									? extractedCollection(mcpResultJson(current.result))
-									: undefined;
-							const field = collection
-								? collectionFieldMap(collection).get(args.fieldSlug)
-								: undefined;
-							if (!field || field.type !== "blocks") {
-								return reject(
-									`${args.collection}.${args.fieldSlug} is not an existing blocks field.`,
-								);
-							}
-							const liveValidation = recordValue(field.validation);
-							const currentMin =
-								typeof liveValidation?.minItems === "number" ? liveValidation.minItems : 0;
-							const currentMax =
-								typeof liveValidation?.maxItems === "number" ? liveValidation.maxItems : 100;
-							if (
-								args.validation &&
-								(args.validation.minItems > currentMin || args.validation.maxItems < currentMax)
-							) {
-								return reject(
-									"Tightening blocks-field limits requires a separately scoped content migration.",
-								);
-							}
-							if (blocksFieldUpdateMatches(field, args)) {
-								return {
-									changed: false as const,
-									result: { success: true as const, changed: false as const },
-								};
-							}
-							return {
-								changed: true as const,
-								operation: async () => {
-									const { collection: collectionSlug, ...input } = args;
-									return this.runReconciledSchemaWrite({
-										call: () =>
-											this.callMcpTool(
-												"schema_update_field",
-												updateField.serverId,
-												updateField.inputSchema,
-												{ collection: collectionSlug, ...input },
-												abortSignal,
-											),
-										reconcile: async () => {
-											const reread = await this.callMcpTool(
-												"schema_get_collection",
-												getCollection.serverId,
-												getCollection.inputSchema,
-												{ slug: collectionSlug },
-												abortSignal,
-											);
-											const after =
-												reread.status === "ok"
-													? extractedCollection(mcpResultJson(reread.result))
-													: undefined;
-											const updated = after
-												? collectionFieldMap(after).get(args.fieldSlug)
-												: undefined;
-											return updated && blocksFieldUpdateMatches(updated, args)
-												? updated
-												: undefined;
-										},
-										finish: finishMutation,
-										abortSignal,
-										ambiguousCode: /CONFLICT|FIELD_EXISTS/,
-										reconcileOnSuccess: true,
-									});
-								},
-							};
-						},
-						{ key: mutationKey("update_blocks_field", args) },
-					),
-			});
-		}
-
-		if (getBlockType && activateBlockType) {
-			result.schema_activate_block_type_version = {
-				description:
-					"Activate a retained block version only after validate_site proves exhaustive renderers for " +
-					"the current schema. The result reports the bounded entries that still require explicit migration.",
-				inputSchema: jsonSchema(
-					adaptMcpToolSchema("schema_activate_block_type_version", activateBlockType.inputSchema),
-				),
-				execute: async (
-					args: Record<string, unknown>,
-					{ abortSignal }: { abortSignal?: AbortSignal },
-				) =>
-					convergence.runConditionalMutation<Record<string, unknown>>(
-						async () => {
-							const validation = convergence.currentValidation<{
-								blockRendererValidation?: BlockRendererValidationResult;
-							}>();
-							const evidence = validation?.blockRendererValidation?.success
-								? validation.blockRendererValidation.evidence
-								: undefined;
-							const slug = typeof args.slug === "string" ? args.slug : "";
-							const targetVersion = typeof args.version === "number" ? args.version : 0;
-							const validatedFields = evidence?.fields.filter((field) =>
-								field.types.some(
-									(type) => type.slug === slug && type.versions.includes(targetVersion),
-								),
-							);
-							if (!evidence || !validatedFields?.length) {
-								return reject(
-									"Run validate_site with exhaustive current block renderers before activation.",
-								);
-							}
-							const current = await this.callMcpTool(
-								"schema_get_block_type",
-								getBlockType.serverId,
-								getBlockType.inputSchema,
-								{ slug },
-								abortSignal,
-							);
-							const item =
-								current.status === "ok"
-									? extractedBlockType(mcpResultJson(current.result))
-									: undefined;
-							const versions = Array.isArray(item?.versions) ? item.versions.map(recordValue) : [];
-							const active = versions.find((version) => version?.version === item?.currentVersion);
-							const target = versions.find((version) => version?.version === targetVersion);
-							if (
-								!item ||
-								!active ||
-								!target ||
-								(Array.isArray(target.unsupportedTypes) && target.unsupportedTypes.length > 0) ||
-								active.fingerprint !== args.expectedFingerprint
-							) {
-								return reject(
-									"The target version or active fingerprint no longer matches the activation request.",
-								);
-							}
-							const live = await this.loadLiveBlockEvidence(abortSignal);
-							if (live.issues.length > 0) return reject(live.issues.join(" "));
-							const liveFields = live.evidence.fields.filter((field) =>
-								field.types.some((type) => type.slug === slug),
-							);
-							const validatedFingerprints = new Map(
-								validatedFields.map((field) => [
-									`${field.collection}.${field.field}`,
-									field.fingerprint,
-								]),
-							);
-							if (
-								liveFields.length !== validatedFingerprints.size ||
-								liveFields.some(
-									(field) =>
-										validatedFingerprints.get(`${field.collection}.${field.field}`) !==
-										field.fingerprint,
-								)
-							) {
-								return reject("The live blocks fields changed after validation.");
-							}
-							const discovery = await this.discoverAffectedBlockEntries(
-								slug,
-								targetVersion,
-								liveFields,
-								abortSignal,
-							);
-							if (!discovery.success || discovery.incomplete || discovery.entries.length > 20) {
-								return {
-									changed: false as const,
-									result: {
-										success: false as const,
-										changed: false as const,
-										error:
-											discovery.error ??
-											"Activation needs a separately scoped migration because discovery exceeded 200 scanned or 20 affected entries.",
-									},
-								};
-							}
-							if (item.currentVersion === targetVersion) {
-								return {
-									changed: false as const,
-									result: {
-										success: true as const,
-										changed: false as const,
-										alreadyActive: true,
-										affectedEntries: discovery.entries,
-									},
-								};
-							}
-							return {
-								changed: true as const,
-								operation: async () => {
-									const activation = await this.runReconciledSchemaWrite({
-										call: () =>
-											this.callMcpTool(
-												"schema_activate_block_type_version",
-												activateBlockType.serverId,
-												activateBlockType.inputSchema,
-												args,
-												abortSignal,
-											),
-										reconcile: async () => {
-											const reread = await this.callMcpTool(
-												"schema_get_block_type",
-												getBlockType.serverId,
-												getBlockType.inputSchema,
-												{ slug },
-												abortSignal,
-											);
-											return reread.status === "ok" &&
-												extractedBlockType(mcpResultJson(reread.result))?.currentVersion ===
-													targetVersion
-												? reread.result
-												: undefined;
-										},
-										finish: finishMutation,
-										abortSignal,
-										ambiguousCode: /CONFLICT/,
-									});
-									if (activation.success !== true) return activation;
-									const remaining = await this.discoverAffectedBlockEntries(
-										slug,
-										targetVersion,
-										liveFields,
-										abortSignal,
-									);
-									return {
-										...activation,
-										affectedEntries: discovery.entries,
-										remainingEntries: remaining.success ? remaining.entries : discovery.entries,
-										remainingIncomplete: !remaining.success || remaining.incomplete,
-										migrationComplete:
-											remaining.success && !remaining.incomplete && remaining.entries.length === 0,
-									};
-								},
-							};
-						},
-						{ key: mutationKey("schema_activate_block_type_version", args) },
-					),
-			};
-		}
-		return result;
-	}
-
-	private async discoverAffectedBlockEntries(
-		slug: string,
-		targetVersion: number,
-		fields: ValidatedBlocksField[],
-		abortSignal?: AbortSignal,
-	): Promise<{
-		success: boolean;
-		incomplete: boolean;
-		entries: Array<{ collection: string; id: string; fields: string[] }>;
-		error?: string;
-	}> {
-		const list = this.mcpToolMeta("content_list");
-		const get = this.mcpToolMeta("content_get");
-		if (!list || !get)
-			return {
-				success: false,
-				incomplete: true,
-				entries: [],
-				error: "Content inspection tools are unavailable.",
-			};
-		const byCollection = new Map<string, string[]>();
-		for (const field of fields) {
-			const names = byCollection.get(field.collection) ?? [];
-			if (!names.includes(field.field)) names.push(field.field);
-			byCollection.set(field.collection, names);
-		}
-		let scanned = 0;
-		const entries: Array<{ collection: string; id: string; fields: string[] }> = [];
-		for (const [collection, fieldNames] of byCollection) {
-			let cursor: string | undefined;
-			do {
-				if (scanned >= 200) return { success: true, incomplete: true, entries };
-				const listed = await this.callMcpTool(
-					"content_list",
-					list.serverId,
-					list.inputSchema,
-					{
-						collection,
-						limit: Math.min(100, 200 - scanned),
-						orderBy: "createdAt",
-						order: "asc",
-						...(cursor ? { cursor } : {}),
-					},
-					abortSignal,
-				);
-				if (listed.status !== "ok")
-					return {
-						success: false,
-						incomplete: true,
-						entries,
-						error: `Could not scan ${collection}.`,
-					};
-				const page = recordValue(mcpResultJson(listed.result));
-				for (const item of mcpItems(page)) {
-					const id = typeof item.id === "string" ? item.id : undefined;
-					if (!id)
-						return {
-							success: false,
-							incomplete: true,
-							entries,
-							error: `${collection} returned an entry without an id.`,
-						};
-					scanned += 1;
-					const read = await this.callMcpTool(
-						"content_get",
-						get.serverId,
-						get.inputSchema,
-						{ collection, id },
-						abortSignal,
-					);
-					const payload =
-						read.status === "ok" ? recordValue(mcpResultJson(read.result)) : undefined;
-					const data = recordValue(recordValue(payload?.item)?.data);
-					if (!data)
-						return {
-							success: false,
-							incomplete: true,
-							entries,
-							error: `Could not inspect ${collection}/${id}.`,
-						};
-					const affectedFields = fieldNames.filter(
-						(field) =>
-							Array.isArray(data[field]) &&
-							(data[field] as unknown[]).some((value) => {
-								const block = recordValue(value);
-								return block?._type === slug && block._version !== targetVersion;
-							}),
-					);
-					if (affectedFields.length > 0) entries.push({ collection, id, fields: affectedFields });
-					if (entries.length > 20) return { success: true, incomplete: false, entries };
-				}
-				cursor = typeof page?.nextCursor === "string" ? page.nextCursor : undefined;
-			} while (cursor);
-		}
-		return { success: true, incomplete: false, entries };
-	}
-
-	private async loadLiveBlockEvidence(
-		abortSignal?: AbortSignal,
-	): Promise<{ evidence: BlockContractEvidence; issues: string[] }> {
-		const listCollections = this.mcpToolMeta("schema_list_collections");
-		const getCollection = this.mcpToolMeta("schema_get_collection");
-		const evidence: BlockContractEvidence = { fields: [] };
-		const issues: string[] = [];
-		if (!listCollections || !getCollection) {
-			return { evidence, issues: ["Collection schema tools are unavailable."] };
-		}
-		const listed = await this.callMcpTool(
-			"schema_list_collections",
-			listCollections.serverId,
-			listCollections.inputSchema,
-			{},
-			abortSignal,
-		);
-		if (listed.status !== "ok")
-			return {
-				evidence,
-				issues: ["Could not list collections for block validation."],
-			};
-		for (const summary of mcpItems(mcpResultJson(listed.result))) {
-			if (typeof summary.slug !== "string") continue;
-			const read = await this.callMcpTool(
-				"schema_get_collection",
-				getCollection.serverId,
-				getCollection.inputSchema,
-				{ slug: summary.slug },
-				abortSignal,
-			);
-			const collection =
-				read.status === "ok" ? extractedCollection(mcpResultJson(read.result)) : undefined;
-			if (!collection) {
-				issues.push(`Could not inspect collection ${summary.slug}.`);
-				continue;
-			}
-			for (const field of collectionFieldMap(collection).values()) {
-				if (field.type !== "blocks") continue;
-				const validation = recordValue(field.validation);
-				const allowedTypes = Array.isArray(validation?.allowedTypes)
-					? validation.allowedTypes.filter((value): value is string => typeof value === "string")
-					: [];
-				const retiredTypes = Array.isArray(validation?.retiredTypes)
-					? validation.retiredTypes.filter((value): value is string => typeof value === "string")
-					: [];
-				const referenced = [...new Set([...allowedTypes, ...retiredTypes])];
-				const returnedTypes = Array.isArray(field.blockTypes)
-					? field.blockTypes.map(recordValue)
-					: [];
-				const types = referenced.flatMap((slug) => {
-					const item = returnedTypes.find((type) => type?.slug === slug);
-					const versions = Array.isArray(item?.versions) ? item.versions.map(recordValue) : [];
-					const active = versions.find((version) => version?.version === item?.currentVersion);
-					if (
-						!item ||
-						!active ||
-						versions.some(
-							(version) =>
-								Array.isArray(version?.unsupportedTypes) && version.unsupportedTypes.length > 0,
-						)
-					) {
-						issues.push(
-							`${summary.slug}.${String(field.slug)} references unavailable or unsupported block type ${slug}.`,
-						);
-						return [];
-					}
-					return [
-						{
-							slug,
-							currentVersion: item.currentVersion as number,
-							versions: versions
-								.map((version) => version!.version)
-								.filter((version): version is number => typeof version === "number"),
-						},
-					];
-				});
-				if (typeof field.slug !== "string" || typeof field.blockTypeFingerprint !== "string") {
-					issues.push(
-						`${summary.slug}.${String(field.slug)} has incomplete block schema evidence.`,
-					);
-					continue;
-				}
-				evidence.fields.push({
-					collection: summary.slug,
-					field: field.slug,
-					fingerprint: field.blockTypeFingerprint,
-					allowedTypes,
-					retiredTypes,
-					types,
-				});
-			}
-		}
-		return { evidence, issues };
-	}
-
-	private async validateLiveBlockContracts(
-		sandbox: SandboxOps,
-		abortSignal?: AbortSignal,
-	): Promise<BlockRendererValidationResult> {
-		const { evidence, issues } = await this.loadLiveBlockEvidence(abortSignal);
-		if (issues.length > 0) return { success: false, evidence, issues };
-		return validateBlockRendererContract(evidence, {
-			listAstroFiles: async () => {
-				const listedFiles = await sandbox.listFiles(`${SITE_PATH}/src`, { recursive: true });
-				if (!listedFiles.success) return [];
-				return listedFiles.files
-					.filter((file) => file.type === "file" && file.absolutePath.endsWith(".astro"))
-					.map((file) => ({
-						path: file.absolutePath.slice(`${SITE_PATH}/`.length),
-						size: file.size,
-					}));
-			},
-			read: async (path) => {
-				const file = await sandbox.readFile(`${SITE_PATH}/${path}`, { encoding: "utf-8" });
-				return file.success ? file.content : undefined;
-			},
-		});
-	}
-
-	/**
-	 * Fetch the set of valid field slugs for a collection via
-	 * `schema_get_collection`. Returns null when the schema can't be read, so
-	 * callers fall back to not filtering. Used by the batch tool to drop keys
-	 * the model invented (e.g. `category`, `tag`) or misplaced (`bylines` is a
-	 * top-level param, not a data field) before they fail content_create.
-	 */
-	private async fetchCollectionFieldSlugs(
-		collection: string,
-		abortSignal?: AbortSignal,
-	): Promise<Set<string> | null> {
-		const meta = this.mcpToolMeta("schema_get_collection");
-		if (!meta) return null;
-		try {
-			const outcome = await this.callMcpTool(
-				"schema_get_collection",
-				meta.serverId,
-				meta.inputSchema,
-				{ slug: collection },
-				abortSignal,
-			);
-			if (outcome.status !== "ok") return null;
-			const slugs = collectFieldSlugs(mcpResultJson(outcome.result));
-			return slugs.size > 0 ? slugs : null;
-		} catch {
-			return null;
-		}
-	}
-
-	/**
-	 * Fan-out content creation tool (prototype).
-	 *
-	 * The wall-clock cost of seeding a set of entries is dominated by the model
-	 * writing each body serially, not by the D1 writes. This tool splits those:
-	 * the coordinator supplies a short brief per entry, and we generate every
-	 * body CONCURRENTLY with tool-less `generateText` calls (no shared state, no
-	 * dev-server contact -- so they parallelize safely), then create + publish
-	 * the entries SERIALLY (writes go through the single fragile dev server,
-	 * where the win is already banked). Bodies are sent as markdown: the EmDash
-	 * MCP write path converts markdown strings to Portable Text for
-	 * `portableText` fields, so we don't structure them ourselves.
-	 *
-	 * The generated body text never passes back through the coordinator's
-	 * context: the coordinator only sends short titles/briefs/metadata in and
-	 * gets a short result summary out.
-	 */
-	private buildContentBatchTool(convergence: BuildConvergence, metrics?: TurnMetrics) {
-		const genModel = this.createTurnModel(metrics, "entry-body");
-		return {
-			create_entries_batch: tool({
-				description: [
-					"Create MANY content entries of one collection at once, generating each entry's long",
-					"body text in PARALLEL. Prefer this over many separate content_create calls whenever you",
-					"are seeding multiple entries of the same collection (several blog posts, portfolio",
-					"projects, etc.). You give a short brief per entry and the body prose is written for you;",
-					"entries are created AND published. Inspect the collection with schema_get_collection first, unless you created it with apply_schema_plan in this turn.",
-					"Put ONLY real schema fields (excerpt, image fieldValue from upload_media, date, etc.) in",
-					"each entry's `fields` -- unknown fields are dropped. Credit authors via the per-entry",
-					"`bylines` (byline ids from byline_create), NOT in `fields`. Upload images first.",
-				].join(" "),
-				inputSchema: z.object({
-					collection: z.string().describe("Collection slug, e.g. 'posts' or 'projects'"),
-					bodyField: z
-						.string()
-						.describe(
-							"The collection's Portable Text body field name (from schema_get_collection), e.g. 'body' or 'content'",
-						),
-					voice: z
-						.string()
-						.describe(
-							"Shared tone/voice/context applied to EVERY entry: who the site is for, the brand personality, any constraints.",
-						),
-					entries: z
-						.array(
-							z.object({
-								title: z
-									.string()
-									.describe(
-										"The entry title. Saved to the `title` field when the collection has one; the slug is derived from it when omitted.",
-									),
-								brief: z
-									.string()
-									.describe(
-										"1-3 sentences on what THIS entry should cover. The body is written from this.",
-									),
-								slug: z
-									.string()
-									.optional()
-									.describe("URL slug (auto-generated from the title if omitted)"),
-								bylines: z
-									.array(
-										z.object({
-											bylineId: z.string().describe("Byline id from byline_create / byline_list"),
-											roleLabel: z.string().optional().describe("Optional role, e.g. 'Author'"),
-										}),
-									)
-									.optional()
-									.describe(
-										"Authors to credit (the first is primary). Passed to content_create's top-level bylines param -- do NOT put bylines in `fields`.",
-									),
-								fields: z
-									.record(z.string(), z.unknown())
-									.optional()
-									.describe(
-										"Only REAL schema fields for this collection (from schema_get_collection): excerpt, image fieldValue (from upload_media), date, etc. Do NOT put the body, bylines, or taxonomy terms here. Keys that aren't in the schema are dropped.",
-									),
-							}),
-						)
-						.min(1)
-						.describe("All entries to create"),
-				}),
-				execute: async (
-					{
-						collection,
-						bodyField,
-						voice,
-						entries,
-					}: {
-						collection: string;
-						bodyField: string;
-						voice: string;
-						entries: Array<{
-							title: string;
-							brief: string;
-							slug?: string;
-							bylines?: Array<{ bylineId: string; roleLabel?: string }>;
-							fields?: Record<string, unknown>;
-						}>;
-					},
-					{ abortSignal }: { abortSignal?: AbortSignal },
-				) => {
-					abortSignal?.throwIfAborted();
-					const meta = this.mcpToolMeta("content_create");
-					if (!meta) {
-						return {
-							success: false as const,
-							changed: false as const,
-							error: "content_create is not available (CMS not connected).",
-						};
-					}
-					const batchKey = mutationKey("create_entries_batch", {
-						collection,
-						bodyField,
-						voice,
-						entries,
-					});
-					const cachedBatch = await convergence.reusedMutationResultQueued<unknown>(batchKey);
-					if (cachedBatch.hit) return cachedBatch.value;
-					abortSignal?.throwIfAborted();
-					// Learn the collection's real fields so we can drop keys the
-					// model invented/misplaced (bylines, category, tag) before they
-					// fail content_create. Null = couldn't read schema; don't filter.
-					const validFields = await this.fetchCollectionFieldSlugs(collection, abortSignal);
-					abortSignal?.throwIfAborted();
-					const { usedSlugs, duplicate } = reserveBatchSlugs(entries);
-					if (duplicate) {
-						return {
-							success: false as const,
-							changed: false as const,
-							error: `Duplicate explicit slug "${duplicate}" in the batch. Choose unique slugs.`,
-						};
-					}
-
-					// 1. Generate every body concurrently -- the slow part, and it
-					//    parallelizes cleanly (no tools, no shared state). Bounded
-					//    so we don't open an unbounded number of model calls. Retry
-					//    once on an empty result (the model occasionally returns
-					//    nothing) before giving up on that entry.
-					const drafting = this.statusLine();
-					const publishing = this.statusLine();
-					let draftedCount = 0;
-					drafting.set(`Drafting (0/${entries.length})...`);
-					this.sendConsole(`Generating ${entries.length} entry bodies in parallel...`);
-					const generateBody = async (entry: {
-						title: string;
-						brief: string;
-					}): Promise<{ body: string } | { body: null; error: string }> => {
-						const MAX = 4;
-						let problem = "empty body generated";
-						for (let attempt = 0; attempt < MAX; attempt++) {
-							abortSignal?.throwIfAborted();
-							try {
-								const { text, usage, finishReason } = await generateText({
-									model: genModel,
-									abortSignal,
-									instructions: [
-										"You write the BODY of a single web content entry, in markdown.",
-										voice,
-										"Rules: 3-6 substantive paragraphs of real, specific writing, separated by blank",
-										"lines. Use ## and ### for section headings where they help. Do NOT repeat the title as a heading. No",
-										"frontmatter, no title line, no preamble such as 'Here is'. Output only the body markdown.",
-									].join("\n"),
-									prompt: `Title: ${entry.title}\n\nWrite about: ${entry.brief}`,
-									maxOutputTokens: ENTRY_BODY_MAX_OUTPUT_TOKENS,
-									providerOptions: builderProviderOptions(BUILDER_REASONING_EFFORT.entryBody, {
-										reasoningSummary: false,
-									}),
-								});
-								metrics?.addSubcall(usage);
-								// A body cut off at the token limit would publish half an article.
-								if (finishReason === "length") {
-									problem = "body generation was cut off at the length limit";
-									continue;
-								}
-								const body = text.trim();
-								if (body.length > 0) return { body };
-								problem = "empty body generated";
-							} catch (err) {
-								abortSignal?.throwIfAborted();
-								// Retry capacity/rate errors with backoff; rethrow the rest.
-								const msg = err instanceof Error ? err.message : String(err);
-								if (attempt < MAX - 1 && isTransientAiError(msg)) {
-									await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-									continue;
-								}
-								throw err;
-							}
-						}
-						return { body: null, error: problem };
-					};
-					const drafted = await mapLimit(entries, ENTRY_BODY_CONCURRENCY, async (entry) => {
-						abortSignal?.throwIfAborted();
-						try {
-							const generated = await generateBody(entry);
-							return {
-								entry,
-								body: generated.body,
-								error: generated.body === null ? generated.error : undefined,
-							};
-						} catch (err) {
-							return {
-								entry,
-								body: null as string | null,
-								error: err instanceof Error ? err.message : String(err),
-							};
-						} finally {
-							drafting.set(`Drafting (${++draftedCount}/${entries.length})...`);
-						}
-					}).catch((error: unknown) => {
-						drafting.clear();
-						throw error;
-					});
-					if (abortSignal?.aborted) {
-						drafting.clear();
-						abortSignal.throwIfAborted();
-					}
-
-					// 2. Create + publish serially. Writes go through the single
-					//    dev server + D1, which the codebase repeatedly shows is
-					//    fragile under concurrency; the parallel win is in step 1.
-					//    `status: "published"` creates and publishes in one call.
-					return withBuildMutation(
-						convergence,
-						async () => {
-							const results: Array<{ title: string; id?: string; ok: boolean; error?: string }> =
-								[];
-							const droppedFields: Array<{ title: string; fields: string[] }> = [];
-							const saveProgress = async () => {
-								publishing.set("Saving...");
-								await timeSync(metrics, "previewRefresh", () => this.refreshAndReloadPreview());
-								if (results.some((result) => result.ok)) {
-									await timeSync(metrics, "backup", () => this.checkpointSite());
-								}
-							};
-							for (const [index, d] of drafted.entries()) {
-								if (abortSignal?.aborted) {
-									await saveProgress();
-									abortSignal.throwIfAborted();
-								}
-								publishing.set(`Publishing (${index + 1}/${drafted.length})...`);
-								if (!d.body) {
-									results.push({
-										title: d.entry.title,
-										ok: false,
-										error: d.error ?? "body generation failed",
-									});
-									continue;
-								}
-								const { args, dropped } = batchEntryCreateArgs({
-									collection,
-									bodyField,
-									body: d.body,
-									entry: d.entry,
-									validFields,
-									usedSlugs,
-								});
-								if (dropped.length > 0) {
-									droppedFields.push({ title: d.entry.title, fields: dropped });
-									this.sendConsole(
-										`create_entries_batch: dropped non-schema field(s) on ${collection}: ${dropped.join(", ")}`,
-									);
-								}
-								try {
-									let outcome = await this.callMcpTool(
-										"content_create",
-										meta.serverId,
-										meta.inputSchema,
-										args,
-										abortSignal,
-									);
-									for (
-										let retry = 0;
-										retry < 4 &&
-										outcome.status === "toolError" &&
-										outcome.text.includes("[SLUG_CONFLICT]") &&
-										!d.entry.slug &&
-										typeof args.slug === "string";
-										retry++
-									) {
-										const next = batchEntryCreateArgs({
-											collection,
-											bodyField,
-											body: d.body,
-											entry: d.entry,
-											validFields,
-											usedSlugs,
-										});
-										outcome = await this.callMcpTool(
-											"content_create",
-											meta.serverId,
-											meta.inputSchema,
-											next.args,
-											abortSignal,
-										);
-									}
-									if (outcome.status === "ok") {
-										results.push({
-											title: d.entry.title,
-											id: extractContentId(outcome.result),
-											ok: true,
-										});
-									} else if (outcome.status === "toolError") {
-										results.push({ title: d.entry.title, ok: false, error: outcome.text });
-									} else {
-										results.push({
-											title: d.entry.title,
-											ok: false,
-											error: "the dev server did not stabilize in time",
-										});
-									}
-								} catch (err) {
-									results.push({
-										title: d.entry.title,
-										ok: false,
-										error: err instanceof Error ? err.message : String(err),
-									});
-								}
-							}
-
-							await saveProgress();
-							const created = results.filter((r) => r.ok).length;
-							this.sendConsole(`create_entries_batch: ${created}/${entries.length} created.`);
-							return {
-								success: created > 0,
-								created,
-								total: entries.length,
-								results,
-								...(droppedFields.length > 0 && {
-									droppedFields,
-									note: `Dropped fields are not in the ${collection} schema and were not saved. Use the collection's real field slugs to update those entries.`,
-								}),
-							};
-						},
-						batchKey,
-						(result) => result.success && result.created === result.total,
-					).finally(() => {
-						// Drafting's last line stays up while publishing waits in the mutation queue.
-						drafting.clear();
-						publishing.clear();
-					});
-				},
-			}),
-		};
-	}
-
-	/** Model turns awaiting a record, keyed by request id, for the onChatResponse fallback. */
-	private readonly openTurnMetrics = new Map<string, TurnMetrics>();
-
 	private logInitialBuildBenchmark(
 		benchmark: InitialBuildBenchmark,
 		outcome: "completed" | "failed" | "stopped",
@@ -7122,21 +4027,6 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		});
 	}
 
-	private startTurnMetrics(
-		requestId: string | undefined,
-		init: Omit<TurnMetricsInit, "turnId" | "model">,
-	): TurnMetrics {
-		const turnId = requestId ?? crypto.randomUUID();
-		const metrics = new TurnMetrics({ ...init, turnId, model: BUILDER_MODEL_ID });
-		if (requestId) this.openTurnMetrics.set(requestId, metrics);
-		return metrics;
-	}
-
-	/**
-	 * Suggest next steps for the composer with a small model. Never throws. The
-	 * builder's reply is passed in because it is not in `this.messages` until
-	 * the SDK finishes reading the stream.
-	 */
 	private async refreshSuggestions(
 		latestReply: string,
 		toolNames: readonly string[],
@@ -7167,32 +4057,6 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		if (this.state.suggestions) this.setState({ ...this.state, suggestions: undefined });
 	}
 
-	/**
-	 * End-of-turn backup, then the turn's record, also when the backup throws.
-	 * Call after `markChatTurnFinished(this, metrics.pendingRecord())`: recovery
-	 * skips a turn evicted during the backup and records that copy instead.
-	 */
-	private async saveAndRecordTurn(metrics: TurnMetrics): Promise<void> {
-		try {
-			const skipIfUnchanged = canReuseFinalSnapshotForTurn(metrics.pendingRecord());
-			const saveError = await metrics.timeFinalSave(() => this.backupSite({ skipIfUnchanged }));
-			if (saveError) metrics.noteError(`Session backup failed: ${saveError}`);
-		} catch (error) {
-			metrics.noteError(error);
-			throw error;
-		} finally {
-			this.recordTurnMetrics(metrics.finish("finished"));
-			// Recorded: drop the stashed copy so recovery cannot record it again.
-			markChatTurnFinished(this);
-		}
-	}
-
-	/**
-	 * Log one line per model turn and keep the latest in state for smoke runs.
-	 * Never throws. State is written first: if storage is gone (the instance is
-	 * shutting down) the line is skipped, and recovery records the stashed copy.
-	 * Recovery itself only logs, so it cannot disturb `onStart`'s progress reset.
-	 */
 	private recordTurnMetrics(
 		record: TurnMetricsRecord | null | undefined,
 		{ keepInState = true }: { keepInState?: boolean } = {},
@@ -7211,989 +4075,671 @@ export class BuilderAgent extends AIChatAgent<Env, BuilderState> {
 		}
 	}
 
-	/**
-	 * Surface a turn error to the client (the chat panel renders it) as a
-	 * failed stream -- no model call, so we never inject a synthetic user
-	 * message that the model then reasons about as if the user sent it.
-	 */
-	private errorTurn(message: string): Response {
-		const stream = createUIMessageStream({
-			execute: () => {
-				throw new Error(message);
-			},
-			onError: () => message,
-		});
-		return createUIMessageStreamResponse({ stream });
+	private displayMessages() {
+		const messages = [...this.messages];
+		if (this.visible && !messages.some((m) => m.id === this.visible?.id))
+			messages.push(this.visible);
+
+		return messages;
 	}
 
-	private finishNoopChat(requestId?: string): Response {
-		if (requestId) this.finishOwnerActivity(`chat:${requestId}`);
-		if (this.state.siteReady) this.provisionPromise = null;
-		return new Response(null);
-	}
-
-	/** Set up a new site in the background; once it is ready, the first build starts. */
-	private startProvisioning(hostname: string): void {
-		this.setState({ ...this.state, provisionError: undefined });
-		this.sendStatus("Setting up your site...");
-		const controller = new AbortController();
-		this.provisionController = controller;
-		const pending = this.withOwnerActivity("provision", () =>
-			this.provisionSite(hostname, controller.signal),
+	private updateChat(messages: UIMessage[], extra: Partial<BuilderChatUpdate> = {}) {
+		this.broadcast(
+			JSON.stringify({
+				type: "builder_chat_update",
+				messages,
+				...extra,
+			} satisfies BuilderChatUpdate),
 		);
-		this.provisionPromise = pending;
-		// When provisioning succeeds, trigger a fresh turn so the build
-		// starts on its own. saveMessages waits for any active interview
-		// turn (and any queued user turns) to finish first; the build
-		// path in runChatTurn no-ops this turn if a queued user message
-		// already ran the build by then.
-		pending
-			.then((result) => {
-				if (!result.ready && this.provisionPromise === pending) this.provisionPromise = null;
-				if (
-					shouldAutoStartInitialBuild(
-						result.ready,
-						this.buildStarted,
-						this.state.initialGeneration?.status,
-					)
-				) {
-					this.sendStatus("");
-					return this.saveMessages((messages) => [...messages]);
-				}
-				if (!result.ready && !result.stopped) this.setInitialGenerationStatus("failed");
-				if (
-					["stopping", "stopped", "failed"].includes(this.state.initialGeneration?.status ?? "")
-				) {
-					this.sendStatus("");
-				}
-			})
-			.catch((err) => {
-				if (this.provisionPromise === pending) this.provisionPromise = null;
-				const message = err instanceof Error ? err.message : String(err);
-				this.sendConsole(`ERROR: auto-start build failed: ${message}`);
-				console.error("[BuilderAgent] auto-start build failed:", err);
-			})
-			.finally(() => {
-				if (this.provisionController === controller) this.provisionController = null;
-				this.settledProvision = pending;
-			});
 	}
 
-	override async onChatMessage(
-		onFinish: Parameters<typeof AIChatAgent.prototype.onChatMessage>[0],
-		options?: OnChatMessageOptions,
-	) {
-		try {
-			return await this.runChatTurn(onFinish, options);
-		} catch (error) {
-			// A thrown turn never reaches onChatResponse, which normally releases its row.
-			if (options?.requestId) {
-				const convergence = this.activeBuildConvergences.get(options.requestId);
-				await convergence?.waitForIdle();
-				if (this.activeBuildConvergences.get(options.requestId) === convergence) {
-					this.activeBuildConvergences.delete(options.requestId);
-				}
-				this.finishOwnerActivity(`chat:${options.requestId}`);
-			}
-			throw error;
-		}
+	private async appendMessage(message: UIMessage) {
+		const saved = await this.history.upsertMessage(message);
+		const index = this.messages.findIndex((m) => m.id === message.id);
+		if (index === -1) this.messages.push(saved.message as UIMessage);
+		else this.messages[index] = saved.message as UIMessage;
+		const window = trimDisplayHistory(this.messages, this.historyBefore);
+		this.messages = window.messages;
+		this.historyBefore = window.before;
+		this.updateChat([message]);
 	}
 
-	private async runChatTurn(
-		onFinish: Parameters<typeof AIChatAgent.prototype.onChatMessage>[0],
-		options?: OnChatMessageOptions,
-	) {
-		if (this.stopPromise) await this.stopPromise;
-		const restart = this.interruptedTurnRestart;
-		this.interruptedTurnRestart = undefined;
-		if (restart && "giveUp" in restart) {
-			const givingUp = restart.giveUp;
-			const generationStatus = this.state.initialGeneration?.status;
-			// Nothing to end: the conversation moved on, the owner stopped the build,
-			// or the build onStart started answers it.
-			if (
-				givingUp === "superseded" ||
-				generationStatus === "stopping" ||
-				generationStatus === "stopped" ||
-				this.autoStartPending ||
-				this.startedBuildOnStart
-			) {
-				// An eviction now must not start the turn again.
-				markChatTurnFinished(this);
-				return this.finishNoopChat(options?.requestId);
-			}
-			// Not marked finished: evicted before its error is out, it is recovered as
-			// another attempt past the limit, and ends the turn again.
-			this.settleAbandonedTurn(options?.requestId ?? "", "interrupted_restarts_exceeded");
-			return this.errorTurn(INTERRUPTED_TOO_OFTEN);
-		}
-		const turnStartedAt = Date.now();
-		const resuming =
-			options?.continuation === true ||
-			(restart !== undefined && "pastGate" in restart && restart.pastGate);
-		const turnUserMessageId = this.latestUserMessageId();
-		const exclusive = this.hasOwnerActivityKind("publish")
-			? "Publishing is in progress."
-			: this.hasOwnerActivityKind("deploy")
-				? "A deploy is in progress."
-				: undefined;
-		if (exclusive) {
-			try {
-				await this.registerProjectForCurrentOwner();
-			} catch {}
-			return this.errorTurn(`${exclusive} Wait for it to finish, then try again.`);
-		}
-		// A resumed turn already passed the gate; keep that if it is evicted again.
-		if (resuming) markChatTurnStarted(this);
-		if (options?.requestId) {
-			// Chat turns run one at a time: any other chat row belongs to an interrupted turn.
-			this.sql`DELETE FROM owner_activity WHERE kind = 'chat' AND id != ${`chat:${options.requestId}`}`;
-			this.beginOwnerActivity(`chat:${options.requestId}`, "chat");
-			this.activeTurnRequestId = options.requestId;
-		}
-		try {
-			await this.registerProjectForCurrentOwner();
-		} catch (error) {
-			if (options?.requestId) this.finishOwnerActivity(`chat:${options.requestId}`);
-			const message = error instanceof Error ? error.message : "";
-			return this.errorTurn(
-				message === "Guest project limit reached. Sign in to keep building." ||
-					message === "Project ownership is changing. Sign in again to continue."
-					? message
-					: friendlyTurnError(error),
-			);
-		}
-		if (!this.getOwnerRecord()) return this.errorTurn("Project owner is missing.");
-		const generation = this.ensureInitialGeneration();
-		if (options?.abortSignal?.aborted) {
-			if (generation?.status !== "ready") {
-				this.setInitialGenerationStatus("stopped", turnUserMessageId);
-			}
-			markChatTurnFinished(this);
-			return this.finishNoopChat(options?.requestId);
-		}
-		const latestUserId = this.latestUserMessageId();
-		const stoppedAtMessageId =
-			generation?.status === "stopped" ? generation.terminalMessageId : undefined;
+	private async acceptMessage(
+		request: BuilderChatRequest,
+		auth: VerifiedAgentAuth,
+	): Promise<string | undefined> {
+		const payload = JSON.stringify(request.message);
+		if (new TextEncoder().encode(payload).byteLength > 1_500_000)
+			return "The message is too large. Try fewer photos or less text.";
+		const hash = await digest(payload);
 		if (
-			(generation?.status === "stopped" || generation?.status === "failed") &&
-			this.messages.at(-1)?.role === "user" &&
-			latestUserId !== generation.terminalMessageId
-		) {
-			this.setState({
-				...this.state,
-				initialGeneration: {
-					id: generation.id,
-					status: this.state.siteReady ? "building" : "preparing",
-				},
-			});
-		}
-		const initialGenerationId =
-			this.state.initialGeneration?.status === "ready"
-				? undefined
-				: this.state.initialGeneration?.id;
-		if (initialGenerationId && options?.requestId) {
-			this.activeInitialRequestId = options.requestId;
-			this.activeInitialUserMessageId = turnUserMessageId;
-		}
-		// Preview host: prefer the client's own host when it's a local dev
-		// origin, so the preview URL routes back to THIS (local) worker and its
-		// Sandbox DO. In production the client host isn't localhost, so we use
-		// the configured PREVIEW_HOSTNAME (the wildcard-routed zone). Capture
-		// the client host into state so recovery turns (no request body) keep it.
-		const clientHost =
-			typeof options?.body?.appHost === "string" ? options.body.appHost : undefined;
-		if (clientHost && this.state.appHost !== clientHost) {
-			this.setState({ ...this.state, appHost: clientHost });
-		}
-		const candidateHost = clientHost ?? this.state.appHost;
-		const hostname =
-			candidateHost && isLocalHostname(candidateHost) ? candidateHost : this.env.PREVIEW_HOSTNAME;
-		// The client's Stop button fires this signal. Thread it into every
-		// streamText call so a stop actually halts the server turn -- otherwise
-		// the turn runs on as a zombie and blocks the queue, so the next message
-		// never starts.
-		const abortSignal = options?.abortSignal;
-
-		// Site-ready turns can be intentionally empty (see shouldSkipSiteReadyTurn).
-		// Gate them before constructing the model because they do not call it.
+			this.getOwnerRecord()?.ownerKey !== auth.ownerKey ||
+			this.isDeletionPending() ||
+			(auth.sessionHash && this.isAccountSessionRevoked(auth.sessionHash)) ||
+			(auth.expiresAt !== undefined && auth.expiresAt <= Date.now())
+		)
+			return "Project not found.";
 		if (
-			(this.state.siteReady || stoppedAtMessageId) &&
-			shouldSkipSiteReadyTurn({
-				messages: this.messages,
-				buildStarted: this.buildStarted || this.state.buildStarted === true,
-				resuming,
-				stoppedAtMessageId,
-			})
-		) {
-			return this.finishNoopChat(options?.requestId);
-		}
-		markChatTurnStarted(this);
-		const closedHistory = closeInterruptedToolCalls(this.messages);
-		if (closedHistory) await this.persistMessages(closedHistory);
-
-		const finish = onFinish as (...args: unknown[]) => unknown;
-
-		// Provisioning runs in the background. While the site isn't ready we run
-		// tool-less interview turns so the user has something to do; when
-		// provisioning finishes we auto-start the build (turns are otherwise
-		// user-initiated, so a finished provision would just sit idle). A slow
-		// provision means a longer interview rather than a stall.
-		if (!this.state.siteReady) {
-			// Kick off provisioning if it isn't running, or retry after a failure.
-			if (!this.provisionPromise || this.state.provisionError) this.startProvisioning(hostname);
-			const isUserTurn = this.messages[this.messages.length - 1]?.role === "user";
-			const submission = isUserTurn
-				? readQuestionnaireSubmission(this.messages, this.messages.length - 1)
-				: undefined;
-			if (shouldRecordBuildEligibility(this.messages, isUserTurn)) {
-				this.markMilestone("buildEligible");
-			}
-			if (submission) {
-				this.setInitialGenerationStatus("preparing");
-				markChatTurnFinished(this);
-				return this.finishNoopChat(options?.requestId);
-			}
-
-			// The first pre-ready turn runs the full interview. If the user
-			// replies again while provisioning is still in flight, a second
-			// interview turn would re-ask the same questions (visible loop), so
-			// switch to a short holding turn once we've already interviewed --
-			// detected by an existing assistant message in the history.
-			const alreadyInterviewed = this.messages.some((m) => m.role === "assistant");
-			const interviewSystem = alreadyInterviewed ? buildHoldingPrompt() : buildInterviewPrompt();
-			const interviewTools = alreadyInterviewed
-				? undefined
-				: { ask_questions: createAskQuestionsTool() };
-			const interviewMessages = await convertToModelMessages(this.messages);
-			const metrics = this.startTurnMetrics(options?.requestId, {
-				kind: alreadyInterviewed ? "holding" : "interview",
-				resumed: resuming,
-				stepCap: 2,
-				startedAt: turnStartedAt,
-			});
-			metrics.streamStarted({
-				promptChars: interviewSystem.length,
-				toolCount: interviewTools ? Object.keys(interviewTools).length : 0,
-			});
-			const errors = replyErrors(friendlyTurnError);
-			const result = streamText({
-				model: this.createTurnModel(metrics),
-				instructions: interviewSystem,
-				messages: interviewMessages,
-				tools: interviewTools,
-				toolChoice: alreadyInterviewed ? undefined : FIRST_INTERVIEW_TOOL_CHOICE,
-				stopWhen: alreadyInterviewed
-					? isStepCount(2)
-					: [hasToolCall("ask_questions"), isStepCount(2)],
-				maxRetries: 5,
-				maxOutputTokens: 8192,
-				providerOptions: builderProviderOptions(
-					alreadyInterviewed
-						? BUILDER_REASONING_EFFORT.holding
-						: BUILDER_REASONING_EFFORT.interview,
-					{ promptCacheKey: this.name },
-				),
-				abortSignal,
-				onStepStart: (event) =>
-					metrics.stepStarted({ effort: requestedReasoningEffort(event.providerOptions) }),
-				onChunk: ({ chunk }) => metrics.observeChunk(chunk.type),
-				onStepEnd: (step) => {
-					this.touchBuildActivity();
-					metrics.onStep(step);
-				},
-				onToolExecutionEnd: (event) => {
-					this.touchBuildActivity();
-					const call = toolCallOutcome(event);
-					metrics.onToolCallFinish(call);
-					errors.noteToolCall(call);
-				},
-				onAbort: () => this.recordTurnMetrics(metrics.finish("stopped")),
-				onError: ({ error }) => {
-					console.error("[BuilderAgent] interview stream error:", error);
-					metrics.noteError(error);
-				},
-				onEnd: (async (...args: unknown[]) => {
-					await finish(...args);
-					metrics.modelFinished((args[0] as { finishReason?: string } | undefined)?.finishReason);
-					// The reply is complete; eviction during the backup must not replay the turn.
-					markChatTurnFinished(this, metrics.pendingRecord());
-					await this.saveAndRecordTurn(metrics);
-				}) as any,
-			});
-			return createUIMessageStreamResponse({
-				stream: withReasoningDurations(
-					toUIMessageStream({
-						stream: result.stream,
-						tools: interviewTools,
-						...replyStreamOptions(
-							errors.errorText,
-							initialGenerationId,
-							alreadyInterviewed ? "holding" : undefined,
-						),
-					}),
-				),
-			});
-		}
-
-		const { startsInitialBuild: isInitialBuild, initialBuild: tracksInitialBuild } =
-			classifyBuildTurn(this.state, resuming);
-		const metrics = this.startTurnMetrics(options?.requestId, {
-			kind: tracksInitialBuild ? "initial-build" : "follow-up",
-			resumed: resuming,
-			stepCap: BUILD_STEP_CAP,
-			startedAt: turnStartedAt,
-		});
-		if (isInitialBuild) this.markMilestone("buildEligible");
-		if (!tracksInitialBuild && this.state.initialBuildInFlight) {
-			this.setState({ ...this.state, initialBuildInFlight: false });
-		}
-		this.buildStarted = true;
-		if (tracksInitialBuild) this.setInitialGenerationStatus("building");
+			this.stopPromise ||
+			this.hasOwnerActivityKind("publish") ||
+			this.hasOwnerActivityKind("deploy")
+		)
+			return "Wait for the current site activity to finish.";
+		if (this.state.interruptedChange) return "Review the interrupted change before continuing.";
+		const answers = request.message.metadata
+			? readQuestionnaireSubmission([...this.messages, request.message], this.messages.length)
+			: undefined;
 		try {
-			if (this.provisionPromise) {
-				// The interview-phase provision just finished; the sandbox is warm.
-				this.provisionPromise = null;
-			} else {
-				// A later turn (or after DO eviction / sandbox sleep): provisionSite
-				// recovers from the Artifacts snapshot if the sandbox slept, and
-				// fast-probes when already warm.
-				const pendingProvision = this.provisionSite(hostname, abortSignal);
-				this.activeProvisionPromise = pendingProvision;
-				const recovered = await pendingProvision.finally(() => {
-					if (this.activeProvisionPromise === pendingProvision) this.activeProvisionPromise = null;
-				});
-				if (!recovered.ready) {
-					if (recovered.stopped) {
-						markChatTurnFinished(this);
-						return this.finishNoopChat(options?.requestId);
-					}
-					if (isInitialBuild) this.buildStarted = false;
-					if (tracksInitialBuild) this.setInitialGenerationStatus("failed");
-					this.recordTurnMetrics(metrics.finish("error", { error: recovered.error }));
-					return this.errorTurn(friendlyTurnError(recovered.error));
-				}
-			}
-			// ai-chat waits for MCP only before a client's message, not before a turn
-			// that chat recovery runs again. After a restart the saved connection
-			// reconnects in the background, which a recovery that keeps the dev server
-			// leaves to it.
-			await unlessAborted(this.mcp.waitForConnections(this.waitForMcpConnections), abortSignal);
-			if (abortSignal?.aborted) {
-				markChatTurnFinished(this);
-				return this.finishNoopChat(options?.requestId);
-			}
-			this.sendStatus("");
-
-			const runawayToolInput = new ToolInputWhitespaceGuard();
-			const runawayController = new AbortController();
-			const buildAbortSignal = abortSignal
-				? AbortSignal.any([abortSignal, runawayController.signal])
-				: runawayController.signal;
-			const convergence = new BuildConvergence(buildAbortSignal);
-			if (options?.requestId) this.activeBuildConvergences.set(options.requestId, convergence);
-			const imageSources = imageSourcesFrom(this.messages);
-			const sandboxTools = createTools(
-				() => this.toolSandboxOps(buildAbortSignal),
-				{
-					reloadPreview: () =>
-						timeSync(metrics, "previewRefresh", () =>
-							this.refreshAndReloadPreview(tracksInitialBuild),
-						),
-					checkpointSite: async () => {
-						await timeSync(metrics, "backup", () => this.checkpointSite());
-					},
-					restartDevServer: () => this.restartDevServer(metrics, buildAbortSignal),
-					getRecentRenderErrors: () =>
-						[
-							...new Set(
-								this.devServerErrors
-									.filter(({ at }) => at >= Date.now() - 5 * 60_000)
-									.map(({ text }) => text),
-							),
-						].slice(-3),
-					offerClone: () => this.offerClone(),
-					capturePreview: () => this.capturePreview(buildAbortSignal),
-					savePreviewThumbnail: (shotId, shot) => this.savePreviewThumbnail(shotId, shot),
-					runSandboxRead: (operation) => this.runSandboxRead(operation, buildAbortSignal),
-					validateBlockContracts: (sandbox) =>
-						this.validateLiveBlockContracts(sandbox, buildAbortSignal),
-					typecheckCache: {
-						lastPassed: () => this.readSecret("typecheckedSource"),
-						recordPassed: (fingerprint) => this.writeSecret("typecheckedSource", fingerprint),
-					},
-				},
-				{
-					convergence,
-					abortSignal: buildAbortSignal,
-					unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
-					imageSources,
-					apiToken: this.getApiToken(),
-					cmsBaseUrl: this.state.previewUrl,
-					previewImagesEnabled: true,
-					maxPreviewImages: 3,
-				},
-			);
-
-			const mcpFailureGuard = new McpToolFailureGuard();
-			const directTools = {
-				...sandboxTools,
-				...this.buildMcpTools(mcpFailureGuard, convergence, metrics),
-				...this.buildSchemaPlanTool(convergence, metrics),
-				...this.buildBlockEvolutionTools(convergence, metrics),
-				...this.buildContentBatchTool(convergence, metrics),
-			};
-			const tools = reportingRestores(
-				{
-					...directTools,
-					...(await this.buildCmsScriptTool({
-						convergence,
-						failureGuard: mcpFailureGuard,
-						metrics,
-						abortSignal: buildAbortSignal,
-						toolNames: Object.keys(directTools),
-						imageSources,
-					})),
-				},
-				() => this.restoreUnreported,
-			);
-			const buildToolNames = Object.keys(tools) as Array<keyof typeof tools>;
-			const initialScaffoldContext = isInitialBuild
-				? await this.loadInitialScaffoldContext()
-				: undefined;
-			const templateGuidance =
-				initialScaffoldContext?.templateGuidance ?? (await this.loadTemplateGuidance());
-			const system = buildBuildPrompt({
-				templateGuidance,
-				initialScaffoldContext,
-				editMode: !tracksInitialBuild,
-				cmsScripts: CMS_SCRIPT_TOOL in tools,
-			});
-
-			const onBuildFinish = async (...args: unknown[]) => {
-				await finish(...args);
-				// Record completion before the backup: eviction during the backup
-				// does not replay a finished turn, so it would never be recorded.
-				const outcome = args[0] as
-					| { finishReason?: string; steps?: readonly BuildStepLike[]; text?: string }
-					| undefined;
-				metrics.modelFinished(outcome?.finishReason);
-				// Pills described the site before this turn's changes.
-				if (convergence.currentRevision() > 0) this.dropSuggestions();
+			const sender = auth.kind === "account" ? auth.sessionHash : undefined;
+			if (!this.inbox.accept(request, payload, hash, answers?.toolCallId, sender)) {
+				// A Stop or failure can end an accepted input before it is saved; retrying the
+				// same ID would otherwise be acknowledged without ever running.
 				if (
-					!buildAbortSignal.aborted &&
-					this.state.initialGeneration?.status !== "stopping" &&
-					this.state.initialGeneration?.status !== "stopped" &&
-					canCompleteBuild(convergence, outcome?.finishReason)
-				) {
-					this.markMilestone("complete");
-					// Not awaited: runs beside the backup and never holds up the turn.
-					void this.refreshSuggestions(outcome?.text ?? "", buildToolNames);
-					if (tracksInitialBuild) {
-						this.setInitialGenerationStatus(
-							"ready",
-							undefined,
-							capturedPreviewShotId(outcome?.steps ?? [], convergence.currentRevision()),
-						);
-					}
-					if (tracksInitialBuild && outcome?.steps) {
-						const benchmark: InitialBuildBenchmark = {
-							...summarizeInitialBuildBenchmark(this.state.milestones ?? {}, outcome.steps),
-							...(isInitialBuild ? {} : { resumed: true }),
-						};
-						this.setState({ ...this.state, initialBuildBenchmark: benchmark });
-						this.logInitialBuildBenchmark(benchmark, "completed");
-					}
-				} else if (tracksInitialBuild) {
-					const stopped =
-						buildAbortSignal.aborted ||
-						this.state.initialGeneration?.status === "stopping" ||
-						this.state.initialGeneration?.status === "stopped";
-					this.setInitialGenerationStatus("failed");
-					// Unfinished builds are the slow tail; log what they did first.
-					if (outcome?.steps) {
-						this.logInitialBuildBenchmark(
-							{
-								...summarizeInitialBuildBenchmark(this.state.milestones ?? {}, outcome.steps),
-								...(isInitialBuild ? {} : { resumed: true }),
-							},
-							stopped ? "stopped" : "failed",
-						);
-					}
-				}
-				if (tracksInitialBuild) this.setState({ ...this.state, initialBuildInFlight: false });
-				markChatTurnFinished(this, metrics.pendingRecord());
-				await this.saveAndRecordTurn(metrics);
-			};
-			const history = await convertToModelMessages(this.messages);
-			const modelMessages = tracksInitialBuild ? history : compactFollowUpContext(history);
-			if (tracksInitialBuild) {
-				this.setState({ ...this.state, buildStarted: true, initialBuildInFlight: true });
-				if (isInitialBuild) this.markMilestone("buildStarting");
+					!this.inbox.pendingIds().includes(request.message.id) &&
+					!(await this.history.getMessage(request.message.id))
+				)
+					return "This message was not saved. Send it again.";
+				return;
 			}
-			metrics.streamStarted({ promptChars: system.length, toolCount: buildToolNames.length });
-			const errors = replyErrors(friendlyTurnError);
-			const result = streamText({
-				model: this.createTurnModel(metrics),
-				instructions: system,
-				messages: modelMessages,
-				tools,
-				// A full build is many tool calls; cap high so it finishes in one
-				// turn. Keep text and tool history intact; prepareStep only drops
-				// superseded screenshot bytes. Interview turns are capped at 2.
-				stopWhen: isStepCount(BUILD_STEP_CAP),
-				prepareStep: ({ messages, stepNumber }) =>
-					prepareBuildTurnStep(convergence, messages, buildToolNames, {
-						initialBuild: tracksInitialBuild,
-						stepNumber,
-					}),
-				onStepStart: (event) =>
-					metrics.stepStarted({ effort: requestedReasoningEffort(event.providerOptions) }),
-				onStepEnd: (step) => {
-					convergence.finishStep(step);
-					if (tracksInitialBuild) {
-						this.setInitialGenerationStatus(
-							convergence.hasCurrentValidation() ? "checking" : "building",
-						);
-					}
-					releaseStepPreviewImages(step);
-					this.touchBuildActivity();
-					metrics.onStep(step);
-				},
-				onToolExecutionEnd: (event) => {
-					this.touchBuildActivity();
-					const call = toolCallOutcome(event);
-					metrics.onToolCallFinish(call);
-					errors.noteToolCall(call);
-					this.noteToolCallReported(call);
-				},
-				// An aborted run ends here and never reaches onEnd, even after finished
-				// steps, so the build is settled, logged and saved from here too.
-				onAbort: async ({ steps }) => {
-					this.recordTurnMetrics(
-						metrics.finish("stopped", {
-							error: runawayController.signal.aborted ? runawayController.signal.reason : undefined,
-						}),
-					);
-					// Saved once the stopped tools have settled, as Stop waits for them too.
-					await convergence.waitForIdle();
-					await onBuildFinish({ steps });
-				},
-				maxRetries: 5,
-				maxOutputTokens: 32768,
-				// prepareStep sets each step's effort over these options.
-				providerOptions: builderProviderOptions(BUILDER_REASONING_EFFORT.build, {
-					promptCacheKey: this.name,
-				}),
-				abortSignal: buildAbortSignal,
-				onChunk: ({ chunk }) => {
-					this.touchBuildActivity();
-					metrics.observeChunk(chunk.type);
-					if (!runawayToolInput.observe(chunk)) return;
-					const error = new Error(
-						"Stopped a malformed tool call after excessive whitespace in its unfinished input.",
-					);
-					this.sendConsole(`ERROR: ${error.message}`);
-					runawayController.abort(error);
-				},
-				onEnd: onBuildFinish as any,
-				onError: ({ error }) => {
-					console.error("[BuilderAgent] build stream error:", error);
-					this.sendConsole(`ERROR: ${error instanceof Error ? error.message : String(error)}`);
-					metrics.noteError(error);
-				},
-			});
-
-			return createUIMessageStreamResponse({
-				stream: withReasoningDurations(
-					toUIMessageStream({
-						stream: result.stream,
-						tools,
-						...replyStreamOptions(errors.errorText, initialGenerationId),
-					}),
-				),
-			});
-		} catch (err) {
-			if (isInitialBuild && !this.state.buildStarted) this.buildStarted = false;
-			// A thrown turn error (e.g. the container was drained by a new-version
-			// rollout, so sandbox exec throws) must NOT bubble out silently -- that
-			// leaves the client with a turn that just stops. Surface it as a short,
-			// retry-oriented assistant message instead.
-			console.error("[BuilderAgent] turn failed before streaming:", err);
-			this.recordTurnMetrics(metrics.finish("error", { error: err }));
-			this.sendConsole(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-			this.sendStatus("");
-			if (tracksInitialBuild) this.setInitialGenerationStatus("failed");
-			return this.errorTurn(friendlyTurnError(err));
+		} catch (error) {
+			return error instanceof Error ? error.message : "The message could not be saved.";
 		}
+		this.startQueue();
+		await this.buildActivityChain;
 	}
 
 	override async onStart(): Promise<void> {
 		this.resetProgressLeftByEviction();
-		if (this.state.initialGeneration?.status === "stopping") {
-			this.setInitialGenerationStatus("stopped", this.state.initialGeneration.terminalMessageId);
+		const history = await readHistory(this.history, this.ctx.storage.sql);
+		this.messages = history.messages;
+		this.historyBefore = history.before;
+		if (this.isDeletionPending()) return;
+		const turn = this.inbox.next();
+		if (!turn) {
+			this.sql`DELETE FROM owner_activity WHERE id='chat:builder'`;
+			this.syncTurnActive();
 		}
-		this.resumeInterruptedSetup();
+		if (!turn && this.hasOwnerActivityKind("chat")) {
+			this.sql`DELETE FROM owner_activity WHERE kind='chat'`;
+			this.syncTurnActive();
+			this.setInitialGenerationStatus("failed");
+			this.interrupted("previous session");
+		}
+		if (
+			!turn &&
+			this.state.initialGeneration &&
+			isInitialGenerationActive(this.state.initialGeneration.status) &&
+			this.state.initialGeneration.status !== "stopping"
+		) {
+			this.setInitialGenerationStatus("failed");
+		}
+		if (this.state.initialGeneration?.status === "stopping" && !turn)
+			this.setInitialGenerationStatus("stopped", this.state.initialGeneration.terminalMessageId);
+		if (!this.getOwnerRecord()) return;
+		const interrupted = this.builder.actions.pending();
+		if (interrupted) this.interrupted(interrupted);
+		if (this.nextRunnableTurn()) this.startQueue();
+		else if (turn) this.finishOwnerActivity("chat:builder");
+		else if (this.state.initialGeneration?.status === "awaiting_answers" && !this.state.siteReady) {
+			void this.startSetup();
+		}
 	}
 
-	/**
-	 * A new site's setup, and the build it starts once the site is ready, run
-	 * outside any chat turn, so chat recovery does not bring them back after a
-	 * deploy or an eviction. A new instance resumes them itself. A stopped or
-	 * failed first generation waits for the user's next message, and setup
-	 * never runs for a site that was ready: the build turn recovers that one.
-	 */
-	private resumeInterruptedSetup(): void {
-		const status = this.state.initialGeneration?.status;
-		if (!this.getOwnerRecord() || this.provisionPromise) return;
-		if (!this.state.siteReady) {
-			if (status === "preparing" || status === "awaiting_answers") {
-				this.startProvisioning(this.recoveryHostname());
+	private nextRunnableTurn() {
+		const turn = this.inbox.next();
+		if (
+			this.state.interruptedChange &&
+			turn?.step.kind === "queued" &&
+			!this.inbox.cancelled(turn.id)
+		)
+			return undefined;
+		return turn;
+	}
+
+	private startQueue() {
+		if (this.running || !this.nextRunnableTurn()) return;
+		this.beginOwnerActivity("chat:builder", "chat");
+		this.updateChat([], { turnActive: true, error: null });
+		this.running = Promise.resolve()
+			.then(() => this.processQueue())
+			.finally(() => {
+				this.running = undefined;
+				if (this.nextRunnableTurn()) this.startQueue();
+				else {
+					this.finishOwnerActivity("chat:builder");
+					this.updateChat([], {
+						turnActive: false,
+						pendingMessageIds: this.inbox.pendingIds(),
+						error: this.state.interruptedChange
+							? "Review the interrupted change before continuing."
+							: (this.inbox.lastError() ?? null),
+					});
+					return this.chatAdmission.run(async () => {
+						const owner = this.getOwnerRecord();
+						if (!this.inbox.next() && owner)
+							await this.env.ProjectCatalog.getByName(owner.ownerKey).endProjectTurn(
+								owner.ownerKey,
+								this.name,
+							);
+					});
+				}
+			});
+		this.ctx.waitUntil(this.running);
+	}
+
+	private async processQueue() {
+		for (let turn = this.nextRunnableTurn(); turn; turn = this.nextRunnableTurn()) {
+			const controller = new AbortController();
+			this.controller = controller;
+			this.activeInitialUserMessageId = turn.userId;
+			let error: string | undefined;
+			try {
+				if (turn.step.kind === "saving") {
+					await this.finishSave(turn.step.record);
+					error = turn.step.error;
+				} else {
+					error = await this.runInput(turn, controller.signal);
+				}
+			} catch (cause) {
+				const stopped = controller.signal.aborted || this.inbox.cancelled(turn.id);
+				console.warn(
+					"[BuilderAgent] input ended",
+					stopped ? "stopped" : redactArtifactsToken(String(cause)),
+				);
+				this.builder.release();
+				if (turn.step.kind === "running") await this.builder.pi.abort().catch(() => undefined);
+				if (
+					this.state.siteReady &&
+					turn.step.kind === "running" &&
+					turn.step.phase !== "interview"
+				) {
+					await this.backupSite().catch((e) =>
+						console.warn("[BuilderAgent] checkpoint failed", redactArtifactsToken(String(e))),
+					);
+				}
+				if (!stopped)
+					error = this.state.interruptedChange
+						? "Review the interrupted change before continuing."
+						: friendlyTurnError(cause);
+				if (this.visible) this.updateChat([], { removeMessageId: this.visible.id });
+				this.setInitialGenerationStatus(stopped ? "stopped" : "failed", turn.userId);
+			} finally {
+				this.builder.release();
+				this.controller = undefined;
+				this.visible = undefined;
+				this.activeInitialUserMessageId = undefined;
+				this.activeBuild = undefined;
+				this.inbox.finish(turn.id, error, findPendingQuestionnaire(this.messages)?.toolCallId);
+				if (this.state.initialBuildInFlight)
+					this.setState({ ...this.state, initialBuildInFlight: false });
+				this.sendStatus("");
+				if (error) this.updateChat([], { error });
 			}
+		}
+	}
+
+	private startSetup(): Promise<ProvisionResult> {
+		if (this.provisionPromise) return this.provisionPromise;
+		const controller = new AbortController();
+		this.provisionController = controller;
+		this.setState({ ...this.state, provisionError: undefined });
+		this.sendStatus("Setting up your site...");
+		const pending = this.withOwnerActivity("provision", () =>
+			this.provisionSite(this.recoveryHostname(), controller.signal),
+		);
+		this.provisionPromise = pending;
+		this.ctx.waitUntil(
+			pending.then((result) => {
+				if (!result.ready && !result.stopped) this.setInitialGenerationStatus("failed");
+				if (this.provisionPromise === pending) this.provisionPromise = null;
+				if (this.provisionController === controller) this.provisionController = null;
+				if (!this.inbox.next()) this.sendStatus("");
+			}),
+		);
+		return pending;
+	}
+
+	private async runInput(turn: Turn, signal: AbortSignal) {
+		const input = this.inbox.input(turn.id);
+		if (!input || input.id !== turn.userId) throw new Error("The accepted input is missing.");
+		const stored = await this.history.getMessage(input.id);
+		if (
+			stored &&
+			(stored.role !== "user" || JSON.stringify(stored.parts) !== JSON.stringify(input.parts))
+		)
+			throw new Error("Message ID is already occupied.");
+		await seedRoot(this.builder.pi, this.history, this.ctx.storage.sql);
+		if (this.inbox.cancelled(turn.id)) {
+			if (turn.step.kind === "running") {
+				this.builder.release();
+				await this.builder.pi.abort();
+			}
+			this.setInitialGenerationStatus("stopped", turn.userId);
 			return;
 		}
-		// Ready before the restart, but the build it starts was not under way yet.
-		// A turn recovered from a fiber has said so by now and starts it instead.
-		// A turn recovered as a Task is only seen after onStart, so this build
-		// starts first and onChatRecovery treats that turn as overtaken.
-		if (status !== "preparing" || this.state.buildStarted || this.recoveringTurn) return;
-		this.startedBuildOnStart = true;
-		this.autoStartPending = true;
-		void this.saveMessages((messages) => [...messages])
-			.catch((error: unknown) => console.error("[BuilderAgent] auto-start build failed:", error))
-			.finally(() => {
-				this.autoStartPending = false;
-			});
-	}
-
-	/**
-	 * This agent has no client tools or approvals, so an `input-available` part
-	 * can only be a server tool orphaned by eviction. Waiting on it never
-	 * resolves and would block recovery's continuation; onChatMessage repairs it.
-	 */
-	override hasPendingInteraction(): boolean {
-		return false;
-	}
-
-	protected override async onChatRecovery(ctx: ChatRecoveryContext): Promise<ChatRecoveryOptions> {
-		let plan = planChatRecovery(ctx);
-		const afterMessageId = () => ctx.messages.at(-1)?.id ?? null;
-		// The first build onStart started answers the conversation an interrupted
-		// pre-build turn left; running that turn too would only queue behind it.
-		// Turns this instance ran itself are its own and recover as usual.
-		if (plan !== "skip" && this.startedBuildOnStart && !this.openTurnMetrics.has(ctx.requestId)) {
-			plan = "skip";
-		}
-		// A turn that fails again and again would restart for good: each restart is
-		// a new request, so the SDK's own budget never grows for it.
-		if (plan === "restart" || plan === "retry") {
-			const inPlace = this.openTurnMetrics.has(ctx.requestId);
-			const restarts = this.countTurnRestart(afterMessageId(), ctx.requestId, inPlace);
-			// In place, the SDK ends the request with its error and onChatResponse settles it.
-			if (inPlace && restarts > MAX_IN_PLACE_RESTARTS) return { continue: false };
-			if (!inPlace && restarts > MAX_WAKE_RESTARTS) {
-				// After an eviction nothing of the turn runs again: a turn of its own
-				// ends it with the error, as any failed turn ends.
-				await this.schedule(
-					0,
-					"restartInterruptedTurn",
-					{ afterMessageId: afterMessageId(), giveUp: true },
-					{ idempotent: true },
-				);
-				return { continue: false };
+		if (turn.appHost && this.state.appHost !== turn.appHost)
+			this.setState({ ...this.state, appHost: turn.appHost });
+		if (!stored) await this.appendMessage(input);
+		if (turn.step.kind === "running") {
+			const { phase, afterEntryId } = turn.step;
+			const id = turn.id + "." + phase;
+			const settled = await this.builder.settledReply(id, afterEntryId, turn.generationId);
+			if (settled) {
+				if (settled.reply.parts.length && !(await this.history.getMessage(id)))
+					await this.appendMessage(settled.reply);
+				if (settled.submission.status === "unanswered") throw new Error(settled.submission.reason);
+				if (phase !== "interview") {
+					const recovered = await this.builder.recoveredBuild(id, (revision) =>
+						this.revisionStamp(id, revision),
+					);
+					signal.throwIfAborted();
+					const metrics = new TurnMetrics({
+						turnId: turn.requestId,
+						kind: phase,
+						model: BUILDER_MODEL_ID,
+						startedAt: turn.startedAt,
+						resumed: true,
+						stepCap: BUILD_STEP_CAP,
+					});
+					metrics.modelFinished("stop");
+					const text =
+						settled.reply.parts.filter((part) => part.type === "text").at(-1)?.text ?? "";
+					return this.finishBuild(turn, phase, {
+						...recovered,
+						record: metrics.finish("finished")!,
+						text,
+					});
+				}
 			}
 		}
-		this.recoveredRequestPlans.set(ctx.requestId, plan);
-		if (plan === "skip") {
-			this.finishOwnerActivity(`chat:${ctx.requestId}`);
-			// Evicted during the end-of-turn backup: record the turn as it stood before it.
-			// A turn that ran here is recorded when the SDK ends its request.
-			if (!this.openTurnMetrics.has(ctx.requestId)) {
-				this.recordTurnMetrics(stashedTurnMetrics(ctx.recoveryData), { keepInState: false });
+		if (this.state.interruptedChange) throw new Error("Review the interrupted change.");
+		await this.chatAdmission.run(() => this.registerProjectForCurrentOwner());
+		signal.throwIfAborted();
+		const generation = this.ensureInitialGeneration();
+		if (generation && generation.status !== "ready") {
+			turn.generationId = generation.id;
+			if (generation.status === "failed" || generation.status === "stopped") {
+				this.setState({
+					...this.state,
+					initialGeneration: { id: generation.id, status: "preparing" },
+					provisionError: undefined,
+				});
 			}
 		}
-		if (plan === "restart" || plan === "retry") {
-			await this.schedule(
-				0,
-				"restartInterruptedTurn",
-				{ afterMessageId: afterMessageId(), pastGate: plan === "restart" },
-				{ idempotent: true },
-			);
-		}
-		if (plan !== "skip") this.recoveringTurn = true;
-		return plan === "continue" ? {} : { continue: false };
-	}
-
-	/**
-	 * Restarts of the turn that answers a message since a turn last ended
-	 * unrestarted, this one included: those in place, or those after an
-	 * eviction, each against its own limit. Durable, since a restart after an
-	 * eviction runs on a new instance. A request recovered again, after the
-	 * instance went while recovering it, is one attempt, not two.
-	 */
-	private countTurnRestart(
-		afterMessageId: string | null,
-		requestId: string,
-		inPlace: boolean,
-	): number {
-		this.ensureTurnRestartsTable();
-		const inPlaceStep = inPlace ? 1 : 0;
-		const wakeStep = inPlace ? 0 : 1;
-		const [row] = this.sql<{ in_place: number; wake: number }>`
-			INSERT INTO builder_turn_restarts (after_message_id, request_id, in_place, wake)
-			VALUES (${afterMessageId ?? ""}, ${requestId ?? ""}, ${inPlaceStep}, ${wakeStep})
-			ON CONFLICT(after_message_id) DO UPDATE SET
-				in_place = in_place + CASE WHEN request_id = excluded.request_id THEN 0 ELSE excluded.in_place END,
-				wake = wake + CASE WHEN request_id = excluded.request_id THEN 0 ELSE excluded.wake END,
-				request_id = excluded.request_id
-			RETURNING in_place, wake
-		`;
-		return (inPlace ? row?.in_place : row?.wake) ?? 1;
-	}
-
-	/** A turn ended without a restart: every count starts again. */
-	private clearTurnRestarts(): void {
-		this.ensureTurnRestartsTable();
-		this.sql`DELETE FROM builder_turn_restarts`;
-	}
-
-	private ensureTurnRestartsTable() {
-		this.sql`CREATE TABLE IF NOT EXISTS builder_turn_restarts (
-			after_message_id TEXT PRIMARY KEY,
-			request_id TEXT NOT NULL,
-			in_place INTEGER NOT NULL,
-			wake INTEGER NOT NULL
-		)`;
-	}
-
-	/** Chat recovery gave up on a turn: past its attempts, or without progress for too long. */
-	private settleExhaustedRecovery(ctx: ChatRecoveryExhaustedContext): void {
-		this.settleAbandonedTurn(ctx.requestId, ctx.reason);
-	}
-
-	/**
-	 * A turn recovery will not run again. No hook of the turn's runs after
-	 * this, so clear what it left. A turn running here, or the build onStart
-	 * started, owns the first generation and settles it itself.
-	 */
-	private settleAbandonedTurn(requestId: string, reason: string): void {
-		// Given up on in place: the SDK still ends the request, as aborted or as an error.
-		this.exhaustedRequestIds.add(requestId);
-		const live =
-			this.autoStartPending || [...this.liveOwnerWork].some((id) => id.startsWith("chat:"));
-		this.ensureOwnerActivityTable();
-		for (const row of this.sql<{ id: string }>`SELECT id FROM owner_activity WHERE kind = 'chat'`) {
-			if (!this.liveOwnerWork.has(row.id)) this.finishOwnerActivity(row.id);
-		}
-		console.warn("[BuilderAgent] chat recovery gave up:", reason, requestId);
-		// Before the build, setup carries on and starts it once the site is ready.
-		const status = this.state.initialGeneration?.status;
-		if (!live && (status === "building" || status === "checking")) {
-			this.setInitialGenerationStatus("failed");
-			this.sendStatus("");
-		}
-	}
-
-	/**
-	 * Re-run a turn that was evicted before it streamed anything, as a fresh
-	 * reply. It skips the site-ready gate only if the interrupted turn had
-	 * passed it, and only while the conversation still ends where that turn
-	 * left it; a turn that ran in the meantime (or a restarted turn that was
-	 * itself evicted) supersedes it, and the enqueued turn is gated normally.
-	 */
-	async restartInterruptedTurn(payload?: {
-		afterMessageId?: string | null;
-		pastGate?: boolean;
-		/** End the turn with its error instead: evictions interrupted it too often. */
-		giveUp?: boolean;
-	}): Promise<void> {
-		const target = payload?.afterMessageId ?? null;
-		// Already superseded: the newer turn answers the conversation as it is now.
-		if ((this.messages.at(-1)?.id ?? null) !== target) return;
-		// This scheduled job ends once the turn starts, not when it ends. A job stays
-		// queued until its callback returns, and one an eviction cut short runs again
-		// on the next wake, ahead of the recovery of the turn it had started: that turn
-		// would run again uncounted, and its own recovery would then answer the reply.
-		let started!: () => void;
-		const turnStarted = new Promise<void>((resolve) => (started = resolve));
-		let restart: InterruptedTurnRestart | undefined;
-		const turn = this.keepAliveWhile(() =>
-			this.saveMessages((messages) => {
-				// Runs inside the turn lock, immediately before this turn's onChatMessage.
-				const current = (messages.at(-1)?.id ?? null) === target;
-				restart = payload?.giveUp
-					? { giveUp: current ? "error" : "superseded" }
-					: { pastGate: payload?.pastGate === true && current };
-				this.interruptedTurnRestart = restart;
-				started();
-				return [...messages];
-			}),
-		).finally(() => {
-			// Still set only if the turn never ran; a later restart's is its own.
-			if (restart && this.interruptedTurnRestart === restart) {
-				this.interruptedTurnRestart = undefined;
+		const setup = this.provisionPromise ?? (!this.state.siteReady ? this.startSetup() : undefined);
+		const interview =
+			turn.step.kind === "running"
+				? turn.step.phase === "interview"
+				: turn.step.kind === "queued" &&
+					turn.userId === turn.generationId &&
+					!this.state.buildStarted;
+		if (interview) {
+			const result = await this.runPhase(turn, "interview", userContent(input), signal);
+			this.recordTurnMetrics(result.record);
+			if (result.reply.awaitingQuestionnaire || findPendingQuestionnaire(this.messages)) {
+				this.setInitialGenerationStatus("awaiting_answers");
+				return;
 			}
+			this.inbox.update(turn, { kind: "setup" });
+		}
+		this.markMilestone("buildEligible");
+		const provision = setup ?? this.provisionSite(this.recoveryHostname(), signal);
+		this.activeProvisionPromise = provision;
+		const site = await provision.finally(() => {
+			this.activeProvisionPromise = null;
 		});
-		turn.catch((error: unknown) => console.error("[BuilderAgent] restarted turn failed:", error));
-		await Promise.race([turnStarted, turn]);
+		signal.throwIfAborted();
+		if (!site.ready) throw new Error(site.error ?? "Site setup failed.");
+		await abortableWait(this.mcp.waitForConnections({ timeout: 20000 }), signal);
+		this.sendStatus("");
+		const phase = turn.generationId ? "initial-build" : "follow-up";
+		if (phase === "initial-build") {
+			this.setInitialGenerationStatus("building");
+			this.setState({ ...this.state, buildStarted: true, initialBuildInFlight: true });
+			this.markMilestone("buildStarting");
+		}
+		const content =
+			turn.step.kind === "setup" ||
+			(turn.userId === turn.generationId && turn.step.kind === "running")
+				? "The workspace is ready. Build the site from the opening brief."
+				: userContent(input);
+		const result = await this.runPhase(turn, phase, content, signal);
+		return this.finishBuild(turn, phase, { ...result, text: result.result.text ?? "" });
 	}
 
-	protected override async onChatResponse(result: ChatResponseResult) {
-		if (result.requestId === this.activeTurnRequestId) this.activeTurnRequestId = undefined;
-		const recovered = this.recoveredRequestPlans.get(result.requestId);
-		this.recoveredRequestPlans.delete(result.requestId);
-		const exhausted = this.exhaustedRequestIds.delete(result.requestId);
-		// A finished reply that recovery skipped completed, and one recovery gave up
-		// on failed, whatever ended its request.
-		const status = recovered === "skip" ? "completed" : exhausted ? "error" : result.status;
-		// A turn that ended without a restart starts the count again.
-		if (recovered !== "restart" && recovered !== "retry") this.clearTurnRestarts();
-		if (result.requestId === this.activeInitialRequestId) {
-			if (recovered && recovered !== "skip" && !exhausted) {
-				// The recovered turn settles the first generation.
-			} else if (status === "aborted") {
-				await this.requestStop(this.state.initialGeneration?.id);
-			} else if (status === "error") {
-				// A reply before the site is ready leaves setup running; the build it
-				// starts once the site is ready is what the first generation waits on.
-				const kind = this.openTurnMetrics.get(result.requestId)?.kind;
-				if (kind !== "interview" && kind !== "holding") this.setInitialGenerationStatus("failed");
-			} else if (!this.state.buildStarted) {
-				this.setInitialGenerationStatus(
-					findPendingQuestionnaire(this.messages) ? "awaiting_answers" : "preparing",
-				);
-			}
-			this.activeInitialRequestId = undefined;
-			this.activeInitialUserMessageId = undefined;
+	private async finishBuild(
+		turn: Turn,
+		phase: "initial-build" | "follow-up",
+		{
+			record,
+			certified,
+			shotId,
+			steps,
+			toolNames,
+			changed,
+			text,
+		}: {
+			record: TurnMetricsRecord;
+			certified: boolean;
+			shotId?: string;
+			steps?: BuildStepLike[];
+			toolNames: string[];
+			changed: boolean;
+			text: string;
+		},
+	) {
+		const requiresProof = phase === "initial-build" || changed;
+		const error =
+			requiresProof && !certified
+				? "The site could not be verified. Check the preview and retry the build."
+				: undefined;
+		if (changed) this.dropSuggestions();
+		if (certified) {
+			this.markMilestone("complete");
+			this.setInitialGenerationStatus("ready", undefined, shotId);
+			this.ctx.waitUntil(this.refreshSuggestions(text, toolNames));
 		}
-		const convergence = this.activeBuildConvergences.get(result.requestId);
-		if (convergence) {
+		if (error) {
+			record.outcome = "error";
+			record.error = error;
+		}
+		if (phase === "initial-build") {
+			if (steps) {
+				const benchmark = summarizeInitialBuildBenchmark(this.state.milestones ?? {}, steps);
+				this.setState({ ...this.state, initialBuildBenchmark: benchmark });
+				this.logInitialBuildBenchmark(benchmark, error ? "failed" : "completed");
+			}
+			if (error) this.setInitialGenerationStatus("failed");
+		}
+		this.inbox.update(turn, { kind: "saving", record, error });
+		await this.finishSave(record);
+		return error;
+	}
+
+	private async revisionStamp(id: string, revision: number, intent?: "write") {
+		if (this.state.interruptedChange) return null;
+		const sandbox = this.env.Sandbox.getByName(this.name);
+		const external =
+			intent === "write"
+				? await sandbox.getPreviewGeneration()
+				: await sandbox.getAuthoringRevision();
+		return JSON.stringify([id, this.readSecret("checkout"), external, revision]);
+	}
+
+	private async finishSave(record: TurnMetricsRecord) {
+		const start = Date.now();
+		const failure = await this.backupSite({
+			skipIfUnchanged: canReuseFinalSnapshotForTurn(record),
+		});
+		record.finalSaveMs = Date.now() - start;
+		record.wallMs = Date.now() - record.startedAt;
+		if (failure) record.error = "Session backup failed: " + failure;
+		this.recordTurnMetrics(record);
+	}
+
+	private async runPhase(
+		turn: Turn,
+		phase: Phase,
+		input: Parameters<BuilderHarness["run"]>[0],
+		signal: AbortSignal,
+	) {
+		const resuming = turn.step.kind === "running";
+		const id = turn.id + "." + phase;
+		const metrics = new TurnMetrics({
+			turnId: turn.requestId,
+			kind: phase,
+			model: BUILDER_MODEL_ID,
+			resumed: resuming,
+			stepCap: phase === "interview" ? 2 : BUILD_STEP_CAP,
+		});
+		const convergence = new BuildConvergence(signal);
+		if (phase !== "interview") this.activeBuild = convergence;
+		const config =
+			phase === "interview"
+				? {
+						instructions: buildInterviewPrompt(),
+						tools: { ask_questions: createAskQuestionsTool() },
+					}
+				: await this.buildActions(metrics, convergence, signal, phase === "initial-build");
+		const cursor =
+			turn.step.kind === "running"
+				? turn.step.afterEntryId
+				: ((await this.builder.pi.session().entries({}, 1)).items[0]?.id ?? 0);
+		signal.throwIfAborted();
+		this.inbox.update(turn, { kind: "running", phase, afterEntryId: cursor });
+		let committed: UIMessage | undefined;
+		try {
+			const result = await this.builder.run(
+				input,
+				{
+					...config,
+					id,
+					phase,
+					metrics,
+					convergence,
+					signal,
+					generationId: turn.generationId,
+					revision: async (intent) => {
+						if (
+							phase === "interview" ||
+							this.state.interruptedChange ||
+							this.inbox.cancelled(turn.id)
+						)
+							return null;
+						const observation = convergence.beginObservation();
+						if (!observation) return null;
+						const stamp = await this.revisionStamp(id, observation.revision, intent);
+						if (!convergence.isObservationCurrent(observation)) return null;
+						return stamp;
+					},
+					interrupted: () => Boolean(this.state.interruptedChange),
+					restoreNotice: () => (this.restoreUnreported ? RESTORED : undefined),
+					observe: (_name, output) => this.noteToolCallReported({ success: true, output }),
+					checking: (checked) => {
+						this.touchBuildActivity();
+						if (phase === "initial-build")
+							this.setInitialGenerationStatus(checked ? "checking" : "building");
+					},
+
+					capture: (signal) => this.capturePreview(signal),
+					planningContext: () =>
+						this.messages
+							.filter((m) => m.role === "user")
+							.map((m) => m.parts.map((p) => (p.type === "text" ? p.text : "")).join(" "))
+							.join("\n")
+							.slice(0, 12000),
+					emit: (message, saved) => {
+						committed = saved;
+						if (!message.parts.length && !this.visible) return;
+						if (this.visible?.id !== message.id) this.updateChat([message]);
+						else {
+							const patch = createBuilderReplyUpdate(this.visible, message);
+							if (patch) this.broadcast(JSON.stringify(patch));
+						}
+						this.visible = message;
+					},
+				},
+				cursor,
+				resuming,
+			);
 			await convergence.waitForIdle();
-			if (this.activeBuildConvergences.get(result.requestId) === convergence) {
-				this.activeBuildConvergences.delete(result.requestId);
+			committed = result.reply.committed;
+			if (committed.parts.length)
+				await this.appendMessage(
+					result.result.status === "done" ? committed : finishInterruptedReply(committed),
+				);
+			else if (this.visible) this.updateChat([], { removeMessageId: this.visible.id });
+			committed = undefined;
+			this.visible = undefined;
+			signal.throwIfAborted();
+			if (result.result.status !== "done") throw new Error(result.result.reason);
+			metrics.modelFinished("stop");
+			const record = metrics.finish("finished")!;
+			return {
+				...result,
+				record,
+				changed: convergence.currentRevision() > 0 || this.builder.actions.changed(id),
+			};
+		} catch (error) {
+			await convergence.waitForIdle();
+			if (committed?.parts.length) {
+				await this.appendMessage(finishInterruptedReply(committed));
+				this.visible = undefined;
 			}
+			this.recordTurnMetrics(metrics.finish(signal.aborted ? "stopped" : "error", { error }));
+			throw error;
+		} finally {
+			this.builder.release();
 		}
-		this.finishOwnerActivity(`chat:${result.requestId}`);
-		const metrics = this.openTurnMetrics.get(result.requestId);
-		if (metrics) {
-			this.openTurnMetrics.delete(result.requestId);
-			// Records user Stops (ai-chat settles before onAbort fires) and stream
-			// failures that reach no streamText callback; onEnd/onAbort record
-			// the rest first, and a second finish is a no-op.
-			this.recordTurnMetrics(metrics.finishFromResponse({ ...result, status }));
-		}
+	}
+
+	private createCmsClient() {
+		return createCmsClient({
+			listTools: () => this.getMcpServers().tools,
+			callTool: (request, signal, dispatched) =>
+				this.mcpCallQueue.run(async () => {
+					await this.preview.waitForRender(signal);
+					signal?.throwIfAborted();
+					dispatched();
+					return this.mcp.callTool(request);
+				}),
+			waitForDevServer: (signal) => this.waitForDevServer(signal, this.toolSandboxOps(signal)),
+			log: (text) => this.sendConsole(text),
+			onUncertainWrite: (name) => this.interrupted(name),
+			onWriteSent: () => this.builder.actions.noteWriteSent(),
+			onReconciledWrite: (name) => {
+				if (this.state.interruptedChange === name)
+					this.setState({ ...this.state, interruptedChange: undefined });
+			},
+		});
+	}
+
+	private async buildActions(
+		metrics: TurnMetrics,
+		convergence: BuildConvergence,
+		buildAbortSignal: AbortSignal,
+		tracksInitialBuild: boolean,
+	) {
+		const cms = this.createCmsClient();
+		const imageSources = imageSourcesFrom(this.messages);
+		const sandboxTools = createTools(
+			() => this.toolSandboxOps(buildAbortSignal),
+			{
+				reloadPreview: () =>
+					timeSync(metrics, "previewRefresh", () =>
+						this.refreshAndReloadPreview(tracksInitialBuild),
+					),
+				checkpointSite: async () => {
+					await timeSync(metrics, "backup", () => this.checkpointSite());
+				},
+				restartDevServer: () => this.restartDevServer(metrics, buildAbortSignal),
+				getRecentRenderErrors: () =>
+					[
+						...new Set(
+							this.devServerErrors
+								.filter(({ at }) => at >= Date.now() - 5 * 60_000)
+								.map(({ text }) => text),
+						),
+					].slice(-3),
+				offerClone: () => this.offerClone(),
+				capturePreview: () => this.capturePreview(buildAbortSignal),
+				savePreviewThumbnail: (shotId, shot) =>
+					this.preview.saveThumbnail(shotId, shot, this.state.initialGeneration?.previewShotId),
+				runSandboxRead: (operation) => this.runSandboxRead(operation, buildAbortSignal),
+				validateBlockContracts: (sandbox) =>
+					validateLiveBlockContracts(cms, sandbox, buildAbortSignal),
+				typecheckCache: {
+					lastPassed: () => this.readSecret("typecheckedSource"),
+					recordPassed: (fingerprint) => this.writeSecret("typecheckedSource", fingerprint),
+				},
+			},
+			{
+				convergence,
+				abortSignal: buildAbortSignal,
+				unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
+				imageSources,
+				apiToken: this.getApiToken(),
+				cmsBaseUrl: this.state.previewUrl,
+				previewImagesEnabled: true,
+				maxPreviewImages: 3,
+			},
+		);
+		const cmsTools = await createCmsTools({
+			cms,
+			convergence,
+			metrics,
+			abortSignal: buildAbortSignal,
+			sync: {
+				refreshPreview: () =>
+					timeSync(metrics, "previewRefresh", () => this.refreshAndReloadPreview()),
+				checkpoint: async () => {
+					await timeSync(metrics, "backup", () => this.checkpointSite());
+				},
+			},
+			runSandboxRead: (operation, signal) => this.runSandboxRead(operation, signal),
+			statusLine: () => this.statusLine(),
+			createEntryBodyModel: () => this.createTurnModel(metrics, "entry-body"),
+			loader: this.env.LOADER,
+			scriptsEnabled: this.env.ENABLE_CMS_SCRIPTS === "true",
+			unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
+			imageSources,
+			apiToken: this.getApiToken(),
+			cmsBaseUrl: this.state.previewUrl,
+			availableToolNames: Object.keys(sandboxTools),
+			log: (text) => this.sendConsole(text),
+		});
+		const tools = { ...sandboxTools, ...cmsTools };
+		const initialScaffoldContext = tracksInitialBuild
+			? await this.loadInitialScaffoldContext()
+			: undefined;
+		const templateGuidance =
+			initialScaffoldContext?.templateGuidance ?? (await this.loadTemplateGuidance());
+		const instructions = buildBuildPrompt({
+			templateGuidance,
+			initialScaffoldContext,
+			editMode: !tracksInitialBuild,
+			cmsScripts: CMS_SCRIPT_TOOL in tools,
+		});
+		return {
+			tools,
+			instructions:
+				instructions +
+				(tracksInitialBuild
+					? "\nFor a complex content model, ask plan_site_schema for a proposal alongside independent reads. Use review_site_preview for a second opinion on a rendered draft before validation. Both specialists are read-only. Verify their findings and make the edits yourself."
+					: ""),
+		};
 	}
 }
 
-// Mark `getCloneInfo` client-callable. The `@callable` decorator is the
-// idiomatic way, but this build leaves decorator syntax untranspiled and
-// workerd rejects it, so apply the decorator function manually -- it just
-// records the method in the SDK's callable-metadata WeakMap, keyed on the
-// prototype function, which is exactly what `agent.call()` dispatch checks.
-callable({
-	description: "Mint a read token and return a git clone command for this session's source.",
-})(BuilderAgent.prototype.getCloneInfo, {
-	kind: "method",
-	name: "getCloneInfo",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
+// workerd does not accept the decorator syntax emitted by this build.
+const clientMethods = {
+	getCloneInfo: "Mint a read token and return a git clone command for this session's source.",
+	getRecentConsole: "Return recent console output so a reloaded client can catch up.",
+	getClientRecoveryState: "Return durable chat state after a client action loses its response.",
+	getPreviewThumbnail:
+		"Return a bounded screenshot thumbnail captured during this project's build.",
+	resumePreview: "Wake and restore the saved preview when an existing project is opened.",
+	keepSandboxAwake:
+		"Keep the site's container from its idle stop while the owner uses the builder.",
+	setPreviewPath: "Record the preview route the builder is showing so edits refresh it.",
+	refreshPreviewRoute: "Re-render one preview route before the builder reloads it.",
+	getPreviewRouteSnapshot: "Report whether a preview route's snapshot reflects the latest change.",
+	stopGeneration: "Stop the active generation and wait for accepted mutations to settle.",
+	stopInitialGeneration:
+		"Stop the unfinished first site generation until the user sends another message.",
+	retrySessionSave: "Retry the latest session checkpoint after a terminal save failure.",
+	acknowledgeInterruptedChange:
+		"Resume editing after the owner has reviewed an interrupted change.",
+} satisfies Partial<Record<keyof BuilderAgent, string>>;
 
-callable({
-	description: "Return recent console output so a reloaded client can catch up.",
-})(BuilderAgent.prototype.getRecentConsole, {
-	kind: "method",
-	name: "getRecentConsole",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Return durable chat state after a client action loses its response.",
-})(BuilderAgent.prototype.getClientRecoveryState, {
-	kind: "method",
-	name: "getClientRecoveryState",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Return a bounded screenshot thumbnail captured during this project's build.",
-})(BuilderAgent.prototype.getPreviewThumbnail, {
-	kind: "method",
-	name: "getPreviewThumbnail",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Wake and restore the saved preview when an existing project is opened.",
-})(BuilderAgent.prototype.resumePreview, {
-	kind: "method",
-	name: "resumePreview",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Keep the site's container from its idle stop while the owner uses the builder.",
-})(BuilderAgent.prototype.keepSandboxAwake, {
-	kind: "method",
-	name: "keepSandboxAwake",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Record the preview route the builder is showing so edits refresh it.",
-})(BuilderAgent.prototype.setPreviewPath, {
-	kind: "method",
-	name: "setPreviewPath",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Re-render one preview route before the builder reloads it.",
-})(BuilderAgent.prototype.refreshPreviewRoute, {
-	kind: "method",
-	name: "refreshPreviewRoute",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Report whether a preview route's snapshot reflects the latest change.",
-})(BuilderAgent.prototype.getPreviewRouteSnapshot, {
-	kind: "method",
-	name: "getPreviewRouteSnapshot",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Stop the active generation and wait for accepted mutations to settle.",
-})(BuilderAgent.prototype.stopGeneration, {
-	kind: "method",
-	name: "stopGeneration",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Stop the unfinished first site generation until the user sends another message.",
-})(BuilderAgent.prototype.stopInitialGeneration, {
-	kind: "method",
-	name: "stopInitialGeneration",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
-
-callable({
-	description: "Retry the latest session checkpoint after a terminal save failure.",
-})(BuilderAgent.prototype.retrySessionSave, {
-	kind: "method",
-	name: "retrySessionSave",
-	static: false,
-	private: false,
-} as ClassMethodDecoratorContext);
+for (const name of Object.keys(clientMethods) as Array<keyof typeof clientMethods>) {
+	callable({ description: clientMethods[name] })<BuilderAgent, never[], Promise<unknown>>(
+		BuilderAgent.prototype[name],
+		{
+			kind: "method",
+			name,
+			static: false,
+			private: false,
+		} as ClassMethodDecoratorContext,
+	);
+}

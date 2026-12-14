@@ -98,7 +98,7 @@ function stockPhoto(url: string | URL): string | undefined {
 
 interface MessageLike {
 	role: string;
-	parts?: readonly { type: string; text?: string; output?: unknown }[];
+	parts?: readonly { type: string; toolName?: string; text?: string; output?: unknown }[];
 }
 
 /** Photos returned by `search_unsplash`, as its result lists them. */
@@ -116,7 +116,10 @@ export function imageSourcesFrom(messages: readonly MessageLike[]): ImageSources
 		for (const part of message.parts ?? []) {
 			if (message.role === "user" && part.type === "text" && typeof part.text === "string") {
 				userTexts.push(part.text);
-			} else if (part.type === "tool-search_unsplash") {
+			} else if (
+				part.type === "tool-search_unsplash" ||
+				(part.type === "dynamic-tool" && part.toolName === "search_unsplash")
+			) {
 				searched.push(...searchedPhotoUrls(part.output));
 			}
 		}

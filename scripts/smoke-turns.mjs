@@ -172,14 +172,7 @@ export function storyMovedBetweenSections(storyLinksByPath, storyMove) {
 	return storyLinksByPath?.[storyMove.from] === false && storyLinksByPath?.[storyMove.to] === true;
 }
 
-/**
- * ai-chat saves a turn's reply after its metrics are recorded. A chat request
- * stores its messages before waiting for the turn lock, so a follow-up sent
- * earlier would be stored ahead of the reply and its turn skipped. Send it
- * only once the history has grown past `countBefore` (taken when the build
- * started) and ends with that reply. (A server restart mid-turn closes the
- * socket and fails the run, so a recovered partial reply never gets here.)
- */
+/** Wait until saved history includes the assistant reply that ended the measured turn. */
 export function replyPersisted(messages, countBefore) {
 	return messages.length > countBefore && messages.at(-1)?.role === "assistant";
 }

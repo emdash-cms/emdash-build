@@ -109,6 +109,7 @@ export function publishStagingCommand(
 
 /** Snapshot git metadata, beside the staging copy so it survives each rebuild of it. */
 export const SNAPSHOT_GIT_DIR = "/tmp/emdash-build-session-git";
+export const SNAPSHOT_PATH = "/tmp/emdash-build-session-snapshot";
 
 /**
  * Checkpoints chained before the history starts again from a root commit.

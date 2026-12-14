@@ -1,3 +1,4 @@
+import { sendTurn } from "./builder-turn.js";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent } from "../src/worker/agent.js";
@@ -43,7 +44,6 @@ interface DeployHarness {
 	finishOwnerActivity: (id: string) => void;
 	liveOwnerWork: Set<string>;
 	deploySite(): Promise<DeployResult>;
-	runChatTurn(onFinish: () => Promise<void>, options?: unknown): Promise<Response>;
 }
 
 function emptyLogStream(): ReadableStream<Uint8Array> {
@@ -220,13 +220,15 @@ describe("temporary-account deploy", () => {
 	});
 
 	it("holds chat turns until a deploy finishes", async () => {
-		await withDeployHarness(async (harness) => {
-			harness.registerProjectForCurrentOwner = async () => undefined;
+		await withDeployHarness(async (harness, instance) => {
+			await instance.initializeOwnership("guest");
 			harness.beginOwnerActivity("deploy:run", "deploy");
-
-			const response = await harness.runChatTurn(async () => {}, {});
-
-			expect(await response.text()).toContain("A deploy is in progress.");
+			const response = await sendTurn(instance, "guest", {
+				id: "message",
+				role: "user",
+				parts: [{ type: "text", text: "Edit the title" }],
+			});
+			expect(response.error).toContain("Wait for the current site activity");
 			harness.finishOwnerActivity("deploy:run");
 		});
 	});

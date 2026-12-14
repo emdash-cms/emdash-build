@@ -1,6 +1,5 @@
 import { env, evictDurableObject, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { formatQuestionnaireResponse } from "../src/shared/questionnaire.js";
 import type { BuilderAgent } from "../src/worker/agent.js";
 import type { ProjectCatalog } from "../src/worker/project-catalog.js";
 
@@ -106,9 +105,11 @@ describe("builder state", () => {
 		const recovered = await runInDurableObject(agent, async (instance) => {
 			// Calls start the agent first, which loads the saved transcript.
 			await instance.lifecycle.start();
-			await instance.persistMessages([
-				{ id: "message-1", role: "user", parts: [{ type: "text", text: "Keep this" }] },
-			]);
+			await instance["appendMessage"]({
+				id: "message-1",
+				role: "user",
+				parts: [{ type: "text", text: "Keep this" }],
+			});
 			instance.setState({
 				...instance.state,
 				initialGeneration: { id: "message-1", status: "stopping" },
@@ -180,64 +181,12 @@ describe("builder state", () => {
 		});
 	});
 
-	it("records a turn that only the chat response ended, once and redacted", async () => {
-		const agent = testEnv.BuilderAgent.getByName("22222222-2222-4222-8222-000000000006");
-		const result = await runInDurableObject(agent, async (instance) => {
-			const internals = instance as unknown as {
-				startTurnMetrics(
-					requestId: string,
-					init: { kind: "follow-up"; resumed: boolean; stepCap: number },
-				): { noteError(error: unknown): void };
-				onChatResponse(result: {
-					requestId: string;
-					status: "completed" | "error" | "aborted";
-					continuation: boolean;
-					message: { id: string; role: "assistant"; parts: [] };
-				}): Promise<void>;
-			};
-			const metrics = internals.startTurnMetrics("request-1", {
-				kind: "follow-up",
-				resumed: false,
-				stepCap: 256,
-			});
-			metrics.noteError(new Error("push failed for art_v1_0123abcd?expires=99"));
-			const response = {
-				requestId: "request-1",
-				status: "completed" as const,
-				continuation: false,
-				message: { id: "reply-1", role: "assistant" as const, parts: [] as [] },
-			};
-			await internals.onChatResponse(response);
-			const first = instance.state.lastTurnMetrics;
-			// A second response for the same request records nothing new.
-			instance.setState({ ...instance.state, lastTurnMetrics: undefined });
-			await internals.onChatResponse(response);
-			return { first, second: instance.state.lastTurnMetrics };
-		});
-
-		expect(result.first).toMatchObject({
-			turnId: "request-1",
-			kind: "follow-up",
-			outcome: "error",
-		});
-		// Redacted with the shared Artifacts helper, whatever its placeholder.
-		expect(result.first?.error).toMatch(/^push failed for art_\S*\*\*\*$/);
-		expect(result.first?.error).not.toContain("0123abcd");
-		expect(result.second).toBeUndefined();
-	});
-
 	it("broadcasts whether a chat turn is running, independent of the status line", async () => {
 		const agent = testEnv.BuilderAgent.getByName("22222222-2222-4222-8222-000000000007");
 		const result = await runInDurableObject(agent, async (instance) => {
 			const internals = instance as unknown as {
 				beginOwnerActivity(id: string, kind: string): void;
 				finishOwnerActivity(id: string): void;
-				onChatResponse(result: {
-					requestId: string;
-					status: "completed" | "error" | "aborted";
-					continuation: boolean;
-					message: { id: string; role: "assistant"; parts: [] };
-				}): Promise<void>;
 				stateWrittenHere: boolean;
 			};
 			const seen: Array<boolean | undefined> = [];
@@ -247,12 +196,7 @@ describe("builder state", () => {
 			seen.push(instance.state.turnActive);
 			internals.finishOwnerActivity("resume-preview:1");
 			seen.push(instance.state.turnActive);
-			await internals.onChatResponse({
-				requestId: "request-1",
-				status: "aborted",
-				continuation: false,
-				message: { id: "reply-1", role: "assistant", parts: [] },
-			});
+			internals.finishOwnerActivity("chat:request-1");
 			seen.push(instance.state.turnActive);
 
 			// A flag left by an evicted instance describes a turn that no longer runs.
@@ -374,9 +318,11 @@ describe("builder state", () => {
 		await agent.initializeOwnership(guestKey);
 		const before = Date.now();
 		const summary = await runInDurableObject(agent, async (instance) => {
-			await instance.persistMessages([
-				{ id: "brief", role: "user", parts: [{ type: "text", text: "A journal" }] },
-			]);
+			await instance["appendMessage"]({
+				id: "brief",
+				role: "user",
+				parts: [{ type: "text", text: "A journal" }],
+			});
 			return instance.getClaimableProjectSummary(guestKey);
 		});
 		expect(summary?.createdAt).toBeGreaterThanOrEqual(before);
@@ -590,72 +536,5 @@ describe("builder state", () => {
 		});
 
 		expect(seen).toEqual(["Drafting (0/3)...", "", ""]);
-	});
-
-	it("releases the chat turn for a setup answer and for a turn that throws", async () => {
-		const guestKey = "turn-release-guest";
-		const agent = testEnv.BuilderAgent.getByName("22222222-2222-4222-8222-000000000009");
-		await agent.initializeOwnership(guestKey);
-		const result = await runInDurableObject(agent, async (instance) => {
-			const internals = instance as unknown as {
-				provisionPromise: Promise<{ ready: boolean }> | null;
-				ensureInitialGeneration(): unknown;
-			};
-			internals.provisionPromise = new Promise(() => {});
-			const question = { question: "Which tone?", options: ["Editorial", "Playful"] };
-			const answers = [{ question: question.question, selected: ["Editorial"], custom: "" }];
-			instance.messages = [
-				{ id: "brief", role: "user", parts: [{ type: "text", text: "Build a journal" }] },
-				{
-					id: "questions",
-					role: "assistant",
-					parts: [
-						{
-							type: "tool-ask_questions",
-							toolCallId: "ask-1",
-							state: "output-available",
-							input: { questions: [question] },
-							output: { ok: true },
-						},
-					],
-				},
-				{
-					id: "answer",
-					role: "user",
-					metadata: { questionnaire: { toolCallId: "ask-1", answers } },
-					parts: [{ type: "text", text: formatQuestionnaireResponse(answers) }],
-				},
-			];
-			const answered = await instance.onChatMessage(async () => {}, { requestId: "answer-turn" });
-			const afterAnswer = instance.state.turnActive;
-
-			internals.ensureInitialGeneration = () => {
-				throw new Error("storage failed");
-			};
-			const thrown = await instance
-				.onChatMessage(async () => {}, { requestId: "throwing-turn" })
-				.then(
-					() => "resolved",
-					(error: Error) => error.message,
-				);
-			const activity = instance.sql<{ id: string }>`SELECT id FROM owner_activity`.map(
-				(row) => row.id,
-			);
-			return {
-				body: answered.body,
-				afterAnswer,
-				thrown,
-				afterThrow: instance.state.turnActive,
-				activity,
-			};
-		});
-
-		expect(result).toEqual({
-			body: null,
-			afterAnswer: false,
-			thrown: "storage failed",
-			afterThrow: false,
-			activity: [],
-		});
 	});
 });

@@ -1,12 +1,9 @@
 import { tool, type Tool } from "ai";
 import { z } from "zod";
 import {
-	findQuestionnaireResponse,
-	findPendingQuestionnaire,
 	MAX_DETAIL_LENGTH,
 	MAX_OPTION_LENGTH,
 	MAX_QUESTION_LENGTH,
-	type QuestionnaireMessageLike,
 } from "../shared/questionnaire.js";
 
 const DESCRIPTION = [
@@ -18,8 +15,6 @@ const DESCRIPTION = [
 	"",
 	"Include every question you need, then end the turn and wait. The site environment continues provisioning in parallel.",
 ].join("\n");
-
-export const FIRST_INTERVIEW_TOOL_CHOICE = "auto" as const;
 
 const optionSchema = z.object({
 	label: z
@@ -85,18 +80,4 @@ export function createAskQuestionsTool(): Tool {
 		}),
 		execute: async ({ questions }) => ({ ok: true, questions }),
 	});
-}
-
-export function shouldGateInitialBuild(
-	messages: readonly QuestionnaireMessageLike[],
-	isUserTurn: boolean,
-): boolean {
-	return !isUserTurn && findPendingQuestionnaire(messages) !== undefined;
-}
-
-export function shouldRecordBuildEligibility(
-	messages: readonly QuestionnaireMessageLike[],
-	isUserTurn: boolean,
-): boolean {
-	return isUserTurn && findQuestionnaireResponse(messages) !== undefined;
 }

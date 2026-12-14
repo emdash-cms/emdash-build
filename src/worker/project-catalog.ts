@@ -21,6 +21,8 @@ interface CatalogMetaRow extends Record<string, string | null> {
 	claim_status: "active" | "complete";
 }
 
+const CHAT_RESERVATION_CHECK_MS = 60_000;
+
 /** One catalogue object per guest/account principal; never on the public-site request path. */
 export class ProjectCatalog extends DurableObject<Env> {
 	constructor(ctx: DurableObjectState, env: Env) {
@@ -33,13 +35,23 @@ export class ProjectCatalog extends DurableObject<Env> {
 			[
 				"CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL, created_at INTEGER);",
 				"CREATE INDEX IF NOT EXISTS projects_updated_at ON projects(updated_at DESC);",
-				"CREATE TABLE IF NOT EXISTS pending_project_turns (project_id TEXT PRIMARY KEY);",
+				"CREATE TABLE IF NOT EXISTS pending_project_turns (project_id TEXT PRIMARY KEY, reserved_at INTEGER NOT NULL);",
 				"CREATE TABLE IF NOT EXISTS deleting_projects (project_id TEXT PRIMARY KEY);",
 				"CREATE TABLE IF NOT EXISTS catalog_meta (id INTEGER PRIMARY KEY CHECK (id = 1), owner_key TEXT NOT NULL, claim_account_key TEXT, claim_status TEXT NOT NULL DEFAULT 'active' CHECK (claim_status IN ('active', 'complete')));",
 				"CREATE TABLE IF NOT EXISTS account_session_revocations (session_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);",
 				"CREATE TABLE IF NOT EXISTS account_session_revocation_deliveries (session_hash TEXT NOT NULL, project_id TEXT NOT NULL, expires_at INTEGER NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, attempted_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_hash, project_id));",
 			].join("\n"),
 		);
+		if (
+			!this.ctx.storage.sql
+				.exec<{ name: string }>("PRAGMA table_info(pending_project_turns)")
+				.toArray()
+				.some(({ name }) => name === "reserved_at")
+		) {
+			this.ctx.storage.sql.exec(
+				"ALTER TABLE pending_project_turns ADD COLUMN reserved_at INTEGER NOT NULL DEFAULT 0",
+			);
+		}
 		// Catalogues from before creation times were recorded keep today's order:
 		// each site's last update becomes its creation time, once.
 		const columns = this.ctx.storage.sql
@@ -468,10 +480,37 @@ export class ProjectCatalog extends DurableObject<Env> {
 			.toArray()[0];
 		if (meta.claim_account_key && !exists) return false;
 		this.ctx.storage.sql.exec(
-			"INSERT OR IGNORE INTO pending_project_turns (project_id) VALUES (?)",
+			"INSERT OR REPLACE INTO pending_project_turns (project_id, reserved_at) VALUES (?, ?)",
 			projectId,
+			Date.now(),
 		);
 		return true;
+	}
+
+	async endProjectTurn(expectedOwnerKey: string, projectId: string): Promise<void> {
+		if (!this.ensureOwner(expectedOwnerKey)) return;
+		this.ctx.storage.sql.exec("DELETE FROM pending_project_turns WHERE project_id = ?", projectId);
+	}
+
+	private async clearStaleProjectTurns(ownerKey: string): Promise<void> {
+		const reservations = this.ctx.storage.sql
+			.exec<{ project_id: string; reserved_at: number }>(
+				"SELECT project_id, reserved_at FROM pending_project_turns WHERE reserved_at <= ? LIMIT 16",
+				Date.now() - CHAT_RESERVATION_CHECK_MS,
+			)
+			.toArray();
+		await Promise.all(
+			reservations.map(async ({ project_id, reserved_at }) => {
+				const agent = this.env.BuilderAgent.getByName(project_id);
+				if (await agent.canReleaseProjectTurn(ownerKey).catch(() => false)) {
+					this.ctx.storage.sql.exec(
+						"DELETE FROM pending_project_turns WHERE project_id = ? AND reserved_at = ?",
+						project_id,
+						reserved_at,
+					);
+				}
+			}),
+		);
 	}
 
 	async beginClaim(
@@ -480,6 +519,8 @@ export class ProjectCatalog extends DurableObject<Env> {
 		maxProjects: number,
 	): Promise<BeginClaimResult> {
 		if (!accountOwnerKey.startsWith("account:")) return { status: "conflict" };
+		if (!this.ensureOwner(expectedGuestKey)) return { status: "conflict" };
+		await this.clearStaleProjectTurns(expectedGuestKey);
 		const meta = this.ensureOwner(expectedGuestKey);
 		if (!meta) return { status: "conflict" };
 		if (

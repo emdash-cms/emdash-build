@@ -109,4 +109,27 @@ describe("image sources", () => {
 		expect(sources.allows("https://images.unsplash.com/photo-guessed")).toBe(false);
 		expect(sources.allows("https://images.unsplash.com/photo-written")).toBe(false);
 	});
+
+	it("accepts photos from an earlier search the builder saved as a dynamic tool part", () => {
+		const sources = imageSourcesFrom([
+			{
+				role: "assistant",
+				parts: [
+					{
+						type: "dynamic-tool",
+						toolName: "search_unsplash",
+						output: { photos: [{ url: "https://images.unsplash.com/photo-saved?w=1200" }] },
+					},
+					{
+						type: "dynamic-tool",
+						toolName: "read_file",
+						output: { photos: [{ url: "https://images.unsplash.com/photo-other" }] },
+					},
+				],
+			},
+		]);
+
+		expect(sources.allows("https://images.unsplash.com/photo-saved?w=2000")).toBe(true);
+		expect(sources.allows("https://images.unsplash.com/photo-other")).toBe(false);
+	});
 });

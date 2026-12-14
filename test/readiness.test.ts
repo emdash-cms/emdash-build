@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-	classifyBuildTurn,
-	capturedPreviewShotId,
 	recordBuilderMilestone,
 	recordPersonalizationMilestone,
 	summarizeInitialBuildBenchmark,
@@ -9,68 +7,6 @@ import {
 } from "../src/worker/readiness.js";
 
 describe("builder readiness", () => {
-	it("selects the actual screenshot at the accepted revision, even when final preview is cached", () => {
-		const oldShot = "00000000-0000-4000-8000-000000000001";
-		const acceptedShot = "00000000-0000-4000-8000-000000000002";
-		const steps = [
-			{
-				toolResults: [
-					{ toolName: "view_preview", output: { success: true, shotId: oldShot, revision: 1 } },
-				],
-			},
-			{
-				toolResults: [
-					{
-						toolName: "view_preview",
-						output: { success: true, shotId: acceptedShot, revision: 2 },
-					},
-				],
-			},
-			{ toolResults: [{ toolName: "validate_site", output: { success: true } }] },
-			{
-				toolResults: [
-					{ toolName: "view_preview", output: { success: true, cached: true, revision: 2 } },
-				],
-			},
-		];
-		expect(capturedPreviewShotId(steps, 2)).toBe(acceptedShot);
-		expect(capturedPreviewShotId(steps, 3)).toBeUndefined();
-	});
-
-	it("ignores cached, skipped, failed and malformed preview outputs", () => {
-		const steps = [
-			{
-				toolResults: [
-					{
-						toolName: "view_preview",
-						output: { success: true, cached: true, revision: 1, shotId: "cached" },
-					},
-				],
-			},
-			{
-				toolResults: [
-					{
-						toolName: "view_preview",
-						output: { success: true, skipped: true, revision: 1, shotId: "skipped" },
-					},
-				],
-			},
-			{
-				toolResults: [
-					{ toolName: "view_preview", output: { success: false, revision: 1, shotId: "failed" } },
-				],
-			},
-			{
-				toolResults: [
-					{
-						toolName: "view_preview",
-						output: { success: true, revision: 1, shotId: "not-a-uuid" },
-					},
-				],
-			},
-		];
-		expect(capturedPreviewShotId(steps, 1)).toBeUndefined();
-	});
 	it("records granular flags and elapsed time from container start", () => {
 		const started = recordBuilderMilestone({}, "containerStarting", 1_000);
 		expect(started).toEqual({
@@ -311,38 +247,5 @@ describe("builder readiness", () => {
 			expect(summarize(true).qualityValid, toolName).toBe(false);
 			expect(summarize(false).qualityValid, toolName).toBe(true);
 		}
-	});
-});
-
-describe("initial build turn", () => {
-	it("owns the whole first build when it starts it", () => {
-		expect(classifyBuildTurn({}, false)).toEqual({ startsInitialBuild: true, initialBuild: true });
-	});
-
-	it("keeps tracking the first build when recovery resumes it", () => {
-		expect(classifyBuildTurn({ buildStarted: true, initialBuildInFlight: true }, true)).toEqual({
-			startsInitialBuild: false,
-			initialBuild: true,
-		});
-	});
-
-	it("keeps an incomplete first build eligible for an explicit retry", () => {
-		expect(classifyBuildTurn({ buildStarted: true, initialBuildInFlight: false }, false)).toEqual({
-			startsInitialBuild: false,
-			initialBuild: true,
-		});
-	});
-
-	it("treats a new user turn after the completed first build as a follow-up", () => {
-		expect(
-			classifyBuildTurn({ buildStarted: true, initialBuildInFlight: true, complete: true }, false),
-		).toEqual({
-			startsInitialBuild: false,
-			initialBuild: false,
-		});
-		expect(classifyBuildTurn({ buildStarted: true, complete: true }, true)).toEqual({
-			startsInitialBuild: false,
-			initialBuild: false,
-		});
 	});
 });

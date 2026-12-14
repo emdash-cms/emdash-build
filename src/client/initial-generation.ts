@@ -1,4 +1,4 @@
-import type { useAgentChat } from "@cloudflare/ai-chat/react";
+import type { UIMessage } from "ai";
 import type { InitialGeneration } from "../shared/initial-generation.js";
 import {
 	isAskQuestionsToolPart,
@@ -6,7 +6,7 @@ import {
 	type QuestionnaireSubmission,
 } from "../shared/questionnaire.js";
 
-type ChatMessage = ReturnType<typeof useAgentChat>["messages"][number];
+type ChatMessage = UIMessage;
 type MessagePart = ChatMessage["parts"][number];
 
 export interface InitialGenerationView {

@@ -12,7 +12,7 @@ import { Stop } from "@phosphor-icons/react/Stop";
 import { WarningCircle } from "@phosphor-icons/react/WarningCircle";
 import { X } from "@phosphor-icons/react/X";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { useAgentChat } from "@cloudflare/ai-chat/react";
+import type { BuilderChat as Chat } from "../use-builder-chat.js";
 import { getReasoningDurationMs } from "../../shared/reasoning.js";
 import type { InitialGeneration } from "../../shared/initial-generation.js";
 import type { QuestionnaireSubmission } from "../../shared/questionnaire.js";
@@ -26,8 +26,6 @@ import { Markdown } from "./Markdown.js";
 import { ReasoningBlock } from "./ReasoningBlock.js";
 import { ShimmerText } from "./ShimmerText.js";
 import { getUploadImages, thumbUrl, ToolCard, type ToolCorrectionState } from "./ToolCard.js";
-
-type Chat = ReturnType<typeof useAgentChat>;
 
 /** How long nothing may visibly move before the timeline says work continues. */
 const IDLE_ROW_DELAY_MS = 300;
@@ -176,12 +174,19 @@ function activityToolName(part: MessagePart): string {
 
 function ToolMarker({ part }: { part: MessagePart }) {
 	const name = activityToolName(part);
-	const Icon = ["search_unsplash", "upload_media", "view_preview", "media_list"].includes(name)
+	const Icon = [
+		"search_unsplash",
+		"upload_media",
+		"view_preview",
+		"review_site_preview",
+		"media_list",
+	].includes(name)
 		? ImageSquare
 		: /^(content_|schema_|settings_|menu_|taxonomy_|byline_)/.test(name) ||
 			  [
 					"create_entries_batch",
 					"apply_schema_plan",
+					"plan_site_schema",
 					"update_blocks_field",
 					"search",
 					"run_cms_script",

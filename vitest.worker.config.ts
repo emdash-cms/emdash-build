@@ -23,6 +23,9 @@ export default defineConfig({
 				workerLoaders: { LOADER: {} },
 				bindings: {
 					TEST_MIGRATIONS: migrations,
+					AI_GATEWAY_ACCOUNT_ID: "fixture",
+					AI_GATEWAY_TOKEN: "fixture",
+					AI_GATEWAY_ID: "test-gateway",
 					ENABLE_CMS_SCRIPTS: "true",
 					SITES_HOSTNAME: "sites.test",
 					BRANDED_SITES_HOSTNAME: "em-da.sh",
@@ -40,5 +43,7 @@ export default defineConfig({
 	],
 	test: {
 		include: ["test/**/*.worker.test.ts"],
+		// The Workers pool sends warm module snapshots over WebSocket, which caps messages at 32 MiB.
+		fsModuleCache: false,
 	},
 });

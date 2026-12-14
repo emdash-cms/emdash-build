@@ -130,12 +130,16 @@ describe("session backup after a stalled upload", () => {
 			expect(ensureArtifactsRepo).toHaveBeenCalledTimes(2);
 
 			// A token of unknown lifetime, such as the one a new repository comes with, is not kept.
+			exec
+				.mockResolvedValueOnce({ success: true })
+				.mockResolvedValueOnce({ success: true })
+				.mockResolvedValueOnce({ success: false, exitCode: 128, stderr: "403", stdout: "" });
+			await harness.backupSite();
 			ensureArtifactsRepo.mockImplementation(async () => ({
 				remote: "https://artifacts.example/git/site.git",
 				token: "first-token",
 				ttlSeconds: undefined as unknown as number,
 			}));
-			Reflect.set(instance, "artifactsWriteAccess", undefined);
 			await harness.backupSite();
 			await harness.backupSite();
 			expect(ensureArtifactsRepo).toHaveBeenCalledTimes(4);

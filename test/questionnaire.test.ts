@@ -12,10 +12,7 @@ import {
 	type ClarifyingQuestion,
 	type QuestionnaireMessageLike,
 } from "../src/shared/questionnaire.js";
-import {
-	createAskQuestionsTool,
-	FIRST_INTERVIEW_TOOL_CHOICE,
-} from "../src/worker/questionnaire.js";
+import { createAskQuestionsTool } from "../src/worker/questionnaire.js";
 
 const questions: ClarifyingQuestion[] = [
 	{
@@ -56,10 +53,6 @@ function questionnaireMessage(
 }
 
 describe("questionnaire parsing", () => {
-	it("lets a complete first-turn brief skip the questionnaire tool", () => {
-		expect(FIRST_INTERVIEW_TOOL_CHOICE).toBe("auto");
-	});
-
 	it("exposes a no-op interview tool that echoes bounded question input", async () => {
 		const questionTool = createAskQuestionsTool() as unknown as {
 			inputSchema: { safeParse: (input: unknown) => { success: boolean } };
