@@ -122,6 +122,14 @@ pnpm dev:ui
 | `pnpm build:provider` | Build with `wrangler.provider.jsonc`                      |
 | `pnpm format`         | Format the repository with oxfmt                          |
 
+## Deployment
+
+Pull requests run `pnpm check`, the formatting check, both test suites and `pnpm build`, check that `worker-configuration.d.ts` matches `wrangler types`, and run `wrangler deploy --dry-run`, which also builds the Sandbox image. No credentials are involved.
+
+[Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) deploys `build.emdashcms.com` on every push to `main`, Sandbox image included. Its settings live in the Cloudflare dashboard under the `emdash-build` Worker's **Settings → Builds**: production branch `main`, build command `pnpm build`, deploy command `npx wrangler deploy`. A push deploys even if this repository's checks failed, so merge only green pull requests. D1 migrations are not applied by the build. Apply a new one with `pnpm exec wrangler d1 migrations apply AUTH_DB --remote` before merging code that needs it.
+
+`pnpm run deploy` deploys by hand. It ships the working tree as it is, uncommitted changes and any certificates in `.dev-ca` included. `wrangler rollback` returns to an earlier Worker version, but a release that migrated Durable Object or D1 storage can't safely go back to code from before that migration, and the next push to `main` deploys again.
+
 ## Self-hosting and security
 
 Read the [self-hosting guide](./docs/SELF-HOSTING.md) before deploying. Generate and inspect a provider-specific Wrangler configuration for the target Cloudflare account.
