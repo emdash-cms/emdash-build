@@ -1295,6 +1295,16 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				connection.close(CLOSE_NOT_FOUND, "Session ended");
 			}
 		}
+		// Inputs are durable and resume after eviction, so closing sockets is not enough.
+		const cancelled = this.inbox.cancelSession(sessionHash);
+		if (cancelled.length) {
+			const current = this.inbox.next();
+			if (current && cancelled.includes(current.id)) {
+				this.controller?.abort();
+				if (current.step.kind === "running") await this.builder.pi.abort().catch(() => undefined);
+			}
+			this.startQueue();
+		}
 	}
 
 	/**
@@ -4120,7 +4130,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			? readQuestionnaireSubmission([...this.messages, request.message], this.messages.length)
 			: undefined;
 		try {
-			if (!this.inbox.accept(request, payload, hash, answers?.toolCallId)) {
+			const sender = auth.kind === "account" ? auth.sessionHash : undefined;
+			if (!this.inbox.accept(request, payload, hash, answers?.toolCallId, sender)) {
 				// A Stop or failure can end an accepted input before it is saved; retrying the
 				// same ID would otherwise be acknowledged without ever running.
 				if (

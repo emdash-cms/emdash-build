@@ -12,6 +12,7 @@ import {
 	formatQuestionnaireResponse,
 	findPendingQuestionnaire,
 } from "../src/shared/questionnaire.js";
+import { encodeBuilderChatRequest } from "../src/shared/builder-chat.js";
 import { sendTurn, settled } from "./builder-turn.js";
 
 const testEnv = env as typeof env & {
@@ -745,6 +746,66 @@ describe("Pi builder on workerd", () => {
 			await settled(agent);
 			const polls = exec.mock.calls.filter(([command]) => String(command).includes("poll-marker"));
 			expect(polls).toHaveLength(2);
+		});
+	});
+
+	it("cancels a revoked account session's running and queued inputs, and keeps another session's", async () => {
+		let began!: () => void;
+		const running = new Promise<void>((resolve) => (began = resolve));
+		let aborted = false;
+		gateway(
+			(signal) =>
+				new Promise((_resolve, reject) => {
+					began();
+					signal.addEventListener(
+						"abort",
+						() => {
+							aborted = true;
+							reject(signal.reason);
+						},
+						{ once: true },
+					);
+				}),
+			"Done.",
+		);
+		const account = "account:owner";
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(account);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			Object.assign(agent, { agentAuthStatus: async () => "live" });
+			const send = async (sessionHash: string, id: string) => {
+				const sent: string[] = [];
+				await agent.onMessage(
+					{
+						id: sessionHash,
+						state: {
+							emdashAuth: {
+								kind: "account",
+								ownerKey: account,
+								sessionHash,
+								expiresAt: Date.now() + 3_600_000,
+							},
+						},
+						send: (frame: string) => sent.push(frame),
+						close: () => {},
+					} as unknown as Parameters<BuilderAgent["onMessage"]>[0],
+					encodeBuilderChatRequest({ ...brief, id }, "localhost:5173"),
+				);
+				return sent.map((raw) => JSON.parse(raw)).find((f) => f.type === "builder_chat_ack");
+			};
+			expect((await send("stolen", "first"))?.error).toBeUndefined();
+			await running;
+			expect((await send("stolen", "queued"))?.error).toBeUndefined();
+			expect((await send("owner", "mine"))?.error).toBeUndefined();
+			await agent.revokeSessionConnections("stolen", Date.now() + 3_600_000);
+			await settled(agent);
+			expect(aborted).toBe(true);
+			const ids = agent.messages.map(({ id }) => id);
+			expect(ids).not.toContain("queued");
+			expect(ids).toContain("mine");
+			expect((await agent.getClientRecoveryState()).pendingMessageIds).toEqual([]);
 		});
 	});
 

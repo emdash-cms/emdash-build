@@ -10,6 +10,8 @@ export type Turn = {
 	appHost?: string;
 	startedAt: number;
 	generationId?: string;
+	/** The account session that sent it; revoking that session cancels it. */
+	sessionHash?: string;
 	step:
 		| { kind: "queued" }
 		| { kind: "setup" }
@@ -33,7 +35,13 @@ export class BuilderInbox {
 		);
 	}
 
-	accept(request: BuilderChatRequest, payload: string, hash: string, question?: string): boolean {
+	accept(
+		request: BuilderChatRequest,
+		payload: string,
+		hash: string,
+		question?: string,
+		sessionHash?: string,
+	): boolean {
 		const previous = this.db
 			.exec<{ message: string; digest: string }>(
 				"SELECT message, digest FROM builder_inputs WHERE request = ? OR message = ?",
@@ -69,6 +77,7 @@ export class BuilderInbox {
 			requestId: request.id,
 			appHost: request.appHost,
 			startedAt: Date.now(),
+			...(sessionHash ? { sessionHash } : {}),
 			step: { kind: "queued" },
 		};
 		this.db.exec(
@@ -129,6 +138,19 @@ export class BuilderInbox {
 
 	stop() {
 		this.db.exec("UPDATE builder_inputs SET cancelled = 1 WHERE turn IS NOT NULL");
+	}
+
+	/** Cancel every unfinished input the session sent; returns their turn IDs. */
+	cancelSession(sessionHash: string): string[] {
+		const ids = this.db
+			.exec<{ id: string; turn: string }>(
+				"SELECT id, turn FROM builder_inputs WHERE turn IS NOT NULL",
+			)
+			.toArray()
+			.filter((row) => (JSON.parse(row.turn) as Turn).sessionHash === sessionHash)
+			.map((row) => row.id);
+		for (const id of ids) this.db.exec("UPDATE builder_inputs SET cancelled = 1 WHERE id = ?", id);
+		return ids;
 	}
 
 	cancelled(id: string): boolean {
