@@ -40,6 +40,20 @@ function reportsFailure(result: unknown): boolean {
 	);
 }
 
+/**
+ * A write that stopped before it reached the site or the CMS. Thrown only
+ * before a tool's single mutation starts, or by the CMS client for a call it
+ * never dispatched, so it cannot have changed anything. That holds only while
+ * each tool enqueues one mutation before writing and every CMS write goes
+ * through `CmsClient.call`, which reports sends to `SiteActions`.
+ */
+export class UnsentWriteError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "UnsentWriteError";
+	}
+}
+
 export function mutationKey(toolName: string, input: unknown): string {
 	return `${toolName}\0${JSON.stringify(canonicalJson(input))}`;
 }
@@ -271,7 +285,7 @@ export class BuildConvergence {
 
 	private enqueueMutation<T>(run: () => Promise<T>): Promise<T> {
 		const guardedRun = () => {
-			this.abortSignal?.throwIfAborted();
+			if (this.abortSignal?.aborted) throw new UnsentWriteError(this.abortSignal.reason);
 			return run();
 		};
 		const scheduled = this.mutationTail.then(guardedRun, guardedRun);

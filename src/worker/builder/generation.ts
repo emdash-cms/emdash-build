@@ -26,6 +26,8 @@ export interface RunScope {
 	convergence: BuildConvergence;
 	signal: AbortSignal;
 	revision(intent?: "write"): Promise<string | null>;
+	/** A change may have applied without a reply; the owner must review it first. */
+	interrupted(): boolean;
 	restoreNotice(): string | undefined;
 	observe(name: string, output: unknown): void;
 	checking(checked: boolean): void;
@@ -236,7 +238,7 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 		onYield: async (answer, api) => {
 			if (api.conversationId !== ROOT_CONVERSATION_ID) return;
 			const scope = await host.scope();
-			if (scope.phase === "interview" || host.actions.pending()) return;
+			if (scope.phase === "interview" || host.actions.pending() || scope.interrupted()) return;
 			if (scope.previewUnavailable) return;
 			const { convergence } = scope;
 			if (

@@ -4,7 +4,7 @@ import {
 	type ToolExecutionResult,
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { mutationKey, type BuildConvergence } from "../build-convergence.js";
+import { mutationKey, UnsentWriteError, type BuildConvergence } from "../build-convergence.js";
 import { MUTATING_BUILD_TOOLS } from "../readiness.js";
 import { READ_FILES_MAX_BYTES } from "../tools.js";
 import { ALLOWED_MCP_TOOLS, prepareMcpModelArgs } from "./cms/direct.js";
@@ -37,6 +37,9 @@ const READ_ONLY = new Set([
 	"menu_list",
 ]);
 
+// These report or reset live state, so a repeated call must run again.
+const REPEATABLE = new Set(["exec", "refresh_types", "restart_dev_server"]);
+
 // JSON can take six bytes per source byte, plus the surrounding file metadata.
 const SOURCE_OUTPUT_LIMITS = { maxBytes: 6 * READ_FILES_MAX_BYTES + 16 * 1024 };
 
@@ -66,6 +69,7 @@ interface ActionScope {
 	metrics: TurnMetrics;
 	convergence: BuildConvergence;
 	revision(intent?: "write"): Promise<string | null>;
+	interrupted(): boolean;
 	restoreNotice(): string | undefined;
 	observe(
 		name: string,
@@ -84,6 +88,8 @@ function failure(text: string): ToolExecutionResult {
 }
 
 export class SiteActions {
+	private sentWrites = 0;
+
 	constructor(
 		private readonly db: SqlStorage,
 		private readonly interrupt: (name: string) => void,
@@ -98,6 +104,11 @@ export class SiteActions {
 		db.exec(
 			"CREATE INDEX IF NOT EXISTS builder_effect_pending ON builder_effects(task) WHERE result IS NULL AND acknowledged=0",
 		);
+	}
+
+	/** Called as each CMS write leaves; an abort after this may have applied it. */
+	noteWriteSent() {
+		this.sentWrites++;
 	}
 
 	changed(operation: string) {
@@ -163,6 +174,8 @@ export class SiteActions {
 				if (name === "exec" && scope.convergence.hasCurrentValidation())
 					return failure("The current revision has already passed validation.");
 				const observes = name === "validate_site" || name === "view_preview";
+				if (observes && scope.interrupted())
+					return failure("A previous change needs review before the site can be checked.");
 				const stamp = observes
 					? await scope.revision()
 					: !read
@@ -181,7 +194,12 @@ export class SiteActions {
 							scope.id,
 						)
 						.toArray()[0];
-					if (latest?.input_hash === hash && latest.applied === stamp && latest.result) {
+					if (
+						!REPEATABLE.has(name) &&
+						latest?.input_hash === hash &&
+						latest.applied === stamp &&
+						latest.result
+					) {
 						const prior: ToolExecutionResult = JSON.parse(latest.result);
 						if (!prior.isError) return prior;
 					}
@@ -195,6 +213,7 @@ export class SiteActions {
 					);
 				}
 				const started = Date.now();
+				const sentBefore = this.sentWrites;
 				const toolCall = { toolName: name, toolCallId: api.callId };
 				try {
 					const output = await tool.execute(input, {
@@ -270,6 +289,17 @@ export class SiteActions {
 						durationMs: Date.now() - started,
 						success: false,
 					});
+					if (hash && error instanceof UnsentWriteError && this.sentWrites === sentBefore) {
+						const unsent = failure(`The change was not made: ${error.message}`);
+						this.db.exec(
+							"UPDATE builder_effects SET result=? WHERE task=? AND input_hash=? AND revision=?",
+							JSON.stringify(unsent),
+							api.taskId,
+							hash,
+							stamp,
+						);
+						return unsent;
+					}
 					if (hash) {
 						this.interrupt(name);
 						return failure(

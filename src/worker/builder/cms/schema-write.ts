@@ -1,3 +1,4 @@
+import { UnsentWriteError } from "../../build-convergence.js";
 import type { SiteSync } from "../../cms-script.js";
 import type { CmsCallResult, CmsClient } from "./client.js";
 
@@ -16,6 +17,8 @@ export async function runReconciledSchemaWrite(
 	try {
 		outcome = await options.call();
 	} catch (error) {
+		// Never sent, so there is nothing to reconcile or save.
+		if (error instanceof UnsentWriteError) throw error;
 		outcome = {
 			status: "thrown",
 			text: error instanceof Error ? error.message : String(error),

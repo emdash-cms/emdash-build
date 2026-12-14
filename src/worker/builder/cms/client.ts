@@ -1,3 +1,5 @@
+import { UnsentWriteError } from "../../build-convergence.js";
+
 export interface CmsTool {
 	name: string;
 	serverId: string;
@@ -43,6 +45,8 @@ interface CmsTransport {
 	log(text: string): void;
 	onUncertainWrite?(name: string): void;
 	onReconciledWrite?(name: string): void;
+	/** A write is about to leave for the CMS; from here it may apply. */
+	onWriteSent?(name: string): void;
 }
 
 export type CmsCallResult =
@@ -95,21 +99,24 @@ export function createCmsClient(transport: CmsTransport): CmsClient {
 			}
 			const maxAttempts = 6;
 			for (let attempt = 1; ; attempt++) {
-				signal?.throwIfAborted();
 				let result: unknown;
 				let dispatched = false;
 				try {
+					signal?.throwIfAborted();
 					result = await transport.callTool(
 						{ name, serverId, arguments: repairedArgs },
 						signal,
 						() => {
-							if (writes) assertWritable();
+							if (writes) {
+								assertWritable();
+								transport.onWriteSent?.(name);
+							}
 							dispatched = true;
 						},
 					);
 				} catch (error) {
 					if (writes) {
-						if (!dispatched) throw error;
+						if (!dispatched) throw new UnsentWriteError(error);
 						uncertainWrite = new UncertainCmsWriteError(name, error);
 						transport.onUncertainWrite?.(name);
 						throw uncertainWrite;

@@ -1422,7 +1422,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				this.activeProvisionPromise ||
 				this.activeBuild,
 			);
-			if (hasBuildWork) {
+			// Includes input held behind an interrupted change, which would never drain.
+			if (hasBuildWork || this.inbox.next()) {
 				await this.requestStop(this.state.initialGeneration?.id);
 			}
 			// A recovery still queued for a slot would start a container for a site being deleted.
@@ -4119,7 +4120,16 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			? readQuestionnaireSubmission([...this.messages, request.message], this.messages.length)
 			: undefined;
 		try {
-			if (!this.inbox.accept(request, payload, hash, answers?.toolCallId)) return;
+			if (!this.inbox.accept(request, payload, hash, answers?.toolCallId)) {
+				// A Stop or failure can end an accepted input before it is saved; retrying the
+				// same ID would otherwise be acknowledged without ever running.
+				if (
+					!this.inbox.pendingIds().includes(request.message.id) &&
+					!(await this.history.getMessage(request.message.id))
+				)
+					return "This message was not saved. Send it again.";
+				return;
+			}
 		} catch (error) {
 			return error instanceof Error ? error.message : "The message could not be saved.";
 		}
@@ -4511,6 +4521,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						if (!convergence.isObservationCurrent(observation)) return null;
 						return stamp;
 					},
+					interrupted: () => Boolean(this.state.interruptedChange),
 					restoreNotice: () => (this.restoreUnreported ? RESTORED : undefined),
 					observe: (_name, output) => this.noteToolCallReported({ success: true, output }),
 					checking: (checked) => {
@@ -4584,6 +4595,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			waitForDevServer: (signal) => this.waitForDevServer(signal, this.toolSandboxOps(signal)),
 			log: (text) => this.sendConsole(text),
 			onUncertainWrite: (name) => this.interrupted(name),
+			onWriteSent: () => this.builder.actions.noteWriteSent(),
 			onReconciledWrite: (name) => {
 				if (this.state.interruptedChange === name)
 					this.setState({ ...this.state, interruptedChange: undefined });

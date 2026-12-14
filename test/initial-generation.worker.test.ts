@@ -124,6 +124,16 @@ function readyWorkspace(agent: BuilderAgent) {
 	});
 }
 
+function withCmsTool(agent: BuilderAgent, name: string) {
+	const { tools } = agent.getMcpServers();
+	Object.assign(agent, {
+		getMcpServers: () => ({
+			servers: {},
+			tools: [...tools, { name, serverId: "cms", inputSchema: { type: "object", properties: {} } }],
+		}),
+	});
+}
+
 describe("Pi builder on workerd", () => {
 	beforeEach(async () => {
 		await reset();
@@ -591,6 +601,150 @@ describe("Pi builder on workerd", () => {
 			expect(JSON.stringify(bodies[2]?.input)).toContain("input_image");
 			expect(agent.state.interruptedChange).toBeUndefined();
 			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	});
+
+	it("does not ask for review when Stop lands before a CMS write is sent", async () => {
+		gateway({ name: "content_create", args: { collection: "pages", data: { title: "Hi" } } });
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			withCmsTool(agent, "content_create");
+			let waiting!: () => void;
+			const queued = new Promise<void>((resolve) => (waiting = resolve));
+			Object.assign(agent["preview"], {
+				waitForRender: (signal: AbortSignal) =>
+					new Promise<void>((_resolve, reject) => {
+						waiting();
+						signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+					}),
+			});
+			const callTool = vi.fn(agent.mcp.callTool);
+			Object.assign(agent.mcp, { callTool });
+			await sendTurn(agent, guest, brief);
+			await queued;
+			await agent.stopGeneration();
+			await settled(agent);
+			expect(callTool).not.toHaveBeenCalledWith(
+				expect.objectContaining({ name: "content_create" }),
+			);
+			expect(agent.state.interruptedChange).toBeUndefined();
+			expect(agent["builder"].actions.pending()).toBeUndefined();
+		});
+	});
+
+	it("stops forcing checks once a reported write leaves the site unconfirmed", async () => {
+		const bodies = gateway(
+			{ name: "schema_update_block_type", args: { slug: "hero", label: "Hero" } },
+			"The block update could not be confirmed.",
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
+			"Done.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			withCmsTool(agent, "schema_update_block_type");
+			Object.assign(agent.mcp, {
+				callTool: async ({ name }: { name: string }) => {
+					if (name === "schema_update_block_type") throw new Error("connection lost");
+					return { content: [{ type: "text", text: '{"items":[]}' }] };
+				},
+			});
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect(agent.state.interruptedChange).toBe("schema_update_block_type");
+			expect(agent["builder"].actions.pending()).toBeUndefined();
+			// No forced validate_site: writes are blocked until the owner reviews.
+			expect(bodies).toHaveLength(2);
+		});
+	});
+
+	it("lets the owner delete a site whose queued input waits behind an interrupted write", async () => {
+		gateway(
+			{ name: "content_create", args: { collection: "pages", data: { title: "Hi" } } },
+			"The write may have applied.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			withCmsTool(agent, "content_create");
+			let started!: () => void;
+			const sent = new Promise<void>((resolve) => (started = resolve));
+			let lose!: () => void;
+			const lost = new Promise<void>((resolve) => (lose = resolve));
+			Object.assign(agent.mcp, {
+				callTool: async ({ name }: { name: string }) => {
+					if (name !== "content_create") return { content: [{ type: "text", text: "{}" }] };
+					started();
+					await lost;
+					throw new Error("connection lost");
+				},
+			});
+			await sendTurn(agent, guest, brief);
+			await sent;
+			expect((await sendTurn(agent, guest, { ...brief, id: "queued" })).error).toBeUndefined();
+			lose();
+			await settled(agent);
+			expect(agent.state.interruptedChange).toBe("content_create");
+			expect((await agent.getClientRecoveryState()).pendingMessageIds).toEqual(["queued"]);
+			Object.assign(agent, { eraseProjectData: async () => {} });
+			expect(await agent.deleteProjectForOwner(guest)).toBe("deleted");
+		});
+	});
+
+	it("refuses a retry of a message that Stop cancelled before it was saved", async () => {
+		let began!: () => void;
+		const running = new Promise<void>((resolve) => (began = resolve));
+		gateway(
+			(signal) =>
+				new Promise((_resolve, reject) => {
+					began();
+					signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+				}),
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			const queued = { ...brief, id: "queued" };
+			await sendTurn(agent, guest, brief);
+			await running;
+			expect((await sendTurn(agent, guest, queued)).error).toBeUndefined();
+			await agent.stopGeneration();
+			await settled(agent);
+			expect(agent.messages.map(({ id }) => id)).not.toContain("queued");
+			expect((await sendTurn(agent, guest, queued)).error).toMatch(/not saved/);
+		});
+	});
+
+	it("runs a repeated shell command again instead of replaying its receipt", async () => {
+		gateway(
+			{ name: "exec", args: { command: "echo poll-marker" } },
+			{ name: "exec", args: { command: "echo poll-marker" } },
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
+			"Done.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			const sandbox = agent["sandboxOps"]();
+			const exec = vi.fn(sandbox.exec);
+			Object.assign(agent, { sandboxOps: () => ({ ...sandbox, exec }) });
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			const polls = exec.mock.calls.filter(([command]) => String(command).includes("poll-marker"));
+			expect(polls).toHaveLength(2);
 		});
 	});
 
