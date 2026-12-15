@@ -250,7 +250,8 @@ describe("initial generation activity", () => {
 					streaming
 				/>,
 			);
-			const header = screen.getByRole("button", { name: "Working for 10s" });
+			const header = screen.getByRole("button", { name: /^Working for 10s/ });
+			expect(header.textContent).toContain("Adjusting the layout…");
 			expect(header.getAttribute("aria-expanded")).toBe("true");
 			const steps = document.getElementById(header.getAttribute("aria-controls")!)!;
 			expect(
@@ -291,7 +292,7 @@ describe("initial generation activity", () => {
 			);
 			expect(within(steps).getByRole("button", { name: "Take screenshot" })).toBeTruthy();
 			act(() => vi.advanceTimersByTime(64_000));
-			expect(workingHeaders()).toEqual(["Working for 1m 14s"]);
+			expect(workingHeaders()).toEqual(["Working for 1m 14s· Reviewing the preview…"]);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -334,7 +335,7 @@ describe("initial generation activity", () => {
 		}
 	});
 
-	it("shows the agent's status as the last row only while no step is running", () => {
+	it("keeps the agent's status beside the timer while a step waits", () => {
 		const request = {
 			id: "user-review-first",
 			role: "user",
@@ -348,8 +349,7 @@ describe("initial generation activity", () => {
 		const view = render(
 			<Workspace messages={[firstMessage, buildMessage, request, review]} status="Reviewing…" />,
 		);
-		const steps = screen.getByRole("button", { name: "Take screenshot" }).closest("ol")!;
-		expect(within(steps).getByText("Reviewing…").className).toContain("shimmer-text");
+		expect(workingHeaders()).toEqual(["Working for 0s· Reviewing…"]);
 
 		view.rerender(
 			<Workspace
@@ -370,11 +370,11 @@ describe("initial generation activity", () => {
 						],
 					},
 				]}
-				status="Reviewing…"
+				status="Restoring session…"
 			/>,
 		);
-		expect(within(steps).queryByText("Reviewing…")).toBeNull();
-		expect(within(steps).getByRole("button", { name: "Read src/pages/about.astro" })).toBeTruthy();
+		expect(workingHeaders()).toEqual(["Working for 0s· Restoring session…"]);
+		expect(screen.getByRole("button", { name: "Read src/pages/about.astro" })).toBeTruthy();
 	});
 
 	it("keeps stopped tools out of the initial build phases when retrying", () => {
@@ -1663,8 +1663,7 @@ describe("build details handoff", () => {
 			<Workspace messages={[firstMessage]} status="Opening a blank site canvas…" />,
 		);
 		const preview = screen.getByTitle("Site preview");
-		expect(workingHeaders()).toEqual(["Working for 0s"]);
-		expect(screen.getAllByText("Opening a blank site canvas…").length).toBeGreaterThan(0);
+		expect(workingHeaders()).toEqual(["Working for 0s· Opening a blank site canvas…"]);
 
 		view.rerender(
 			<Workspace messages={[firstMessage, buildMessage]} status="Reviewing the preview…" />,
@@ -1984,8 +1983,7 @@ describe("live activity", () => {
 				chatStatus="submitted"
 			/>,
 		);
-		const row = screen.getByText("Restoring session...", { selector: "li *" });
-		expect(row.className).toContain("shimmer-text");
+		expect(workingHeaders()).toEqual(["Working for 0s· Restoring session…"]);
 		expect(screen.queryByText("Live")).toBeNull();
 	});
 
@@ -2003,8 +2001,7 @@ describe("live activity", () => {
 				serverTurnActive
 			/>,
 		);
-		expect(workingHeaders()).toEqual(["Working for 0s"]);
-		expect(screen.getByText("Installing dependencies...", { selector: "li *" })).toBeTruthy();
+		expect(workingHeaders()).toEqual(["Working for 0s· Installing dependencies…"]);
 	});
 
 	it("follows the first build's phase while no chat turn is streaming", async () => {

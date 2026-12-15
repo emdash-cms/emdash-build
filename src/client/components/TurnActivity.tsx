@@ -3,7 +3,6 @@ import { ArrowClockwise } from "@phosphor-icons/react/ArrowClockwise";
 import { Camera } from "@phosphor-icons/react/Camera";
 import { CaretRight } from "@phosphor-icons/react/CaretRight";
 import { Check } from "@phosphor-icons/react/Check";
-import { CircleDashed } from "@phosphor-icons/react/CircleDashed";
 import { FileText } from "@phosphor-icons/react/FileText";
 import { ImageSquare } from "@phosphor-icons/react/ImageSquare";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
@@ -52,8 +51,8 @@ export function TurnActivity({
 	const listId = useId();
 	const elapsed = useElapsedTime(active, startedAt);
 	const steps = (message?.parts ?? []).filter(isActivityTool);
-	const running = active && steps.some((part) => !isToolDone(part));
-	const statusRow = active && status && !running ? status : undefined;
+	// A step can be waiting on the site's restore, so the agent's status stays beside the timer.
+	const phase = active && status ? status.replace(/\.{3}$/, "…") : undefined;
 	const durationMs = (message?.metadata as { durationMs?: unknown } | undefined)?.durationMs;
 	const worked =
 		typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
@@ -68,6 +67,7 @@ export function TurnActivity({
 		<>
 			<ShimmerText>Working for</ShimmerText>{" "}
 			{elapsed ? <span className="tabular-nums">{elapsed}</span> : null}
+			{phase ? <span className="min-w-0 truncate">· {phase}</span> : null}
 		</>
 	) : (
 		<span>{worked}</span>
@@ -81,7 +81,7 @@ export function TurnActivity({
 					aria-expanded={open}
 					aria-controls={listId}
 					onClick={() => setToggled(!open)}
-					className="inline-flex h-7 items-center gap-1 rounded-md text-sm text-text-tertiary hover:text-text-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+					className="inline-flex h-7 max-w-full items-center gap-1 rounded-md text-sm text-text-tertiary hover:text-text-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
 				>
 					{heading}
 					<CaretRight
@@ -91,7 +91,7 @@ export function TurnActivity({
 					/>
 				</button>
 			) : (
-				<div className="inline-flex h-7 items-center gap-1 text-sm text-text-tertiary">
+				<div className="inline-flex h-7 max-w-full items-center gap-1 text-sm text-text-tertiary">
 					{heading}
 				</div>
 			)}
@@ -121,12 +121,6 @@ export function TurnActivity({
 								</li>
 							);
 						})}
-						{statusRow ? (
-							<li className={ROW_CLASS}>
-								<CircleDashed size={16} className="shrink-0" aria-hidden="true" />
-								<ShimmerText className="min-w-0 truncate">{statusRow}</ShimmerText>
-							</li>
-						) : null}
 					</ol>
 				</div>
 			</div>
