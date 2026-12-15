@@ -76,7 +76,8 @@ export function displayPreviewPath(path: string): string {
 	} catch {
 		return path;
 	}
-	return UNSAFE_DISPLAY.test(decoded) ? path : decoded;
+	// Zero-width joiners (U+200C, U+200D) shape Persian, Indic and emoji text.
+	return UNSAFE_DISPLAY.test(decoded.replace(/[\u200c\u200d]/g, "")) ? path : decoded;
 }
 
 export function isAdminPreviewPath(path: string): boolean {

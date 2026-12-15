@@ -41,6 +41,11 @@ describe("preview path normalization", () => {
 		expect(displayPreviewPath("/a%20b")).toBe("/a%20b");
 		expect(displayPreviewPath("/broken%E3%81")).toBe("/broken%E3%81");
 		expect(displayPreviewPath("/50%25-off/caf%C3%A9")).toBe("/50%25-off/café");
+		// Joiners shape Persian, Indic and emoji text; Chrome shows them decoded too.
+		expect(displayPreviewPath("/%D9%85%DB%8C%E2%80%8C%D8%AE%D9%88%D8%A7%D9%87%D9%85")).toBe(
+			"/می‌خواهم",
+		);
+		expect(displayPreviewPath("/%F0%9F%91%A9%E2%80%8D%F0%9F%92%BB")).toBe("/👩‍💻");
 		for (const hidden of ["%E3%85%A4", "%C2%85", "%F3%A0%80%81", "%E1%A0%8E", "%7F"]) {
 			expect(displayPreviewPath(`/a${hidden}b`)).toBe(`/a${hidden}b`);
 		}
