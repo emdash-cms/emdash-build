@@ -25,7 +25,7 @@ import {
 import { Markdown } from "./Markdown.js";
 import { ReasoningBlock } from "./ReasoningBlock.js";
 import { ShimmerText } from "./ShimmerText.js";
-import { getUploadImages, thumbUrl, ToolCard, type ToolCorrectionState } from "./ToolCard.js";
+import { ToolCard, type ToolCorrectionState } from "./ToolCard.js";
 
 /** How long nothing may visibly move before the timeline says work continues. */
 const IDLE_ROW_DELAY_MS = 300;
@@ -150,18 +150,6 @@ function parseSetupAnswers(text: string) {
 	].map((match) => ({ question: match[1]?.trim() ?? "", answer: match[2]?.trim() ?? "" }));
 }
 
-/** The visual direction when a question names it; otherwise the first answer beyond the name. */
-export function setupAnswerSummaryForDetails(messages: ChatMessage[], selectedId: string | null) {
-	const text = setupAnswerForDetails(messages, selectedId);
-	if (!text) return undefined;
-	const answers = parseSetupAnswers(text);
-	return (
-		answers.find(({ question }) => /\b(design|direction|style|visual|look)\b/i.test(question)) ??
-		answers.find(({ question }) => !/\b(name|called)\b/i.test(question)) ??
-		answers[0]
-	);
-}
-
 export function isActivityTool(part: MessagePart): boolean {
 	return (
 		(part.type === "dynamic-tool" || part.type.startsWith("tool-")) && !isAskQuestionsToolPart(part)
@@ -196,7 +184,7 @@ function ToolMarker({ part }: { part: MessagePart }) {
 	return <Icon size={15} className="build-details-marker" aria-hidden="true" />;
 }
 
-function isToolDone(part: MessagePart): boolean {
+export function isToolDone(part: MessagePart): boolean {
 	const state = (part as { state?: string }).state;
 	return ["output-available", "output-error", "output-denied", "result"].includes(state ?? "");
 }
@@ -530,7 +518,7 @@ export function initialGenerationFinalTextIndex(parts: MessagePart[]): number {
 	return -1;
 }
 
-function formatBuildDuration(durationMs: number): string {
+export function formatBuildDuration(durationMs: number): string {
 	const seconds = Math.max(1, Math.round(durationMs / 1000));
 	return formatDurationSeconds(seconds);
 }
@@ -541,7 +529,7 @@ function formatDurationSeconds(seconds: number): string {
 	return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
 
-function useElapsedTime(active: boolean, startedAt?: number): string | undefined {
+export function useElapsedTime(active: boolean, startedAt?: number): string | undefined {
 	const fallbackStartedAt = useRef<number | undefined>(undefined);
 	const [now, setNow] = useState(Date.now);
 	if (active && startedAt === undefined && fallbackStartedAt.current === undefined) {
@@ -562,51 +550,10 @@ function useElapsedTime(active: boolean, startedAt?: number): string | undefined
 		: undefined;
 }
 
-export function activityImage(message?: ChatMessage) {
-	for (const part of [...(message?.parts ?? [])].reverse()) {
-		if (
-			(part.type !== "tool-upload_media" &&
-				!(part.type === "dynamic-tool" && part.toolName === "upload_media")) ||
-			part.state === "output-error"
-		) {
-			continue;
-		}
-		const input = (part.input ?? {}) as Record<string, unknown>;
-		const output = (part.output ?? {}) as {
-			success?: boolean;
-			results?: { url?: string; success?: boolean }[];
-		};
-		if (output.success === false) continue;
-		const successfulUrls = new Set(
-			output.results?.filter((item) => item.success).map((item) => item.url),
-		);
-		if (output.results?.length && successfulUrls.size === 0) continue;
-		for (const image of getUploadImages(input)) {
-			if (!image.url || (successfulUrls.size > 0 && !successfulUrls.has(image.url))) continue;
-			try {
-				if (new URL(image.url).protocol === "https:") {
-					return { url: thumbUrl(image.url, 600), alt: image.alt || "Image added to the site" };
-				}
-			} catch {
-				continue;
-			}
-		}
-	}
-	return undefined;
-}
-
-function activityTitle(message: ChatMessage | undefined, active: boolean): string {
-	if (active) return "Working on your request";
-	const parts = message?.parts ?? [];
-	const finalIndex = finalTextIndex(parts);
-	const finalText = finalIndex >= 0 ? parts[finalIndex] : undefined;
-	return finalText?.type === "text" ? "Update complete" : "Activity";
-}
-
 type ProgressPhaseState = "active" | "complete" | "pending" | "failed";
 
 interface ProgressPhase {
-	id: "direction" | "build" | "review" | "change" | "check" | "failure";
+	id: "direction" | "build" | "review" | "failure";
 	label: string;
 	state: ProgressPhaseState;
 }
@@ -693,7 +640,7 @@ function ProgressPhaseRows({ label, phases }: { label: string; phases: ProgressP
 	);
 }
 
-function initialProgressPhases(phase: InitialGeneration["status"] | undefined): ProgressPhase[] {
+function initialProgressPhases(phase: InitialGeneration["status"]): ProgressPhase[] {
 	if (phase === "failed") {
 		return [{ id: "failure", label: "Couldn’t finish the build", state: "failed" }];
 	}
@@ -721,34 +668,9 @@ function initialProgressPhases(phase: InitialGeneration["status"] | undefined): 
 	return [];
 }
 
-function isReviewActivity(part: MessagePart): boolean {
-	if (!isActivityTool(part)) return false;
-	const name = part.type === "dynamic-tool" ? part.toolName : part.type.slice(5);
-	return name === "validate_site" || name === "view_preview";
-}
-
-function followUpProgressPhases(message?: ChatMessage, status?: string): ProgressPhase[] {
-	const latestActivity = [...(message?.parts ?? [])].reverse().find(isActivityTool);
-	const checking = latestActivity
-		? isReviewActivity(latestActivity)
-		: /^(checking|reviewing|validating)\b/i.test(status ?? "");
-	return checking
-		? [
-				{ id: "change", label: "Working on your request", state: "complete" },
-				{ id: "check", label: "Checking the site", state: "active" },
-			]
-		: [
-				{ id: "change", label: "Working on your request", state: "active" },
-				{ id: "check", label: "Checking the site", state: "pending" },
-			];
-}
-
 export function BuildActivityCard({
-	message,
 	active,
-	status,
 	selected = false,
-	answerSummary,
 	initialGeneration,
 	buildDurationMs,
 	startedAt,
@@ -756,12 +678,9 @@ export function BuildActivityCard({
 	onPreview,
 	onSelect,
 }: {
-	message?: ChatMessage;
 	active: boolean;
-	status?: string;
 	selected?: boolean;
-	answerSummary?: { question: string; answer: string };
-	initialGeneration?: InitialGeneration;
+	initialGeneration: InitialGeneration;
 	buildDurationMs?: number;
 	startedAt?: number;
 	loadPreviewThumbnail?: (
@@ -770,8 +689,7 @@ export function BuildActivityCard({
 	onPreview?: () => void;
 	onSelect: () => void;
 }) {
-	const image = initialGeneration ? undefined : activityImage(message);
-	const phase = initialGeneration?.status;
+	const phase = initialGeneration.status;
 	const buildTime =
 		phase === "ready" &&
 		typeof buildDurationMs === "number" &&
@@ -779,7 +697,7 @@ export function BuildActivityCard({
 		buildDurationMs >= 0
 			? `Built in ${formatBuildDuration(buildDurationMs)}`
 			: undefined;
-	const acceptedShotId = phase === "ready" ? initialGeneration?.previewShotId : undefined;
+	const acceptedShotId = phase === "ready" ? initialGeneration.previewShotId : undefined;
 	const [previewImage, setPreviewImage] = useState<{
 		shotId: string;
 		src?: string;
@@ -804,29 +722,21 @@ export function BuildActivityCard({
 			cancelled = true;
 		};
 	}, [acceptedShotId, loadPreviewThumbnail]);
-	const title = phase
-		? {
-				preparing: active ? "Preparing your site" : "Build pending",
-				awaiting_answers: "Waiting for your answers",
-				building: "Building your site",
-				checking: "Checking your site",
-				stopping: "Stopping build",
-				ready: "Your site is ready",
-				stopped: "Build stopped",
-				failed: "Build needs attention",
-			}[phase]
-		: activityTitle(message, active);
+	const title = {
+		preparing: active ? "Preparing your site" : "Build pending",
+		awaiting_answers: "Waiting for your answers",
+		building: "Building your site",
+		checking: "Checking your site",
+		stopping: "Stopping build",
+		ready: "Your site is ready",
+		stopped: "Build stopped",
+		failed: "Build needs attention",
+	}[phase];
 	const working =
 		phase === "stopping" ||
 		(active && phase !== "failed" && phase !== "stopped" && phase !== "awaiting_answers");
 	const elapsedTime = useElapsedTime(working, startedAt);
-	const progressPhases = initialGeneration
-		? working || phase === "failed"
-			? initialProgressPhases(phase)
-			: []
-		: working
-			? followUpProgressPhases(message, status)
-			: [];
+	const progressPhases = working || phase === "failed" ? initialProgressPhases(phase) : [];
 	const titleId = useId();
 	return (
 		<div
@@ -862,14 +772,6 @@ export function BuildActivityCard({
 					</span>
 				) : null}
 			</div>
-			{answerSummary ? (
-				<div className="border-b border-border px-3.5 py-2.5">
-					<p className="line-clamp-2 text-[11px] text-text-tertiary">{answerSummary.question}</p>
-					<p className="mt-1 line-clamp-2 text-xs font-medium text-text-primary">
-						• {answerSummary.answer}
-					</p>
-				</div>
-			) : null}
 			<div className="px-3.5 py-2.5">
 				{buildTime ? <p className="text-xs text-text-secondary">{buildTime}</p> : null}
 				{phase === "awaiting_answers" ? (
@@ -879,24 +781,8 @@ export function BuildActivityCard({
 				) : null}
 				{progressPhases.length ? (
 					<div className={buildTime || phase === "awaiting_answers" ? "mt-2.5" : undefined}>
-						<ProgressPhaseRows
-							label={initialGeneration ? "Build progress" : "Change progress"}
-							phases={progressPhases}
-						/>
+						<ProgressPhaseRows label="Build progress" phases={progressPhases} />
 					</div>
-				) : null}
-				{image ? (
-					<figure className="mt-2.5">
-						<img
-							src={image.url}
-							alt={image.alt}
-							loading="lazy"
-							className="aspect-[16/9] w-full rounded-lg border border-border object-cover"
-						/>
-						<figcaption className="mt-1 text-[11px] text-text-tertiary">
-							Image added to the site
-						</figcaption>
-					</figure>
 				) : null}
 				{acceptedShotId && previewImage?.shotId === acceptedShotId && previewImage.src ? (
 					<figure className="mt-2.5">

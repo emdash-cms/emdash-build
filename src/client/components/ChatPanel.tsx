@@ -1,4 +1,6 @@
 import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
+import { Check } from "@phosphor-icons/react/Check";
+import { Copy } from "@phosphor-icons/react/Copy";
 import { Stop } from "@phosphor-icons/react/Stop";
 import { Fragment, useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
 import type { BuilderChat as Chat } from "../use-builder-chat.js";
@@ -15,7 +17,6 @@ import {
 	findPendingQuestionnaire,
 	findQuestionnaireResponse,
 	formatQuestionnaireResponse,
-	isAskQuestionsToolPart,
 	type PendingQuestionnaire,
 	type QuestionAnswer,
 	type QuestionnaireSubmission,
@@ -26,10 +27,10 @@ import {
 	finalTextIndex,
 	isActivityTool,
 	isTurnActive,
-	setupAnswerSummaryForDetails,
 	withoutEmptyReplies,
 } from "./BuildDetails.js";
 import { ShimmerText } from "./ShimmerText.js";
+import { TurnActivity } from "./TurnActivity.js";
 import { Markdown } from "./Markdown.js";
 import { Composer } from "./Composer.js";
 import { storedPhotos } from "../photo-attachments.js";
@@ -723,19 +724,12 @@ export function ChatPanel({
 				)}
 
 				{messages.map((message, index) => {
-					if (initialView && message.id === initialView.id) {
+					if (initialView && displayedInitialGeneration && message.id === initialView.id) {
 						return (
 							<Fragment key={message.id}>
-								<MessageBubble
-									message={message}
-									allMessages={messages}
-									streaming={false}
-									selected={false}
-								/>
+								<MessageBubble message={message} streaming={false} />
 								<BuildActivityCard
-									message={initialView.message}
 									active={generationActive}
-									status={generationActive ? status : undefined}
 									initialGeneration={displayedInitialGeneration}
 									buildDurationMs={buildDurationMs}
 									startedAt={activityStartedAt}
@@ -773,11 +767,10 @@ export function ChatPanel({
 						<MessageBubble
 							key={message.id}
 							message={message}
-							allMessages={messages}
+							latest={index === messages.length - 1}
 							status={index === messages.length - 1 ? turnStatus : undefined}
 							startedAt={index === messages.length - 1 ? activityStartedAt : undefined}
 							onOpenDetails={onOpenDetails}
-							selected={selectedDetailsId === message.id}
 							streaming={
 								chat.isStreaming && index === messages.length - 1 && message.role === "assistant"
 							}
@@ -789,13 +782,7 @@ export function ChatPanel({
 				!latestAssistantId &&
 				last?.role === "user" &&
 				(!initialView || displayedInitialGeneration?.status === "ready") ? (
-					<BuildActivityCard
-						active
-						status={turnStatus}
-						startedAt={activityStartedAt}
-						selected={selectedDetailsId === last.id}
-						onSelect={() => onOpenDetails?.(last.id)}
-					/>
+					<TurnActivity active status={turnStatus} startedAt={activityStartedAt} />
 				) : (status || isThinking) && !last ? (
 					<div className="py-1 text-[13px] text-text-secondary" role="status">
 						<ShimmerText>{status || "Thinking"}</ShimmerText>
@@ -988,26 +975,21 @@ type MessagePart = NonNullable<Chat["messages"][number]["parts"]>[number];
 
 function MessageBubble({
 	message,
-	allMessages,
+	latest = false,
 	streaming,
 	status,
 	startedAt,
 	onOpenDetails,
-	selected,
 }: {
 	message: Chat["messages"][number];
-	allMessages: Chat["messages"];
+	/** The newest message keeps its actions visible; older replies show them on hover. */
+	latest?: boolean;
 	streaming: boolean;
 	status?: string;
 	startedAt?: number;
 	onOpenDetails?: (messageId: string) => void;
-	selected: boolean;
 }) {
 	const isUser = message.role === "user";
-	const answerSummary = useMemo(
-		() => (isUser ? undefined : setupAnswerSummaryForDetails(allMessages, message.id)),
-		[allMessages, isUser, message.id],
-	);
 	const parts: MessagePart[] = message.parts ?? [];
 	const photos = isUser
 		? parts.filter(
@@ -1016,17 +998,10 @@ function MessageBubble({
 		: [];
 	const finalIndex = finalTextIndex(parts);
 	const finalText = finalIndex >= 0 ? parts[finalIndex] : undefined;
-	const showDetails =
-		!isUser &&
-		(streaming ||
-			parts.some(
-				(part) => part.type === "reasoning" || isActivityTool(part) || isAskQuestionsToolPart(part),
-			) ||
-			Boolean(status) ||
-			finalIndex >= 0);
+	const active = streaming || Boolean(status);
 
 	return (
-		<div className={`mb-3 ${isUser ? "flex justify-end" : ""}`}>
+		<div className={`mb-3 ${isUser ? "flex justify-end" : "group/reply"}`}>
 			{isUser ? (
 				<div className="flex max-w-[85%] flex-col items-end gap-1.5">
 					{photos.length ? (
@@ -1051,22 +1026,50 @@ function MessageBubble({
 				</div>
 			) : (
 				<div className="max-w-full text-sm leading-relaxed">
-					{showDetails ? (
-						<BuildActivityCard
-							message={message}
-							active={streaming || Boolean(status)}
-							status={status}
-							startedAt={startedAt}
-							selected={selected}
-							answerSummary={answerSummary}
-							onSelect={() => onOpenDetails?.(message.id)}
-						/>
-					) : null}
+					<TurnActivity
+						message={message}
+						active={active}
+						status={status}
+						startedAt={startedAt}
+						onOpenDetails={() => onOpenDetails?.(message.id)}
+					/>
 					{finalText?.type === "text" ? (
-						<Markdown text={finalText.text} state={(finalText as { state?: string }).state} />
+						<>
+							<Markdown text={finalText.text} state={(finalText as { state?: string }).state} />
+							{active ? null : <CopyReplyButton text={finalText.text} latest={latest} />}
+						</>
 					) : null}
 				</div>
 			)}
 		</div>
+	);
+}
+
+function CopyReplyButton({ text, latest }: { text: string; latest: boolean }) {
+	const [copied, setCopied] = useState(false);
+	const resetRef = useRef<number | undefined>(undefined);
+	useEffect(() => () => window.clearTimeout(resetRef.current), []);
+	const copy = () => {
+		void Promise.resolve()
+			.then(() => navigator.clipboard.writeText(text))
+			.then(
+				() => {
+					setCopied(true);
+					window.clearTimeout(resetRef.current);
+					resetRef.current = window.setTimeout(() => setCopied(false), 1_500);
+				},
+				() => toasts.add({ title: "Couldn’t copy the reply", variant: "error" }),
+			);
+	};
+	return (
+		<button
+			type="button"
+			onClick={copy}
+			aria-label="Copy reply"
+			title="Copy reply"
+			className={`mt-1 -ml-1.5 flex size-7 items-center justify-center rounded-md text-text-tertiary transition-[background-color,color,opacity] duration-150 hover:bg-surface-sunken hover:text-text-secondary focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${latest ? "" : "opacity-0 group-hover/reply:opacity-100 pointer-coarse:opacity-100"}`}
+		>
+			{copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+		</button>
 	);
 }

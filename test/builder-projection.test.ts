@@ -7,12 +7,13 @@ import {
 	type EntryRecord,
 	type LiveState,
 } from "@earendil-works/pi-durable";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { findPendingQuestionnaire } from "../src/shared/questionnaire.js";
 import {
 	createBuilderProjection,
 	createBuilderReplyUpdate,
 	finishInterruptedReply,
+	withTurnDuration,
 } from "../src/worker/builder/projection.js";
 
 const conversation = { id: 1 as ConversationView["conversation"]["id"] };
@@ -244,5 +245,29 @@ describe("Pi builder projection", () => {
 			},
 		]);
 		expect(JSON.stringify(visible)).not.toContain("BASE64-ONLY-FOR-PI");
+	});
+});
+
+describe("turn duration", () => {
+	it("records how long the turn ran without dropping the reply's other metadata", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(10_000);
+		try {
+			const reply = {
+				id: "reply",
+				role: "assistant" as const,
+				metadata: { initialGenerationId: "user-1" },
+				parts: [{ type: "text" as const, text: "Done." }],
+			};
+			expect(withTurnDuration(reply, 4_800)).toEqual({
+				...reply,
+				metadata: { initialGenerationId: "user-1", durationMs: 5_200 },
+			});
+			expect(withTurnDuration({ ...reply, metadata: undefined }, 7_000).metadata).toEqual({
+				durationMs: 3_000,
+			});
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

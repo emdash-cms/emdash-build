@@ -33,6 +33,10 @@ function tool(index: number, overrides: Record<string, unknown> = {}) {
 	};
 }
 
+function queuedStatus() {
+	return screen.queryByText("Queued")?.closest('[role="status"]') ?? null;
+}
+
 function chat(parts: unknown[], overrides: Record<string, unknown> = {}) {
 	return {
 		messages: [{ id: "assistant-1", role: "assistant", parts }],
@@ -250,7 +254,13 @@ describe("chat transcript", () => {
 		);
 
 		expect(view.container.querySelectorAll("[data-tool-state]")).toHaveLength(0);
-		await user.click(screen.getByRole("button", { name: "View activity" }));
+		await user.click(screen.getByRole("button", { name: "Worked" }));
+		expect(
+			["Write src/page-1.astro", "Write src/page-2.astro", "Write src/page-3.astro"].map((name) =>
+				Boolean(screen.getByRole("button", { name })),
+			),
+		).toEqual([true, true, true]);
+		await user.click(screen.getByRole("button", { name: "Write src/page-2.astro" }));
 		expect(onOpenDetails).toHaveBeenCalledWith("assistant-1");
 		expect(screen.queryByText(/completed steps/)).toBeNull();
 		expect(screen.getByText("Done.")).toBeTruthy();
@@ -368,7 +378,7 @@ describe("chat transcript", () => {
 		expect(screen.getByRole("button", { name: "Queue message" })).toBe(action);
 		expect(screen.getByRole("button", { name: "Stop generating" })).toBeTruthy();
 		await user.click(action);
-		expect(screen.getByRole("status").textContent).toContain("Change the menu");
+		expect(queuedStatus()?.textContent).toContain("Change the menu");
 		expect(sendMessage).not.toHaveBeenCalled();
 		expect(document.activeElement).toBe(composer);
 		expect(screen.getByRole("button", { name: "Message queued" })).toBe(action);
@@ -397,7 +407,7 @@ describe("chat transcript", () => {
 		await user.type(screen.getByRole("textbox", { name: "Message EmDash" }), "Change the menu");
 		await user.dblClick(screen.getByRole("button", { name: "Queue message" }));
 
-		expect(screen.getByRole("status").textContent).toContain("Change the menu");
+		expect(queuedStatus()?.textContent).toContain("Change the menu");
 		expect(screen.getByRole("button", { name: "Message queued" }).hasAttribute("disabled")).toBe(
 			true,
 		);
@@ -446,7 +456,7 @@ describe("chat transcript", () => {
 		await user.click(screen.getByRole("button", { name: "Queue message" }));
 		await user.click(screen.getByRole("button", { name: "Cancel queued message" }));
 		expect(screen.getByRole("button", { name: "Stop generating" })).toBeTruthy();
-		expect(screen.queryByRole("status")).toBeNull();
+		expect(queuedStatus()).toBeNull();
 	});
 
 	it("treats a sent request as busy before its first chunk", async () => {
@@ -477,12 +487,10 @@ describe("chat transcript", () => {
 			{ id: "empty-reply", role: "assistant", parts: [] },
 		];
 		const view = render(<ChatPanel chat={chat([], { messages })} serverTurnActive />);
-		expect(
-			screen
-				.getByRole("list", { name: "Change progress" })
-				.querySelector('[data-phase-state="active"]')?.textContent,
-		).toContain("Working on your request");
-		expect(view.container.querySelectorAll(".chat-messages-scroll > .mb-3")).toHaveLength(3);
+		expect(screen.getByText("Working for").parentElement?.textContent).toBe("Working for 0s");
+		const rows = [...view.container.querySelector(".chat-messages-scroll")!.children];
+		expect(rows).toHaveLength(4);
+		expect(rows.at(-1)?.textContent).toContain("Working for");
 	});
 
 	it("returns focus to the composer after sending", async () => {
@@ -496,5 +504,150 @@ describe("chat transcript", () => {
 			expect.objectContaining({ parts: [{ type: "text", text: "Make the header smaller" }] }),
 		);
 		expect(document.activeElement).toBe(composer);
+	});
+});
+
+describe("follow-up turn activity", () => {
+	const reply = (parts: unknown[], metadata?: Record<string, unknown>) => ({
+		id: "assistant-1",
+		role: "assistant",
+		metadata,
+		parts,
+	});
+	const rowLabels = () =>
+		[...document.querySelectorAll(".chat-messages-scroll ol button")].map((row) => row.textContent);
+
+	it("folds finished steps under the recorded duration and reopens them on click", async () => {
+		const user = userEvent.setup();
+		const parts = [tool(1), { type: "text", text: "Done. The contact form has its own page." }];
+		const view = render(
+			<ChatPanel
+				chat={chat([], { messages: [reply(parts)], isStreaming: true, status: "streaming" })}
+			/>,
+		);
+		const working = screen.getByRole("button", { name: /^Working for \d+s$/ });
+		expect(working.getAttribute("aria-expanded")).toBe("true");
+		expect(screen.queryByRole("button", { name: "Copy reply" })).toBeNull();
+
+		view.rerender(
+			<ChatPanel chat={chat([], { messages: [reply(parts, { durationMs: 5_200 })] })} />,
+		);
+		const worked = screen.getByRole("button", { name: "Worked for 5s" });
+		expect(worked.getAttribute("aria-expanded")).toBe("false");
+		expect(screen.getByText("Done. The contact form has its own page.")).toBeTruthy();
+
+		await user.click(worked);
+		expect(worked.getAttribute("aria-expanded")).toBe("true");
+		expect(rowLabels()).toEqual(["Write src/page-1.astro"]);
+		await user.click(worked);
+		expect(worked.getAttribute("aria-expanded")).toBe("false");
+	});
+
+	it("labels each step with a short imperative", async () => {
+		const user = userEvent.setup();
+		const call = (type: string, input: Record<string, unknown>, id = type) => ({
+			type,
+			toolCallId: id,
+			state: "output-available",
+			input,
+			output: { success: true },
+		});
+		render(
+			<ChatPanel
+				chat={chat([
+					call("tool-search", { query: "Start a project" }),
+					call("tool-edit_file", { path: "src/components/Header.astro" }),
+					call("tool-edit_files", {
+						edits: [{ path: "src/a.astro" }, { path: "src/a.astro" }],
+					}),
+					call("tool-read_files", { paths: ["src/a.astro", "src/b.astro"] }),
+					call("tool-read_file", { path: "src/pages/index.astro" }),
+					call("tool-exec", { command: "pnpm astro check" }),
+					call("tool-menu_update", { name: "primary" }),
+					call("tool-content_list", { collection: "pages" }),
+					call("tool-upload_media", { images: [{ url: "https://example.com/a.jpg" }] }),
+					call("tool-validate_site", {}),
+					call("tool-view_preview", {}),
+					{ type: "text", text: "Done." },
+				])}
+			/>,
+		);
+		await user.click(screen.getByRole("button", { name: "Worked" }));
+		expect(rowLabels()).toEqual([
+			"Search “Start a project”",
+			"Edit src/components/Header.astro",
+			"Edit src/a.astro",
+			"Read 2 files",
+			"Read src/pages/index.astro",
+			"Run pnpm astro check",
+			"Update menu",
+			"List content",
+			"Add image",
+			"Validate site",
+			"Take screenshot",
+		]);
+	});
+
+	it("names a step generically until its input finishes streaming", () => {
+		render(
+			<ChatPanel
+				chat={chat(
+					[
+						{
+							type: "dynamic-tool",
+							toolName: "edit_file",
+							toolCallId: "edit-1",
+							state: "input-streaming",
+							input: { path: "src/compo" },
+						},
+					],
+					{ isStreaming: true, status: "streaming" },
+				)}
+			/>,
+		);
+		expect(rowLabels()).toEqual(["Edit file"]);
+		expect(screen.getByText("Edit file").className).toContain("shimmer-text");
+	});
+
+	it("copies the final reply", async () => {
+		const user = userEvent.setup();
+		render(
+			<ChatPanel
+				chat={chat([tool(1), { type: "text", text: "Done. The form is in the menu." }])}
+			/>,
+		);
+		await user.click(screen.getByRole("button", { name: "Copy reply" }));
+		expect(await navigator.clipboard.readText()).toBe("Done. The form is in the menu.");
+	});
+
+	it("shows a plain answer without a work header", () => {
+		render(<ChatPanel chat={chat([{ type: "text", text: "The menu has four links." }])} />);
+		expect(screen.getByText("The menu has four links.")).toBeTruthy();
+		expect(screen.queryByRole("button", { name: /^Worked/ })).toBeNull();
+		expect(screen.queryByText(/^Working for/)).toBeNull();
+		expect(screen.getByRole("button", { name: "Copy reply" })).toBeTruthy();
+	});
+
+	it("keeps the activity card for the first build", () => {
+		render(
+			<ChatPanel
+				chat={chat([], {
+					messages: [
+						{ id: "user-1", role: "user", parts: [{ type: "text", text: "Build a bakery site" }] },
+						{
+							id: "assistant-1",
+							role: "assistant",
+							metadata: { initialGenerationId: "user-1" },
+							parts: [tool(1), { type: "text", text: "Your bakery site is ready." }],
+						},
+					],
+				})}
+				initialGeneration={{ id: "user-1", status: "ready" }}
+			/>,
+		);
+		expect(screen.getByText("Your site is ready")).toBeTruthy();
+		expect(screen.getByRole("button", { name: "View activity" })).toBeTruthy();
+		expect(screen.queryByRole("button", { name: /^Worked/ })).toBeNull();
+		expect(screen.queryByRole("button", { name: "Copy reply" })).toBeNull();
 	});
 });
