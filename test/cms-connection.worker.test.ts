@@ -1,6 +1,7 @@
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent } from "../src/worker/agent.js";
+import type { CmsClient } from "../src/worker/builder/cms/client.js";
 
 const testEnv = env as typeof env & { BuilderAgent: DurableObjectNamespace<BuilderAgent> };
 
@@ -168,5 +169,37 @@ describe("CMS connection", () => {
 
 		// MCP client 2.x probes with server/discover, then falls back to initialize once.
 		expect(outcome).toEqual({ result: "stopped", methods: ["server/discover", "initialize"] });
+	});
+
+	it("sends a call to the server that lists its tool now, and holds a write while none does", async () => {
+		const agent = testEnv.BuilderAgent.getByName("77777777-7777-4777-8777-000000000005");
+		const outcome = await runInDurableObject(agent, async (instance) => {
+			const callTool = vi.fn(async (_call: object) => ({
+				content: [{ type: "text", text: "{}" }],
+			}));
+			Object.assign(instance.mcp, { callTool });
+			const cms = (instance as unknown as { createCmsClient(): CmsClient }).createCmsClient();
+			// Captured before a reconnect, as a tool built for the turn holds it.
+			const contentGet = {
+				name: "content_get",
+				serverId: "before",
+				inputSchema: { type: "object" },
+			};
+			const servers = (tools: object[]) =>
+				Object.assign(instance, { getMcpServers: () => ({ servers: {}, tools }) });
+
+			servers([{ ...contentGet, serverId: "after" }]);
+			await cms.call(contentGet, { id: "home" });
+			servers([]);
+			const write = await cms
+				.call({ ...contentGet, name: "content_create" }, { collection: "pages" })
+				.catch((error: Error) => error.message);
+			return { calls: callTool.mock.calls.map(([call]) => call), write };
+		});
+
+		expect(outcome).toEqual({
+			calls: [{ name: "content_get", serverId: "after", arguments: { id: "home" } }],
+			write: "content_create is reconnecting. Try again shortly.",
+		});
 	});
 });

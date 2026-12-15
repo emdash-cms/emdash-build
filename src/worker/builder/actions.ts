@@ -68,6 +68,7 @@ interface ActionScope {
 	signal: AbortSignal;
 	metrics: TurnMetrics;
 	convergence: BuildConvergence;
+	enter(signal: AbortSignal): Promise<void>;
 	revision(intent?: "write"): Promise<string | null>;
 	interrupted(): boolean;
 	restoreNotice(): string | undefined;
@@ -163,6 +164,8 @@ export class SiteActions {
 					? AbortSignal.any([context.abortSignal, scope.signal])
 					: scope.signal;
 				signal.throwIfAborted();
+				// Before the stamp and the effect row: a call that waited here sent nothing.
+				await scope.enter(signal);
 				const name = spec.name;
 				const tool = scope.tools[name];
 				if (!tool?.execute || api.conversationId !== ROOT_CONVERSATION_ID)
