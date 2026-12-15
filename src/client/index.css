@@ -373,13 +373,68 @@ body {
 	color: var(--color-text-primary);
 }
 
+/* The primary button is lit from above: a darker rim inside its edge, a
+highlight just inside the rim that fades from the top, a soft drop shadow, and
+a dome that darkens toward the bottom. Dark mode lightens the rim and lights
+the top of the dome instead. The rim is inset so the button stays the same size
+as the bordered secondary button beside it. */
 .primary-button {
-	background: var(--color-accent);
+	--primary-rim: color-mix(in oklch, var(--color-accent), black 16%);
+	--primary-drop: 0 1px 2px oklch(0 0 0 / 0.12), 0 3px 6px -2px oklch(0 0 0 / 0.18);
+	--primary-dome: linear-gradient(to bottom, transparent, oklch(0 0 0 / 0.1));
+	position: relative;
+	isolation: isolate;
+	background-color: var(--color-accent);
+	background-image: var(--primary-dome);
 	color: white;
+	box-shadow:
+		inset 0 0 0 1px var(--primary-rim),
+		var(--primary-drop);
+	transition:
+		background-color 150ms ease,
+		box-shadow 150ms ease,
+		opacity 150ms ease,
+		scale 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.primary-button:hover {
-	background: var(--color-accent-hover);
+:root[data-mode="dark"] .primary-button {
+	--primary-rim: color-mix(in oklch, var(--color-accent), white 12%);
+	--primary-drop: 0 1px 2px oklch(0 0 0 / 0.3), 0 3px 6px -2px oklch(0 0 0 / 0.4);
+	--primary-dome: linear-gradient(to bottom, oklch(1 0 0 / 0.1), transparent);
+}
+
+/* The highlight: a 1px ring of light just inside the rim, brightest at the top. */
+.primary-button::before {
+	content: "";
+	position: absolute;
+	inset: 1px;
+	z-index: -1;
+	padding: 1px;
+	border-radius: calc(0.5rem - 1px);
+	background: linear-gradient(to bottom, oklch(1 0 0 / 0.3), oklch(1 0 0 / 0.04) 70%);
+	mask:
+		linear-gradient(#000 0 0) content-box exclude,
+		linear-gradient(#000 0 0);
+	pointer-events: none;
+}
+
+.primary-button:hover:not(:disabled) {
+	background-color: var(--color-accent-hover);
+}
+
+.primary-button:disabled {
+	cursor: not-allowed;
+	opacity: 0.55;
+	box-shadow: inset 0 0 0 1px var(--primary-rim);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.primary-button:active:not(:disabled) {
+		scale: 0.97;
+		box-shadow:
+			inset 0 0 0 1px var(--primary-rim),
+			0 1px 1px oklch(0 0 0 / 0.14);
+	}
 }
 
 .landing-nav {
