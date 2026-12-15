@@ -10,7 +10,6 @@ import { X } from "@phosphor-icons/react/X";
 import { Menu } from "@base-ui/react/menu";
 import {
 	useCallback,
-	useEffect,
 	useId,
 	useLayoutEffect,
 	useMemo,
@@ -134,21 +133,22 @@ export function PreviewPanel({
 	const [adminMounted, setAdminMounted] = useState(false);
 	if (shown === "admin" && !adminMounted) setAdminMounted(true);
 
-	const [seenLines, setSeenLines] = useState(lines.length);
-	const [lineCount, setLineCount] = useState(lines.length);
-	if (lineCount !== lines.length) {
-		setLineCount(lines.length);
+	// A running count of problem lines since Logs was last shown; each new line is parsed once.
+	const [unseen, setUnseen] = useState({ upTo: lines.length, problems: 0 });
+	if (unseen.upTo !== lines.length) {
 		// Live output arrives a line at a time; many lines at once is the saved backlog.
-		if (lineCount === 0 && lines.length > 1) setSeenLines(lines.length);
+		const restart =
+			shown === "logs" || lines.length < unseen.upTo || (unseen.upTo === 0 && lines.length > 1);
+		setUnseen({
+			upTo: lines.length,
+			problems: restart
+				? 0
+				: unseen.problems + lines.slice(unseen.upTo).filter(isProblemLine).length,
+		});
+	} else if (shown === "logs" && unseen.problems > 0) {
+		setUnseen({ upTo: lines.length, problems: 0 });
 	}
-	useEffect(() => {
-		if (shown === "logs") setSeenLines(lines.length);
-	}, [shown, lines.length]);
-	const unseenProblems = useMemo(
-		() => lines.slice(seenLines > lines.length ? 0 : seenLines).filter(isProblemLine).length,
-		[lines, seenLines],
-	);
-	const logsBadge = shown !== "logs" && unseenProblems > 0 ? unseenProblems : 0;
+	const logsBadge = shown !== "logs" ? unseen.problems : 0;
 
 	const externalAdminHref =
 		url && isQuickTunnel(url) ? adminLoginHref(url, ADMIN_HOME_PATH) : undefined;

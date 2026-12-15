@@ -922,6 +922,18 @@ describe("preview shell", () => {
 		expect(screen.getByRole("tab", { name: "Logs 1 new problem" })).toBe(logs);
 	});
 
+	it("does not badge problems that arrive while Logs is shown", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} logLines={["ready"]} />);
+		await user.click(screen.getByRole("tab", { name: "Logs" }));
+		rerender(<Panel url={url} logLines={["ready", "Build failed"]} />);
+		await user.click(screen.getByRole("tab", { name: "Site" }));
+		expect(screen.getByRole("tab", { name: "Logs" })).toBeTruthy();
+		rerender(<Panel url={url} logLines={["ready", "Build failed", "ERROR: again", "ok"]} />);
+		expect(screen.getByRole("tab", { name: "Logs 1 new problem" })).toBeTruthy();
+	});
+
 	it("does not badge the saved backlog that arrives all at once", () => {
 		const url = "https://4321-p-t.example.test/";
 		const { rerender } = render(<Panel url={url} logLines={[]} />);
