@@ -1,7 +1,7 @@
 // A PR that changes the front end must show the change in its description:
 // a Before/After table of screenshots, or a video. See AGENTS.md § Pull requests.
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 export const FRONTEND_PATHS = [/^src\/client\//, /^index\.html$/, /^public\//];
 export const SKIP_LABEL = "no-visible-ui-change";
@@ -68,7 +68,8 @@ export function checkUiEvidence({ files, body, labels = [] }) {
 	};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Compare real paths: a symlinked path to this file (macOS /tmp) must still run the check.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const files = readFileSync(process.argv[2], "utf8").split("\n").filter(Boolean);
 	const labels = JSON.parse(process.env.PR_LABELS || "[]");
 	const result = checkUiEvidence({ files, body: process.env.PR_BODY, labels });
