@@ -320,31 +320,24 @@ export function PreviewPanel({
 					<Menu.Portal>
 						<Menu.Positioner align="start" sideOffset={6} className="z-50">
 							<Menu.Popup className="preview-popover min-w-44 rounded-2xl border border-border bg-surface-raised p-1 text-text-primary shadow-lg outline-none">
-								<Menu.CheckboxItem
-									className={MENU_ITEM}
-									checked={tabs.logsOpen}
-									closeOnClick
-									onClick={() => tabs.select("logs")}
-								>
+								<Menu.Item className={MENU_ITEM} onClick={() => tabs.select("logs")}>
 									<TerminalWindow size={16} className="shrink-0 text-text-secondary" />
-									<span className="flex-1">Logs</span>
-									<Menu.CheckboxItemIndicator className="flex">
-										<Check size={14} weight="bold" />
-									</Menu.CheckboxItemIndicator>
-								</Menu.CheckboxItem>
-								<Menu.CheckboxItem
+									<span className="flex-1">
+										Logs{tabs.logsOpen ? <span className="sr-only">, open</span> : null}
+									</span>
+									{tabs.logsOpen ? <Check size={14} weight="bold" aria-hidden="true" /> : null}
+								</Menu.Item>
+								<Menu.Item
 									className={MENU_ITEM}
-									checked={Boolean(details)}
-									closeOnClick
 									disabled={!details && !onOpenActivity}
 									onClick={() => (details ? tabs.select("build") : onOpenActivity?.())}
 								>
 									<Sparkle size={16} className="shrink-0 text-text-secondary" />
-									<span className="flex-1">Activity</span>
-									<Menu.CheckboxItemIndicator className="flex">
-										<Check size={14} weight="bold" />
-									</Menu.CheckboxItemIndicator>
-								</Menu.CheckboxItem>
+									<span className="flex-1">
+										Activity{details ? <span className="sr-only">, open</span> : null}
+									</span>
+									{details ? <Check size={14} weight="bold" aria-hidden="true" /> : null}
+								</Menu.Item>
 							</Menu.Popup>
 						</Menu.Positioner>
 					</Menu.Portal>

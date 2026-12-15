@@ -1022,7 +1022,7 @@ describe("preview shell", () => {
 		expect(admin.getAttribute("aria-selected")).toBe("true");
 
 		await user.click(screen.getByRole("button", { name: "Open a tab" }));
-		await user.click(await screen.findByRole("menuitemcheckbox", { name: "Activity" }));
+		await user.click(await screen.findByRole("menuitem", { name: "Activity" }));
 		const activity = screen.getByRole("tab", { name: "Activity" });
 		expect(activity.getAttribute("aria-selected")).toBe("true");
 		expect(screen.getByRole("tabpanel").textContent).toBe("Activity body");
@@ -1047,7 +1047,7 @@ describe("preview shell", () => {
 		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Site" }));
 
 		await user.click(screen.getByRole("button", { name: "Open a tab" }));
-		await user.click(await screen.findByRole("menuitemcheckbox", { name: "Logs" }));
+		await user.click(await screen.findByRole("menuitem", { name: "Logs" }));
 		await user.click(screen.getByTitle("Close Logs"));
 		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
 		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Site" }));
@@ -1061,14 +1061,20 @@ describe("preview shell", () => {
 		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("aria-selected")).toBe("true");
 
 		await user.click(screen.getByRole("button", { name: "Open a tab" }));
-		const item = await screen.findByRole("menuitemcheckbox", { name: "Logs" });
-		expect(item.getAttribute("aria-checked")).toBe("false");
-		expect(
-			screen.getByRole("menuitemcheckbox", { name: "Activity" }).getAttribute("aria-disabled"),
-		).toBe("true");
+		const item = await screen.findByRole("menuitem", { name: "Logs" });
+		expect(screen.getByRole("menuitem", { name: "Activity" }).getAttribute("aria-disabled")).toBe(
+			"true",
+		);
 		await user.click(item);
 		const logs = screen.getByRole("tab", { name: "Logs" });
 		expect(logs.getAttribute("aria-selected")).toBe("true");
 		expect(screen.getByRole("tabpanel").textContent).toContain("ready");
+
+		// An open tab is marked in the menu, and choosing it switches to it.
+		await user.click(screen.getByRole("tab", { name: "Site" }));
+		await user.click(screen.getByRole("button", { name: "Open a tab" }));
+		await user.click(await screen.findByRole("menuitem", { name: "Logs, open" }));
+		expect(screen.getByRole("tab", { name: "Logs" })).toBe(logs);
+		expect(logs.getAttribute("aria-selected")).toBe("true");
 	});
 });
