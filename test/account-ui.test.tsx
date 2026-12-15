@@ -889,7 +889,7 @@ describe("application boot", () => {
 		expect(activity.getAttribute("aria-current")).toBe("true");
 		await user.click(activity);
 		expect(screen.getByRole("region", { name: "Build activity" })).toBeTruthy();
-		await user.click(screen.getByRole("button", { name: "Close Activity" }));
+		await user.click(screen.getByTitle("Close Activity"));
 		expect(screen.queryByRole("region", { name: "Build activity" })).toBeNull();
 		expect(screen.queryByRole("tab", { name: "Activity" })).toBeNull();
 		expect(document.querySelector(".project-preview .preview-reveal")).toBe(preview);

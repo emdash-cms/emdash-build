@@ -966,7 +966,7 @@ describe("preview shell", () => {
 		const admin = screen.getByRole("tab", { name: "Admin" });
 		await user.click(admin);
 		await user.click(screen.getByRole("tab", { name: "Logs" }));
-		await user.click(screen.getByRole("button", { name: "Close Logs" }));
+		await user.click(screen.getByTitle("Close Logs"));
 		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
 		expect(admin.getAttribute("aria-selected")).toBe("true");
 
@@ -975,16 +975,37 @@ describe("preview shell", () => {
 		const activity = screen.getByRole("tab", { name: "Activity" });
 		expect(activity.getAttribute("aria-selected")).toBe("true");
 		expect(screen.getByRole("tabpanel").textContent).toBe("Activity body");
-		await user.click(screen.getByRole("button", { name: "Close Activity" }));
+		await user.click(screen.getByTitle("Close Activity"));
 		expect(screen.queryByRole("tab", { name: "Activity" })).toBeNull();
 		expect(admin.getAttribute("aria-selected")).toBe("true");
 		expect(screen.queryByText("Activity body")).toBeNull();
 	});
 
+	it("closes Logs from the keyboard or the mouse and keeps focus on the tab row", async () => {
+		const user = userEvent.setup();
+		render(<Panel url="https://4321-p-t.example.test/" logLines={["ready"]} />);
+		const close = screen.getByTitle("Close Logs");
+		expect(close.tabIndex).toBe(-1);
+		expect(close.getAttribute("aria-hidden")).toBe("true");
+		const logs = screen.getByRole("tab", { name: "Logs" });
+		expect(logs.getAttribute("aria-keyshortcuts")).toBe("Delete");
+
+		await user.click(logs);
+		await user.keyboard("{Delete}");
+		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
+		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Site" }));
+
+		await user.click(screen.getByRole("button", { name: "Open a tab" }));
+		await user.click(await screen.findByRole("menuitemcheckbox", { name: "Logs" }));
+		await user.click(screen.getByTitle("Close Logs"));
+		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
+		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Site" }));
+	});
+
 	it("reopens a closed Logs tab from the + menu", async () => {
 		const user = userEvent.setup();
 		render(<Panel url="https://4321-p-t.example.test/" logLines={["ready"]} />);
-		await user.click(screen.getByRole("button", { name: "Close Logs" }));
+		await user.click(screen.getByTitle("Close Logs"));
 		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
 		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("aria-selected")).toBe("true");
 

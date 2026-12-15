@@ -12,7 +12,9 @@ import {
 	useCallback,
 	useEffect,
 	useId,
+	useLayoutEffect,
 	useMemo,
+	useRef,
 	useState,
 	type KeyboardEvent,
 	type ReactNode,
@@ -162,7 +164,27 @@ export function PreviewPanel({
 		tabs.select(tab);
 	};
 
-	const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+	// Closing the focused Logs tab unmounts it; keep focus on the tab row.
+	const tablistRef = useRef<HTMLDivElement>(null);
+	const refocusTab = useRef(false);
+	const closeLogs = () => {
+		refocusTab.current = true;
+		tabs.close("logs");
+	};
+	useLayoutEffect(() => {
+		if (!refocusTab.current) return;
+		refocusTab.current = false;
+		const active = document.activeElement;
+		if (active && active !== document.body && !tablistRef.current?.contains(active)) return;
+		tablistRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+	});
+
+	const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, close?: () => void) => {
+		if (close && (event.key === "Delete" || event.key === "Backspace")) {
+			event.preventDefault();
+			close();
+			return;
+		}
 		const list = event.currentTarget.closest('[role="tablist"]');
 		const all = Array.from(list?.querySelectorAll<HTMLElement>('[role="tab"]') ?? []);
 		const index = all.indexOf(event.currentTarget);
@@ -204,9 +226,10 @@ export function PreviewPanel({
 				aria-controls={extra?.controls === false ? undefined : panelId(tab)}
 				aria-disabled={extra?.disabled || undefined}
 				tabIndex={shown === tab ? 0 : -1}
+				aria-keyshortcuts={extra?.close ? "Delete" : undefined}
 				title={extra?.title ?? label}
 				onClick={() => selectTab(tab)}
-				onKeyDown={onTabKeyDown}
+				onKeyDown={(event) => onTabKeyDown(event, extra?.close)}
 				className="preview-tab-button"
 			>
 				{icon}
@@ -224,11 +247,13 @@ export function PreviewPanel({
 				) : null}
 			</button>
 			{extra?.close ? (
+				// Keyboard and screen reader users close the tab with Delete; a tablist owns only tabs.
 				<button
 					type="button"
+					tabIndex={-1}
+					aria-hidden="true"
 					onClick={extra.close}
 					className="preview-tab-close"
-					aria-label={`Close ${label}`}
 					title={`Close ${label}`}
 				>
 					<X size={11} weight="bold" aria-hidden="true" />
@@ -254,6 +279,7 @@ export function PreviewPanel({
 		<div className="preview-reveal flex min-h-0 flex-1 flex-col">
 			<div className="preview-tab-row flex min-h-11 shrink-0 items-center gap-1 border-b border-border px-2">
 				<div
+					ref={tablistRef}
 					role="tablist"
 					aria-label="Preview views"
 					className="preview-tablist flex min-w-0 items-center gap-1 overflow-hidden"
@@ -272,7 +298,7 @@ export function PreviewPanel({
 					})}
 					{tabs.logsOpen
 						? tabButton("logs", "Logs", <TerminalWindow size={15} aria-hidden="true" />, {
-								close: () => tabs.close("logs"),
+								close: closeLogs,
 								badge: logsBadge,
 								controls: shown === "logs",
 							})
