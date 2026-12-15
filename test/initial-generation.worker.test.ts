@@ -857,6 +857,7 @@ async function stoppedSite(agent: BuilderAgent) {
 	agent.setState({ ...agent.state, complete: true, siteReady: true });
 	await sendTurn(agent, guest, { ...brief, id: "earlier" });
 	await settled(agent);
+	agent["pinTemplateGuidance"]("Use the scaffold's primitives.");
 	const commands: string[] = [];
 	const sandbox = agent["sandboxOps"]();
 	Object.assign(agent, {
@@ -968,11 +969,11 @@ describe("follow-ups on a site that is restoring", () => {
 		});
 	});
 
-	it("fails a write that waited on a failed restore without failing the turn or saving", async () => {
+	it("ends the turn with the restore's error when a write waited on a failed restore", async () => {
 		const bodies = gateway(
 			"Ready.",
 			{ name: "write_file", args: { path: "src/pages/index.astro", content: "<h1>Hi</h1>" } },
-			"The site could not be restored, so I could not change it.",
+			"I could not change it.",
 		);
 		const stub = testEnv.BuilderAgent.getByName(project);
 		await stub.initializeOwnership(guest);
@@ -990,14 +991,95 @@ describe("follow-ups on a site that is restoring", () => {
 			await vi.waitFor(() => expect(bodies).toHaveLength(2));
 			restore.resolve({ ready: false, error: "The saved site snapshot could not be restored." });
 			await settled(agent);
-			const told = JSON.stringify(bodies[2]?.input);
-			expect(told).toContain(NOT_RESTORED);
-			expect(told).toContain("The saved site snapshot could not be restored.");
+			// The refused write ends the run: with no site there is nothing more the model can do.
+			expect(bodies).toHaveLength(2);
 			expect(writeFile).not.toHaveBeenCalled();
 			// Nothing was sent, so there is no change for the owner to review.
 			expect(agent.state.interruptedChange).toBeUndefined();
-			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+			expect((await agent.getClientRecoveryState()).error).toBe(
+				"Something went wrong on that turn. Please try again in a moment.",
+			);
+			expect(agent.state.lastTurnMetrics?.tools.write_file).toEqual(
+				expect.objectContaining({ calls: 1, failures: 1 }),
+			);
 			expect(site.snapshots()).toEqual([]);
+		});
+	});
+
+	it("connects the CMS again when the restored site's connection did not come back", async () => {
+		gateway(
+			"Ready.",
+			{ name: "schema_list_collections", args: {} },
+			"There are no collections yet.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			await stoppedSite(agent);
+			agent.setState({ ...agent.state, previewUrl: "http://4321-site-tok.localhost:5173/" });
+			const connectMcp = vi.fn(async () => {
+				withCmsTool(agent, "schema_list_collections");
+				return true;
+			});
+			const callTool = vi.fn(async (_call: object) => ({
+				content: [{ type: "text", text: '{"items":[]}' }],
+			}));
+			Object.assign(agent, {
+				doRecoverSite: async () => ({ ready: true }),
+				getApiToken: () => "token",
+				connectMcp,
+			});
+			Object.assign(agent.mcp, { callTool });
+
+			await sendTurn(agent, guest, ask("list", "Which collections are there?"));
+			await settled(agent);
+			expect(connectMcp).toHaveBeenCalledOnce();
+			expect(callTool).toHaveBeenCalledWith(
+				expect.objectContaining({ name: "schema_list_collections", serverId: "cms" }),
+			);
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	});
+
+	it("saves once a recovery finds the site running, and not before", async () => {
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		gateway("Ready.");
+		await runInDurableObject(stub, async (agent) => {
+			const site = await stoppedSite(agent);
+			const probe = deferred<{
+				success: boolean;
+				exitCode: number;
+				stdout: string;
+				stderr: string;
+			}>();
+			const refreshed = deferred<void>();
+			const refreshPreviewCache = vi.fn(() => refreshed.promise);
+			const sandbox = agent["sandboxOps"]();
+			Object.assign(agent, {
+				waitForSandbox: async () => ({ ok: true }),
+				execRecoveryCommand: () => probe.promise,
+				sandboxOps: () => ({
+					...sandbox,
+					readFile: async () => ({ success: false }),
+				}),
+				exposePreview: async () => ({ url: "http://4321-site-tok.localhost:5173/" }),
+				stopDevServer: async () => {},
+				startDevServer: async () => {},
+				refreshPreviewCache,
+			});
+
+			const recovery = agent["recoverSite"]("localhost");
+			// Until the probe answers, the container may hold no site.
+			await agent["backupSite"]({ quiet: true, background: true });
+			expect(site.snapshots()).toEqual([]);
+
+			probe.resolve({ success: true, exitCode: 0, stdout: "", stderr: "" });
+			await vi.waitFor(() => expect(refreshPreviewCache).toHaveBeenCalled());
+			await agent["backupSite"]({ quiet: true, background: true });
+			expect(site.snapshots()).not.toEqual([]);
+			refreshed.resolve();
+			await recovery;
 		});
 	});
 

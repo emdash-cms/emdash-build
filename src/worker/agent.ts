@@ -918,7 +918,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		canSave: () =>
 			!this.isDeletionPending() &&
 			this.state.siteReady &&
-			!this.recoveryPromise &&
+			!this.restoringSite &&
 			!this.siteGate?.failed,
 		mintWriteAccess: () => this.ensureArtifactsRepo(),
 		readPhase: () => this.readSecret("checkpointPhase"),
@@ -937,7 +937,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	/** An idle-stop check under way, which later asks share. */
 	private stopCheck?: Promise<{ busy: boolean }>;
 	private recoveryReconnectMcp = false;
-
+	/** A recovery has not yet found the site's dev server running: the container may hold no site. */
+	private restoringSite = false;
 	/** Astro's Cloudflare dev runner becomes unresponsive under parallel MCP requests. */
 	private mcpCallQueue = new SerialTaskQueue();
 
@@ -2673,10 +2674,12 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	private recoverSite(hostname: string, reconnectMcp = false): Promise<SiteRecoveryResult> {
 		if (reconnectMcp) this.recoveryReconnectMcp = true;
 		if (this.recoveryPromise) return this.recoveryPromise;
+		this.restoringSite = true;
 		const pending = this.doRecoverSite(hostname).finally(() => {
 			if (this.recoveryPromise === pending) {
 				this.recoveryPromise = null;
 				this.recoveryReconnectMcp = false;
+				this.restoringSite = false;
 			}
 		});
 		this.recoveryPromise = pending;
@@ -2711,6 +2714,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			5000,
 		).catch(() => null);
 		if (probe?.success) {
+			// The site is in place; restarting its dev server changes no files, so saves go on.
+			this.restoringSite = false;
 			const workerEntry = await sandbox.readFile(`${SITE_PATH}/src/worker.ts`, {
 				encoding: "utf-8",
 			});
@@ -4405,18 +4410,24 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			if (this.activeProvisionPromise === provision) this.activeProvisionPromise = null;
 		});
 		let gate: SiteGate;
-		if (phase === "follow-up" && this.state.siteReady && this.cmsTools().length) {
+		if (
+			phase === "follow-up" &&
+			this.state.siteReady &&
+			this.cmsTools().length &&
+			this.readSecret("templateGuidance")
+		) {
 			// A reply needs no site: the model starts now, and its tools wait for the restore.
 			const readiness = (async (): Promise<SiteReadiness> => {
 				try {
 					const site = await provisioned;
 					if (!site.ready) return { ready: false, error: site.error ?? "Site setup failed." };
-					await this.mcp.waitForConnections({ timeout: 20000 });
+					await this.connectCms();
 					return { ready: true };
 				} catch (error) {
 					return { ready: false, error: error instanceof Error ? error.message : String(error) };
 				} finally {
-					this.sendStatus("");
+					// A stopped turn's restore goes on, and its status with it.
+					if (!this.recoveryPromise) this.sendStatus("");
 				}
 			})();
 			this.ctx.waitUntil(readiness);
@@ -4425,7 +4436,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			const site = await provisioned;
 			signal.throwIfAborted();
 			if (!site.ready) throw new Error(site.error ?? "Site setup failed.");
-			await abortableWait(this.mcp.waitForConnections({ timeout: 20000 }), signal);
+			await abortableWait(this.connectCms(), signal);
 			this.sendStatus("");
 			gate = new SiteGate(Promise.resolve({ ready: true }));
 		}
@@ -4441,7 +4452,19 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				? "The workspace is ready. Build the site from the opening brief."
 				: userContent(input);
 		const result = await this.runPhase(turn, phase, content, signal, gate);
-		return this.finishBuild(turn, phase, { ...result, text: result.result.text ?? "" });
+		return this.finishBuild(turn, phase, {
+			...result,
+			text: result.result.text ?? "",
+			refused: gate.refused,
+		});
+	}
+
+	/** Connections the agent restored on start can have failed while the site was down. */
+	private async connectCms(): Promise<void> {
+		await this.mcp.waitForConnections({ timeout: 20000 });
+		const token = this.getApiToken();
+		if (this.getMcpServers().tools.length || !token || !this.state.previewUrl) return;
+		await this.connectMcp(this.state.previewUrl, token);
 	}
 
 	private async finishBuild(
@@ -4455,6 +4478,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			toolNames,
 			changed,
 			text,
+			refused,
 		}: {
 			record: TurnMetricsRecord;
 			certified: boolean;
@@ -4463,11 +4487,14 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			toolNames: string[];
 			changed: boolean;
 			text: string;
+			/** Why the site refused this turn's tools: the turn fails as one that found no site. */
+			refused?: string;
 		},
 	) {
 		const requiresProof = phase === "initial-build" || changed;
-		const error =
-			requiresProof && !certified
+		const error = refused
+			? friendlyTurnError(refused)
+			: requiresProof && !certified
 				? "The site could not be verified. Check the preview and retry the build."
 				: undefined;
 		if (changed) this.dropSuggestions();
@@ -4725,7 +4752,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 				imageSources,
 				apiToken: this.getApiToken(),
-				cmsBaseUrl: this.state.previewUrl,
+				cmsBaseUrl: () => this.state.previewUrl,
 				previewImagesEnabled: true,
 				maxPreviewImages: 3,
 			},
@@ -4750,7 +4777,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 			imageSources,
 			apiToken: this.getApiToken(),
-			cmsBaseUrl: this.state.previewUrl,
+			cmsBaseUrl: () => this.state.previewUrl,
 			availableToolNames: Object.keys(sandboxTools),
 			log: (text) => this.sendConsole(text),
 		});

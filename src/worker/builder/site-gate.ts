@@ -21,6 +21,7 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
  */
 export class SiteGate {
 	private entered = false;
+	private refusal?: string;
 	private settled?: SiteReadiness;
 
 	/** `readiness` never rejects: a failure is `{ ready: false }`. */
@@ -38,9 +39,17 @@ export class SiteGate {
 		return this.settled?.ready === false;
 	}
 
+	/** Why a tool call of this turn was refused, once one was. */
+	get refused(): string | undefined {
+		return this.refusal;
+	}
+
 	async enter(signal?: AbortSignal): Promise<void> {
 		const readiness = await abortable(this.readiness, signal);
-		if (!readiness.ready) throw new Error(`${NOT_RESTORED} ${readiness.error}`);
+		if (!readiness.ready) {
+			this.refusal = readiness.error;
+			throw new Error(`${NOT_RESTORED} ${readiness.error}`);
+		}
 		this.entered = true;
 	}
 }

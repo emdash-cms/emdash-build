@@ -1153,7 +1153,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 describe("photo search", () => {
 	it("is offered only with an Unsplash key, since every search fails without one", () => {
-		const options = { apiToken: "test-token", cmsBaseUrl: "https://site.example/" };
+		const options = { apiToken: "test-token", cmsBaseUrl: () => "https://site.example/" };
 		const keyless = createTools({} as never, toolCallbacks() as never, options);
 		const keyed = createTools({} as never, toolCallbacks() as never, {
 			...options,
@@ -1197,7 +1197,7 @@ describe("image uploads", () => {
 		const fetchMock = serveImages();
 		const tools = createTools({} as never, toolCallbacks() as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			imageSources: new ImageSources(),
 		});
 		const upload = tools.upload_media.execute as (input: {
@@ -1224,7 +1224,7 @@ describe("image uploads", () => {
 		const convergence = new BuildConvergence();
 		const tools = createTools({} as never, toolCallbacks() as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
 		});
@@ -1261,7 +1261,7 @@ describe("image uploads", () => {
 		const page = "https://unsplash.com/photos/green-trees-abc123XYZ01";
 		const tools = createTools({} as never, toolCallbacks() as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			unsplashAccessKey: "unsplash-key",
 			imageSources: new ImageSources([`Use this photo: ${page}`]),
@@ -1292,7 +1292,7 @@ describe("image uploads", () => {
 		serveImages(["https://images.unsplash.com/photo-found?ixid=abc"]);
 		const tools = createTools({} as never, toolCallbacks() as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			unsplashAccessKey: "unsplash-key",
 			imageSources: new ImageSources(),
 		});
@@ -1328,7 +1328,7 @@ describe("image uploads", () => {
 		const checkpointSite = vi.fn(async () => {});
 		const tools = createTools({} as never, { ...toolCallbacks(), checkpointSite } as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
 		});
@@ -1355,7 +1355,7 @@ describe("image uploads", () => {
 		const convergence = new BuildConvergence();
 		const tools = createTools({} as never, toolCallbacks() as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
 		});
@@ -1373,7 +1373,7 @@ describe("image uploads", () => {
 		const fetchMock = serveImages();
 		const tools = createTools({} as never, toolCallbacks() as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 		});
 
 		await expect(
@@ -1408,7 +1408,7 @@ describe("stopped media batch", () => {
 		const checkpointSite = vi.fn(async () => {});
 		const tools = createTools({} as never, { ...toolCallbacks(), checkpointSite } as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			abortSignal: controller.signal,
 		});
 		const upload = tools.upload_media.execute as (input: {
@@ -1443,7 +1443,7 @@ describe("stopped media batch", () => {
 		vi.stubGlobal("fetch", fetchMock);
 		const tools = createTools({} as never, toolCallbacks() as never, {
 			apiToken: "test-token",
-			cmsBaseUrl: "https://site.example/",
+			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 		});
 		const upload = tools.upload_media.execute as (input: {
