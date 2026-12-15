@@ -40,6 +40,10 @@ describe("preview path normalization", () => {
 		expect(displayPreviewPath("/%E2%80%AEtxt.exe")).toBe("/%E2%80%AEtxt.exe");
 		expect(displayPreviewPath("/a%20b")).toBe("/a%20b");
 		expect(displayPreviewPath("/broken%E3%81")).toBe("/broken%E3%81");
+		expect(displayPreviewPath("/50%25-off/caf%C3%A9")).toBe("/50%25-off/café");
+		for (const hidden of ["%E3%85%A4", "%C2%85", "%F3%A0%80%81", "%E1%A0%8E", "%7F"]) {
+			expect(displayPreviewPath(`/a${hidden}b`)).toBe(`/a${hidden}b`);
+		}
 	});
 });
 

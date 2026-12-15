@@ -64,15 +64,15 @@ export function previewDocumentPath(path: string): string {
 	return hash === -1 ? path : path.slice(0, hash) || "/";
 }
 
-// Characters a browser address bar keeps encoded: invisible, spacing and bidi controls.
-const UNSAFE_DISPLAY =
-	/[\s\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]/u;
+// Characters a browser address bar keeps encoded: spacing, controls, format and
+// bidi characters, and the Hangul fillers that render as blanks.
+const UNSAFE_DISPLAY = /[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0]/u;
 
-/** A path as people read it: "/menü" rather than "/men%C3%BC". */
+/** A path as people read it: "/menü" rather than "/men%C3%BC". "%25" stays encoded so the text still names the same path. */
 export function displayPreviewPath(path: string): string {
 	let decoded: string;
 	try {
-		decoded = decodeURI(path);
+		decoded = decodeURI(path.replace(/%25/gi, "%2525"));
 	} catch {
 		return path;
 	}
