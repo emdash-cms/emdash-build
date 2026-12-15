@@ -92,3 +92,39 @@ Opening an existing session calls `resumePreview` without waiting for another me
 - Run `pnpm check` (tsc) after changes
 - Run `pnpm format` (oxfmt) to format
 - `UNSPLASH_ACCESS_KEY` lives in `.dev.vars` locally; push to secrets for deploy
+
+## Pull requests
+
+Write the title as `type(scope): subject`. When opening a PR with `gh` or the API, copy `.github/PULL_REQUEST_TEMPLATE.md` into the body and fill every section; the CLI does not load the template.
+
+A PR that changes the front end (`src/client/`, `index.html` or `public/`) must show the change in its description, under `## Screenshots`, with either:
+
+- before-and-after screenshots of every screen it affects, side by side in a two-column table, cropped to the changed area, at the same viewport and with the same content. For a new screen, the after state is enough: write "New screen" in the Before cell. Put extra states such as dark mode or a narrow panel in a collapsed `<details>` block.
+- a video recording of the interaction, for changes that move: tabs, menus, animations, layout that reflows.
+
+Describe the behaviour in text as well, and give every image alt text that names the screen and its state.
+
+```markdown
+| Before                                                      | After                                                                     |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------- |
+| ![Preview toolbar before the change, one row](./before.png) | ![Preview toolbar after the change, tabs over a browser row](./after.png) |
+
+<details>
+<summary>Dark mode</summary>
+
+| Before                                            | After                                           |
+| ------------------------------------------------- | ----------------------------------------------- |
+| ![Dark preview toolbar before](./before-dark.png) | ![Dark preview toolbar after](./after-dark.png) |
+
+</details>
+```
+
+In the GitHub web interface, drag or paste images and videos into the body. From GitHub CLI 2.99.0 or later, the repeatable `--attach` flag on `gh pr create|edit|comment` uploads them; a body reference such as `![alt](./after.png)` is replaced in place, and unreferenced files are appended. CLI uploads need write access to the repository.
+
+```bash
+gh pr create --body-file /tmp/pr.md \
+	--attach './before.png#Preview toolbar before the change' \
+	--attach './after.png#Preview toolbar after the change'
+```
+
+The `PR UI evidence` check (`scripts/check-ui-evidence.mjs`) fails a front-end PR whose description has neither a Before/After table with screenshots nor a video. Only a maintainer adds the `no-visible-ui-change` label, for front-end changes with nothing to see, such as a type-only refactor.
