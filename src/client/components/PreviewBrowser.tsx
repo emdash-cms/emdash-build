@@ -96,6 +96,17 @@ export function isQuickTunnel(url: string | undefined): boolean {
 	}
 }
 
+/** Same document, new fragment: the browser scrolls without a load event. */
+function isFragmentChange(from: string | undefined, to: string): boolean {
+	if (!from || from === to) return false;
+	const before = new URL(from);
+	const after = new URL(to);
+	if (!after.hash) return false;
+	before.hash = "";
+	after.hash = "";
+	return before.href === after.href;
+}
+
 /** Signs the frame in to the editor, then lands on `path`. */
 export function adminLoginHref(url: string, path: string): string {
 	return `${url}_emdash/api/auth/dev-bypass?redirect=${encodeURIComponent(path).replaceAll("%2F", "/")}`;
@@ -201,6 +212,9 @@ export function PreviewBrowser({
 	const livePathHidden = kind === "site" && target === "live" && livePathUnknown;
 	const currentHrefRef = useRef(currentHref);
 	currentHrefRef.current = currentHref;
+	// The document the frame shows, when the app knows it: a fragment change from it loads nothing.
+	const knownHrefRef = useRef(currentHref);
+	knownHrefRef.current = livePathHidden ? undefined : currentHref;
 	const editHref = useMemo(() => {
 		if (kind !== "site" || !url || !/^\/s\/[0-9a-f-]{36}$/i.test(window.location.pathname)) {
 			return undefined;
@@ -217,6 +231,10 @@ export function PreviewBrowser({
 	const loadFrame = useCallback((href: string) => {
 		const iframe = iframeRef.current;
 		if (!iframe) return;
+		if (isFragmentChange(knownHrefRef.current, href)) {
+			iframe.src = href;
+			return;
+		}
 		bridgeReady.current = false;
 		clearTimeout(bridgeTimer.current);
 		setFrameStatus("loading");

@@ -767,6 +767,25 @@ describe("preview shell", () => {
 		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /menu");
 	});
 
+	it("treats a fragment change on the live site as the same page", async () => {
+		const user = userEvent.setup();
+		render(
+			<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.example.workers.dev/" />,
+		);
+		await chooseTarget(user, "Live");
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
+		act(() => frame.dispatchEvent(new Event("load")));
+		await goTo(user, "/menu");
+		act(() => frame.dispatchEvent(new Event("load")));
+		await goTo(user, "/menu#hours");
+		expect(frame.src).toBe("https://site.example.workers.dev/menu#hours");
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /menu#hours");
+		// No load follows a fragment change, so the next load is a link clicked inside the site.
+		act(() => frame.dispatchEvent(new Event("load")));
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page Live site");
+	});
+
 	it("shows non-ASCII addresses decoded and finds them by their decoded name", async () => {
 		const user = userEvent.setup();
 		const url = "https://4321-p-t.example.test/";
