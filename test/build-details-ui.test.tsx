@@ -56,9 +56,13 @@ function openLiveRow(root: { querySelector(selector: string): Element | null } =
 	return root.querySelector('[data-live-row][data-open="true"]')?.textContent ?? undefined;
 }
 
-/** What each working turn's header reads, such as "Working for 4s". */
+/** What each working turn's header reads, such as "Working for 4s", leaving out a status line on its way out. */
 function workingHeaders() {
-	return screen.getAllByText("Working for").map((label) => label.parentElement?.textContent);
+	return screen.getAllByText("Working for").map((label) => {
+		const header = label.parentElement!.cloneNode(true) as HTMLElement;
+		for (const leaving of header.querySelectorAll('[aria-hidden="true"]')) leaving.remove();
+		return header.textContent;
+	});
 }
 
 const firstMessage = {
@@ -239,9 +243,9 @@ describe("initial generation activity", () => {
 					chatStatus="submitted"
 				/>,
 			);
-			expect(workingHeaders()).toEqual(["Working for 0s"]);
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
 			act(() => vi.advanceTimersByTime(10_000));
-			expect(workingHeaders()).toEqual(["Working for 10s"]);
+			expect(workingHeaders()).toEqual(["Working for 10s· Thinking…"]);
 
 			view.rerender(
 				<Workspace
@@ -319,16 +323,19 @@ describe("initial generation activity", () => {
 				draftStorageKey,
 			};
 			const firstTab = render(<ChatPanel {...props} />);
-			expect(workingHeaders()).toEqual(["Working for 0s"]);
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
 			act(() => vi.advanceTimersByTime(10_000));
 
 			const secondTab = render(<ChatPanel {...props} />);
-			expect(workingHeaders()).toEqual(["Working for 10s", "Working for 10s"]);
+			expect(workingHeaders()).toEqual([
+				"Working for 10s· Thinking…",
+				"Working for 10s· Thinking…",
+			]);
 			firstTab.unmount();
 			secondTab.unmount();
 
 			render(<ChatPanel {...props} />);
-			expect(workingHeaders()).toEqual(["Working for 10s"]);
+			expect(workingHeaders()).toEqual(["Working for 10s· Thinking…"]);
 		} finally {
 			stored.delete(`${draftStorageKey}:activity-start:turn:user-running`);
 			vi.useRealTimers();
@@ -375,6 +382,98 @@ describe("initial generation activity", () => {
 		);
 		expect(workingHeaders()).toEqual(["Working for 0s· Restoring session…"]);
 		expect(screen.getByRole("button", { name: "Read src/pages/about.astro" })).toBeTruthy();
+	});
+
+	it("swaps the status line, and calls a pause between steps thinking", () => {
+		vi.useFakeTimers();
+		try {
+			const request = {
+				id: "user-footer",
+				role: "user",
+				parts: [{ type: "text", text: "Tidy the footer" }],
+			};
+			const read = {
+				type: "tool-read_file",
+				toolCallId: "read-footer",
+				input: { path: "src/components/Footer.astro" },
+			};
+			const turn = (parts: unknown[], status?: string) => (
+				<Workspace
+					messages={[
+						firstMessage,
+						buildMessage,
+						request,
+						{ id: "reply", role: "assistant", parts },
+					]}
+					status={status}
+					streaming
+				/>
+			);
+			const reasoning = { type: "reasoning", text: "Checking the footer", state: "done" };
+			const done = { ...read, state: "output-available", output: { success: true } };
+			const view = render(turn([reasoning]));
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+
+			view.rerender(turn([reasoning, { ...read, state: "input-available" }]));
+			expect(workingHeaders()).toEqual(["Working for 0s"]);
+			expect(screen.getByText("· Thinking…").parentElement?.className).toContain(
+				"thinking-line-exit",
+			);
+			act(() => vi.advanceTimersByTime(200));
+			expect(screen.queryByText("· Thinking…")).toBeNull();
+
+			view.rerender(turn([reasoning, done]));
+			act(() => vi.advanceTimersByTime(400));
+			expect(workingHeaders()).toEqual(["Working for 0s"]);
+			act(() => vi.advanceTimersByTime(100));
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+			expect(screen.getByText("· Thinking…").parentElement?.className).toContain(
+				"thinking-line-enter",
+			);
+
+			view.rerender(turn([reasoning, done], "Updating content…"));
+			expect(workingHeaders()).toEqual(["Working for 0s· Updating content…"]);
+			const leaving = screen.getByText("· Thinking…").parentElement!;
+			expect(leaving.getAttribute("aria-hidden")).toBe("true");
+			expect(leaving.className).toContain("thinking-line-exit");
+			act(() => vi.advanceTimersByTime(200));
+			expect(screen.queryByText("· Thinking…")).toBeNull();
+
+			view.rerender(turn([reasoning, done, { type: "text", text: "Tidied the footer." }]));
+			act(() => vi.advanceTimersByTime(1_000));
+			expect(workingHeaders()).toEqual(["Working for 1s"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("reveals the steps a working turn adds, not a finished turn's", () => {
+		const request = {
+			id: "user-reveal",
+			role: "user",
+			parts: [{ type: "text", text: "Swap the hero photo" }],
+		};
+		const reply = {
+			id: "assistant-reveal",
+			role: "assistant",
+			parts: [
+				{
+					type: "tool-search_unsplash",
+					toolCallId: "search-hero",
+					state: "input-available",
+					input: { query: "bakery" },
+				},
+			],
+		};
+		const view = render(
+			<Workspace messages={[firstMessage, buildMessage, request, reply]} streaming />,
+		);
+		const row = screen.getByRole("button", { name: /bakery/ });
+		expect(row.querySelector("svg")?.classList.contains("step-reveal")).toBe(true);
+		expect(row.querySelector(".step-reveal-delayed")?.textContent).toBe(row.textContent);
+
+		view.rerender(<Workspace messages={[firstMessage, buildMessage, request, reply]} />);
+		expect(document.querySelector(".step-reveal")).toBeNull();
 	});
 
 	it("keeps stopped tools out of the initial build phases when retrying", () => {
@@ -1973,7 +2072,7 @@ describe("live activity", () => {
 				chatStatus="submitted"
 			/>,
 		);
-		expect(workingHeaders()).toEqual(["Working for 0s"]);
+		expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
 		expect(screen.queryByRole("button", { name: /^Working for/ })).toBeNull();
 		view.rerender(
 			<Workspace

@@ -8,8 +8,9 @@ import { ImageSquare } from "@phosphor-icons/react/ImageSquare";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { Terminal } from "@phosphor-icons/react/Terminal";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
+	finalTextIndex,
 	formatBuildDuration,
 	isActivityTool,
 	isToolDone,
@@ -29,6 +30,11 @@ const STEP_ICONS: Record<StepKind, Icon> = {
 	media: ImageSquare,
 	refresh: ArrowClockwise,
 };
+
+/** How long the old status line takes to leave: `--think-swap` plus `--think-gap`. */
+const THINK_SWAP_MS = 200;
+/** A pause shorter than this between steps is not called thinking, so the line does not flicker. */
+const THINKING_AFTER_MS = 500;
 
 const ROW_CLASS =
 	"flex h-7 w-full min-w-0 items-center gap-2 rounded-md text-left text-sm text-text-tertiary";
@@ -50,9 +56,15 @@ export function TurnActivity({
 	const [toggled, setToggled] = useState<boolean>();
 	const listId = useId();
 	const elapsed = useElapsedTime(active, startedAt);
-	const steps = (message?.parts ?? []).filter(isActivityTool);
+	const parts = message?.parts ?? [];
+	const steps = parts.filter(isActivityTool);
+	const quiet =
+		active && !status && !steps.some((part) => !isToolDone(part)) && finalTextIndex(parts) < 0;
+	const thinking = useSettled(quiet, THINKING_AFTER_MS);
 	// A step can be waiting on the site's restore, so the agent's status stays beside the timer.
-	const phase = active && status ? status.replace(/\.{3}$/, "…") : undefined;
+	const phase =
+		active && status ? status.replace(/\.{3}$/, "…") : thinking ? "Thinking…" : undefined;
+	const statusLines = useStatusLines(phase);
 	const durationMs = (message?.metadata as { durationMs?: unknown } | undefined)?.durationMs;
 	const worked =
 		typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
@@ -65,9 +77,9 @@ export function TurnActivity({
 	const open = toggleable ? (toggled ?? active) : true;
 	const heading = active ? (
 		<>
-			<ShimmerText>Working for</ShimmerText>{" "}
+			{phase ? <span>Working for</span> : <ShimmerText>Working for</ShimmerText>}{" "}
 			{elapsed ? <span className="tabular-nums">{elapsed}</span> : null}
-			{phase ? <span className="min-w-0 truncate">· {phase}</span> : null}
+			<ThinkingState {...statusLines} />
 		</>
 	) : (
 		<span>{worked}</span>
@@ -111,12 +123,20 @@ export function TurnActivity({
 										onClick={onOpenDetails}
 										className={`${ROW_CLASS} hover:text-text-secondary focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent`}
 									>
-										<StepIcon size={16} className="shrink-0" aria-hidden="true" />
-										{active && !isToolDone(part) ? (
-											<ShimmerText className="min-w-0 truncate">{label}</ShimmerText>
-										) : (
-											<span className="min-w-0 truncate">{label}</span>
-										)}
+										<StepIcon
+											size={16}
+											className={`shrink-0 ${active ? "step-reveal" : ""}`}
+											aria-hidden="true"
+										/>
+										<span
+											className={`flex min-w-0 ${active ? "step-reveal step-reveal-delayed" : ""}`}
+										>
+											{active && !isToolDone(part) ? (
+												<ShimmerText className="min-w-0 truncate">{label}</ShimmerText>
+											) : (
+												<span className="min-w-0 truncate">{label}</span>
+											)}
+										</span>
 									</button>
 								</li>
 							);
@@ -128,5 +148,65 @@ export function TurnActivity({
 				{active ? (status ?? "") : ""}
 			</p>
 		</div>
+	);
+}
+
+/** True once `value` has held for `delayMs`; true at once if it already held when mounted. */
+function useSettled(value: boolean, delayMs: number) {
+	const [settled, setSettled] = useState(value);
+	useEffect(() => {
+		if (!value) {
+			setSettled(false);
+			return;
+		}
+		const timer = window.setTimeout(() => setSettled(true), delayMs);
+		return () => window.clearTimeout(timer);
+	}, [value, delayMs]);
+	return value && settled;
+}
+
+type StatusLine = { text: string; key: number };
+
+/**
+ * The status line to draw and any still leaving. It lives with the turn, not the header,
+ * so a swap survives the header becoming a button when the first step arrives.
+ */
+function useStatusLines(text?: string) {
+	const [shown, setShown] = useState({ text, key: 0, entering: false });
+	const [leaving, setLeaving] = useState<StatusLine[]>([]);
+	if (text !== shown.text) {
+		if (shown.text) setLeaving([...leaving, { text: shown.text, key: shown.key }]);
+		setShown({ text, key: shown.key + 1, entering: Boolean(text) });
+	}
+	useEffect(() => {
+		if (!leaving.length && !shown.entering) return;
+		const timer = window.setTimeout(() => {
+			setLeaving([]);
+			setShown((line) => ({ ...line, entering: false }));
+		}, THINK_SWAP_MS);
+		return () => window.clearTimeout(timer);
+	}, [leaving, shown.entering]);
+	return { shown, leaving };
+}
+
+/** The status line: it shimmers while it holds, and a new line swaps in as the old one leaves. */
+function ThinkingState({ shown, leaving }: ReturnType<typeof useStatusLines>) {
+	if (!shown.text && !leaving.length) return null;
+	return (
+		<span className="thinking-state">
+			{leaving.map((line) => (
+				<span key={line.key} aria-hidden="true" className="thinking-line thinking-line-exit">
+					<ShimmerText className="truncate">{`· ${line.text}`}</ShimmerText>
+				</span>
+			))}
+			{shown.text ? (
+				<span
+					key={shown.key}
+					className={`thinking-line ${shown.entering ? "thinking-line-enter" : ""}`}
+				>
+					<ShimmerText className="truncate">{`· ${shown.text}`}</ShimmerText>
+				</span>
+			) : null}
+		</span>
 	);
 }

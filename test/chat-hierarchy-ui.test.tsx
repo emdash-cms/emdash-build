@@ -487,7 +487,9 @@ describe("chat transcript", () => {
 			{ id: "empty-reply", role: "assistant", parts: [] },
 		];
 		const view = render(<ChatPanel chat={chat([], { messages })} serverTurnActive />);
-		expect(screen.getByText("Working for").parentElement?.textContent).toBe("Working for 0s");
+		expect(screen.getByText("Working for").parentElement?.textContent).toBe(
+			"Working for 0s· Thinking…",
+		);
 		const rows = [...view.container.querySelector(".chat-messages-scroll")!.children];
 		expect(rows).toHaveLength(4);
 		expect(rows.at(-1)?.textContent).toContain("Working for");
