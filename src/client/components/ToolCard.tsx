@@ -1113,7 +1113,7 @@ export function ToolCard({
 									? "Screenshot could not load. Close and reopen to retry."
 									: thumbnail === undefined && loadPreviewThumbnail && shotId
 										? "Loading screenshot…"
-										: "Screenshot unavailable for this step. Back to site shows the current site."}
+										: "Screenshot unavailable for this step. The Site tab shows the current site."}
 							</p>
 						) : null}
 						{variant === "timeline" ? (

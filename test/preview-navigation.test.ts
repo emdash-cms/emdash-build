@@ -13,6 +13,7 @@ import {
 	previewSnapshotState,
 } from "../src/worker/preview-bridge.js";
 import {
+	displayPreviewPath,
 	mergePreviewRoutes,
 	normalizePreviewPath,
 	parsePreviewBridgeMessage,
@@ -29,6 +30,16 @@ describe("preview path normalization", () => {
 		expect(normalizePreviewPath("https://evil.test/a", "https://p.test")).toBeNull();
 		expect(normalizePreviewPath("/a\\b")).toBeNull();
 		expect(normalizePreviewPath(42)).toBeNull();
+	});
+
+	it("shows non-ASCII paths decoded and keeps invisible or spoofable characters encoded", () => {
+		expect(displayPreviewPath("/men%C3%BC/fr%C3%BChst%C3%BCck?q=%C3%A9")).toBe(
+			"/menü/frühstück?q=é",
+		);
+		expect(displayPreviewPath("/a%2Fb%3Fc")).toBe("/a%2Fb%3Fc");
+		expect(displayPreviewPath("/%E2%80%AEtxt.exe")).toBe("/%E2%80%AEtxt.exe");
+		expect(displayPreviewPath("/a%20b")).toBe("/a%20b");
+		expect(displayPreviewPath("/broken%E3%81")).toBe("/broken%E3%81");
 	});
 });
 
@@ -54,6 +65,26 @@ describe("preview bridge messages", () => {
 			snapshot: "live",
 			links: [{ path: "/work", label: "Work" }],
 		});
+	});
+
+	it("keeps the replace flag and a bounded document id", () => {
+		const message = parsePreviewBridgeMessage({
+			source: "emdash-preview",
+			type: "state",
+			path: "/menu?sort=new",
+			replace: true,
+			doc: "x".repeat(40),
+		});
+		expect(message).toMatchObject({ replace: true, doc: "x".repeat(32) });
+		expect(
+			parsePreviewBridgeMessage({
+				source: "emdash-preview",
+				type: "state",
+				path: "/",
+				replace: "yes",
+				doc: 7,
+			}),
+		).not.toHaveProperty("replace");
 	});
 
 	it("merges routes without replacing a known label", () => {
@@ -110,6 +141,40 @@ describe("preview bridge injection helpers", () => {
 			previewParentOrigin(new URL("http://4321-abc-tok.team.localhost:5173/"), "build.example.com"),
 		).toBe("http://team.localhost:5173");
 		expect(previewParentOrigin(new URL("https://build.emdashcms.com/"))).toBeNull();
+	});
+
+	it("tags each report with its document and marks replaceState", () => {
+		const posted: Record<string, unknown>[] = [];
+		const location = { pathname: "/menu", search: "", hash: "", href: "https://p.test/menu" };
+		const history = { pushState() {}, replaceState() {} };
+		const document = {
+			title: "Menu",
+			readyState: "loading",
+			addEventListener() {},
+			querySelectorAll: () => [],
+		};
+		const windowObject = {
+			parent: { postMessage: (message: Record<string, unknown>) => posted.push(message) },
+			addEventListener() {},
+		};
+		const script = previewBridgeScript({ parentOrigin: "https://build.test", snapshot: "live" });
+		const body = script.slice(script.indexOf(">") + 1, script.lastIndexOf("</script>"));
+		new Function("window", "location", "history", "document", body)(
+			windowObject,
+			location,
+			history,
+			document,
+		);
+		history.pushState();
+		location.search = "?sort=new";
+		history.replaceState();
+		expect(posted.map(({ path, replace }) => ({ path, replace }))).toEqual([
+			{ path: "/menu", replace: undefined },
+			{ path: "/menu", replace: undefined },
+			{ path: "/menu?sort=new", replace: true },
+		]);
+		expect(posted[0]?.doc).toMatch(/^[a-z0-9]+$/);
+		expect(new Set(posted.map(({ doc }) => doc)).size).toBe(1);
 	});
 
 	it("reports snapshot state and escapes the inline config", () => {

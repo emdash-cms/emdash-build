@@ -144,16 +144,6 @@ body {
 	background-color: var(--color-accent);
 }
 
-.build-details-header {
-	container-type: inline-size;
-}
-
-@container (max-width: 34rem) {
-	.build-details-title {
-		display: none;
-	}
-}
-
 /* Steps that arrive while the timeline is open fade and rise into place. */
 .timeline-row-in {
 	animation: timeline-row-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
@@ -255,21 +245,172 @@ body {
 	color: var(--color-text-primary);
 }
 
-/* Three balanced zones: view tabs, centered address controls, panel actions. */
-.preview-toolbar {
-	container-type: inline-size;
-	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+/* Workspace tabs over the preview. A tab's width comes from its label, never
+from selection or its badge, so choosing a tab moves nothing. */
+.preview-tab {
+	position: relative;
+	display: inline-flex;
+	flex: 0 1 auto;
+	min-width: 2.25rem;
+	max-width: 13.75rem;
 	align-items: center;
-	gap: 0.5rem;
+	height: 1.875rem;
+	overflow: hidden;
+	border-radius: 0.5625rem;
+	color: var(--color-text-secondary);
+	font-size: 0.8125rem;
+	font-weight: 500;
+	transition:
+		background-color 150ms ease,
+		color 150ms ease;
 }
 
-.preview-address-pill {
-	width: clamp(12rem, 42cqi, 28rem);
+.preview-tab:hover {
+	color: var(--color-text-primary);
+	background: color-mix(in oklch, var(--color-surface-sunken) 60%, transparent);
 }
 
-.preview-target-toggle {
-	display: flex;
+.preview-tab[data-selected] {
+	color: var(--color-text-primary);
+	background: var(--color-surface-sunken);
+}
+
+.preview-tab-button {
+	display: inline-flex;
+	min-width: 0;
+	height: 100%;
+	align-items: center;
+	gap: 0.4375rem;
+	padding: 0 0.6875rem 0 0.5625rem;
+	border-radius: inherit;
+	outline: none;
+}
+
+.preview-tab-button > svg {
+	flex: none;
+}
+
+.preview-tab-button:focus-visible {
+	outline: 2px solid var(--color-accent);
+	outline-offset: -2px;
+}
+
+.preview-tab-button[aria-disabled="true"] {
+	cursor: not-allowed;
+	opacity: 0.4;
+}
+
+.preview-tab:has(.preview-tab-close) .preview-tab-button {
+	padding-right: 0.375rem;
+}
+
+.preview-tab-close {
+	display: grid;
+	flex: none;
+	place-items: center;
+	width: 1rem;
+	height: 1rem;
+	margin-right: 0.4375rem;
+	border-radius: 0.25rem;
+	opacity: 0;
+	transition:
+		opacity 150ms ease,
+		background-color 150ms ease;
+}
+
+.preview-tab:hover .preview-tab-close,
+.preview-tab[data-selected] .preview-tab-close,
+.preview-tab-close:focus-visible {
+	opacity: 0.65;
+}
+
+.preview-tab-close:hover {
+	opacity: 1;
+	background: color-mix(in oklch, var(--color-text-primary) 10%, transparent);
+}
+
+.preview-tab-close:focus-visible {
+	outline: 2px solid var(--color-accent);
+	outline-offset: 0;
+}
+
+@media (hover: none) {
+	.preview-tab-close {
+		opacity: 0.65;
+	}
+}
+
+/* The badge centres on the close button's slot and gives way to it on hover;
+"9+" overhangs the slot a little to the left. */
+.preview-tab-badge {
+	position: absolute;
+	top: 50%;
+	right: 0.9375rem;
+	display: inline-grid;
+	place-items: center;
+	min-width: 1rem;
+	height: 1rem;
+	padding: 0 0.1875rem;
+	border-radius: 0.5rem;
+	background: var(--color-accent);
+	color: white;
+	font-size: 10px;
+	font-weight: 650;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+	pointer-events: none;
+	translate: 50% -50%;
+	transition: opacity 150ms ease;
+}
+
+.preview-tab:has(.preview-tab-badge):not(:hover, :focus-within) .preview-tab-close {
+	opacity: 0;
+}
+
+.preview-tab:is(:hover, :has(.preview-tab-close:focus-visible)) .preview-tab-badge {
+	opacity: 0;
+}
+
+@media (hover: none) {
+	.preview-tab:has(.preview-tab-badge) .preview-tab-close {
+		visibility: hidden;
+	}
+
+	.preview-tab:hover .preview-tab-badge {
+		opacity: 1;
+	}
+}
+
+/* Draft/Live chip at the start of the address pill; Live reads green. */
+.preview-chip {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	gap: 0.1875rem;
+	height: 1.5rem;
+	min-width: 3.4375rem;
+	justify-content: space-between;
+	padding: 0 0.375rem 0 0.5625rem;
+	border-radius: 0.75rem;
+	background: var(--color-surface-sunken);
+	color: var(--color-text-secondary);
+	font-size: 11.5px;
+	font-weight: 600;
+	line-height: 1;
+}
+
+.preview-chip[data-target="live"] {
+	background: color-mix(in oklch, var(--color-success) 16%, transparent);
+	color: var(--color-success);
+}
+
+.preview-chip:focus-visible {
+	outline: 2px solid var(--color-accent);
+	outline-offset: 1px;
+}
+
+.preview-browser-row {
+	container-type: inline-size;
 }
 
 /* Same width and left edge as the address pill so the columns line up. */
@@ -319,29 +460,55 @@ body {
 	}
 }
 
-@container (max-width: 44rem) {
-	.preview-target-toggle {
-		display: none;
+.preview-tab-row {
+	container-type: inline-size;
+}
+
+/* When the labels can't all fit, every tab shows its icon alone. The choice
+depends on the row width and the tab count, never on which tab is shown. */
+@container (max-width: 23rem) {
+	.preview-tab:not(:has(.preview-tab-close)) .preview-tab-button {
+		padding: 0 0.625rem;
+	}
+
+	.preview-tab-label {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 }
 
-@container (max-width: 36rem) {
-	.preview-toolbar {
-		grid-template-columns: auto minmax(0, 1fr) auto;
+@container (max-width: 28.5rem) {
+	.preview-tablist:has(> :nth-child(4))
+		.preview-tab:not(:has(.preview-tab-close))
+		.preview-tab-button {
+		padding: 0 0.625rem;
 	}
 
-	.preview-address-pill {
-		width: 100%;
+	.preview-tablist:has(> :nth-child(4)) .preview-tab-label {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
+}
 
+@container (max-width: 30rem) {
 	.preview-device-menu {
 		display: none;
 	}
 }
 
-@container (max-width: 24rem) {
-	.preview-open-external {
-		display: none;
+@media (prefers-reduced-motion: reduce) {
+	.preview-tab,
+	.preview-tab-close,
+	.preview-tab-badge {
+		transition: none;
 	}
 }
 

@@ -1,39 +1,37 @@
-import { ArrowClockwise } from "@phosphor-icons/react/ArrowClockwise";
 import { CaretDown } from "@phosphor-icons/react/CaretDown";
 import { Check } from "@phosphor-icons/react/Check";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { Combobox } from "@base-ui/react/combobox";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import {
+	displayPreviewPath,
 	normalizePreviewPath,
 	previewDocumentPath,
 	type PreviewLink,
 } from "../../shared/preview-navigation.js";
 
 /**
- * Pill-shaped address control: reload on the left, the current route as a
- * trigger for a searchable route list. Typing any path offers "Go to" it.
+ * Pill-shaped address control: an optional leading control, then the current
+ * route as a trigger for a searchable route list. Typing any path offers "Go to" it.
  *
- * The pill, search row and list rows share one geometry: a 24px icon column
- * after a 4px inset, then text at the same x, so everything lines up.
+ * The search row and list rows share one geometry: a 24px icon column after
+ * a 4px inset, then text at the same x, so they line up.
  */
 export function PreviewAddressBar({
 	label,
 	path,
 	routes,
-	loading,
 	stale,
 	disabled,
-	onReload,
+	leading,
 	onNavigate,
 }: {
 	label: string;
 	path?: string;
 	routes: PreviewLink[];
-	loading: boolean;
 	stale: boolean;
 	disabled: boolean;
-	onReload?: () => void;
+	leading?: ReactNode;
 	onNavigate: (path: string) => void;
 }) {
 	const anchorRef = useRef<HTMLDivElement>(null);
@@ -61,34 +59,24 @@ export function PreviewAddressBar({
 			onValueChange={(value) => {
 				if (typeof value === "string") onNavigate(value);
 			}}
+			itemToStringLabel={displayPreviewPath}
 			autoHighlight
 			disabled={disabled}
 		>
 			<div
 				ref={anchorRef}
 				data-open={open || undefined}
-				className="preview-address-pill group flex h-8 min-w-0 items-center gap-2 rounded-full border border-border bg-surface-raised pl-1 pr-2.5 transition-colors duration-150 hover:border-border-strong data-open:border-border-strong"
+				className={`preview-address-pill group flex h-8 min-w-0 flex-1 items-center gap-2 rounded-full border border-border bg-surface-raised pr-2.5 ${leading ? "pl-1" : "pl-3"} transition-colors duration-150 hover:border-border-strong data-open:border-border-strong`}
 			>
-				<button
-					type="button"
-					onClick={onReload}
-					disabled={!onReload}
-					className="flex size-6 shrink-0 items-center justify-center rounded-full text-text-secondary transition-colors duration-150 hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
-					title={onReload ? "Reload preview" : "Choose a page to reload the live site"}
-					aria-label="Reload preview"
-				>
-					<ArrowClockwise
-						size={14}
-						weight="bold"
-						className={loading ? "animate-spin motion-reduce:animate-none" : undefined}
-					/>
-				</button>
+				{leading}
 				<Combobox.Trigger
 					className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-sm text-text-primary outline-none focus-visible:underline disabled:cursor-default disabled:text-text-secondary"
 					aria-label={`Choose page, current page ${label}`}
 					title={disabled ? undefined : "Choose page"}
 				>
-					<span className="min-w-0 flex-1 truncate">{label}</span>
+					<span className="min-w-0 flex-1 truncate" title={path ? label : undefined}>
+						{label}
+					</span>
 					{stale ? (
 						<span
 							className="size-1.5 shrink-0 rounded-full bg-warning"
@@ -139,7 +127,7 @@ export function PreviewAddressBar({
 											</Combobox.ItemIndicator>
 										</span>
 										<span className="min-w-0 flex-1 truncate">
-											{known ? item : `Go to ${item}`}
+											{known ? displayPreviewPath(item) : `Go to ${displayPreviewPath(item)}`}
 										</span>
 										{detail ? (
 											<span className="max-w-[45%] shrink-0 truncate text-xs text-text-tertiary">

@@ -15,7 +15,6 @@ import {
 	withoutEmptyReplies,
 } from "../src/client/components/BuildDetails.js";
 import { ChatPanel } from "../src/client/components/ChatPanel.js";
-import { PreviewDetailsStage } from "../src/client/components/PreviewDetailsStage.js";
 import {
 	initialGenerationForDisplay,
 	projectInitialGeneration,
@@ -138,24 +137,28 @@ function Workspace({
 				selectedDetailsId={selected?.id ?? detailsId}
 			/>
 			<div className="relative">
-				<PreviewDetailsStage
-					details={
-						detailsId ? (
-							<BuildDetails
-								message={selected}
-								streaming={activity.streaming}
-								live={activity.live}
-								status={activity.status}
-								onClose={() => {
-									detailsAnchor.current = null;
-									setDetailsId(null);
-								}}
-							/>
-						) : null
-					}
-				>
+				<div hidden={Boolean(detailsId)}>
 					<iframe title="Site preview" src="about:blank" />
-				</PreviewDetailsStage>
+				</div>
+				{detailsId ? (
+					<>
+						<button
+							type="button"
+							onClick={() => {
+								detailsAnchor.current = null;
+								setDetailsId(null);
+							}}
+						>
+							Close Activity
+						</button>
+						<BuildDetails
+							message={selected}
+							streaming={activity.streaming}
+							live={activity.live}
+							status={activity.status}
+						/>
+					</>
+				) : null}
 			</div>
 		</div>
 	);
@@ -592,7 +595,6 @@ describe("initial generation activity", () => {
 					]).messages[0]
 				}
 				streaming={false}
-				onClose={vi.fn()}
 			/>,
 		);
 		expect(screen.getByText("Building the homepage.")).toBeTruthy();
@@ -659,7 +661,6 @@ describe("initial generation activity", () => {
 				}
 				streaming={false}
 				live={false}
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -705,7 +706,6 @@ describe("initial generation activity", () => {
 				}
 				streaming
 				live
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -752,7 +752,6 @@ describe("initial generation activity", () => {
 				}
 				streaming={false}
 				live={false}
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -796,7 +795,6 @@ describe("initial generation activity", () => {
 				}
 				streaming={false}
 				live={false}
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -837,7 +835,6 @@ describe("initial generation activity", () => {
 				}
 				streaming
 				live
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -899,7 +896,6 @@ describe("initial generation activity", () => {
 				}
 				streaming={false}
 				live={false}
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -938,7 +934,6 @@ describe("initial generation activity", () => {
 				}
 				streaming
 				live
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -977,7 +972,6 @@ describe("initial generation activity", () => {
 				}
 				streaming={false}
 				live={false}
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -1272,12 +1266,7 @@ describe("initial generation activity", () => {
 
 	it("puts the live status on the same marker and label columns as timeline steps", async () => {
 		const view = render(
-			<BuildDetails
-				message={undefined}
-				streaming
-				status="Running initial setup..."
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={undefined} streaming status="Running initial setup..." />,
 		);
 		const expectStepGeometry = (row: HTMLElement, text: string) => {
 			expect(row.textContent).toBe(text);
@@ -1297,7 +1286,7 @@ describe("initial generation activity", () => {
 		const liveStep = () => document.querySelector<HTMLElement>("[data-live-step]")!;
 		expectStepGeometry(liveStep(), "Running initial setup...");
 		expect(screen.getByRole("status").textContent).toBe("Running initial setup...");
-		view.rerender(<BuildDetails message={undefined} streaming onClose={vi.fn()} />);
+		view.rerender(<BuildDetails message={undefined} streaming />);
 		expectStepGeometry(liveStep(), "Getting started…");
 		expect(screen.getByRole("status").textContent).toBe("Getting started…");
 	});
@@ -1318,12 +1307,7 @@ describe("initial generation activity", () => {
 		const message = (parts: unknown[]) =>
 			chat([{ id: "assistant-live", role: "assistant", parts }]).messages[0];
 		const view = render(
-			<BuildDetails
-				message={message([batch])}
-				streaming
-				status="Writing 5 entries..."
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={message([batch])} streaming status="Writing 5 entries..." />,
 		);
 		const details = screen.getByRole("region", { name: "Build activity" });
 		expect(details.querySelectorAll(".build-details-step:not([data-live-step])")).toHaveLength(1);
@@ -1338,12 +1322,7 @@ describe("initial generation activity", () => {
 
 		// Two running steps: the status cannot be attributed, so it gets its own row.
 		view.rerender(
-			<BuildDetails
-				message={message([read, batch])}
-				streaming
-				status="Writing 5 entries..."
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={message([read, batch])} streaming status="Writing 5 entries..." />,
 		);
 		expect(details.querySelectorAll(".build-details-step:not([data-live-step])")).toHaveLength(2);
 		expect(openLiveRow(details)).toBe("Writing 5 entries...");
@@ -1381,7 +1360,6 @@ describe("initial generation activity", () => {
 				live
 				resumingPreview={props.resumingPreview}
 				status="Restarting dev server..."
-				onClose={vi.fn()}
 			/>
 		);
 		const detail = () =>
@@ -1445,7 +1423,6 @@ describe("initial generation activity", () => {
 						]).messages[0]
 					}
 					streaming={false}
-					onClose={vi.fn()}
 				/>,
 			);
 			const html = view.container.querySelector(".build-details-marker")?.innerHTML;
@@ -1533,7 +1510,7 @@ describe("initial generation activity", () => {
 		expect(screen.getByRole("region", { name: "Build activity" }).textContent).toContain(
 			"Your site is ready.",
 		);
-		await user.click(screen.getByRole("button", { name: "Back to site" }));
+		await user.click(screen.getByRole("button", { name: "Close Activity" }));
 		expect(screen.queryByRole("region", { name: "Build activity" })).toBeNull();
 		expect(screen.queryByText("Your site is ready.")).toBeNull();
 	});
@@ -1694,8 +1671,7 @@ describe("build details handoff", () => {
 		const preview = screen.getByTitle("Site preview");
 		await user.click(screen.getByRole("button", { name: "View activity" }));
 		expect(screen.getByRole("status").textContent).toContain("Opening a blank site canvas");
-		expect(preview.parentElement?.hasAttribute("inert")).toBe(true);
-		expect(preview.parentElement?.getAttribute("aria-hidden")).toBe("true");
+		expect(preview.closest("[hidden]")).toBeTruthy();
 
 		view.rerender(
 			<Workspace messages={[firstMessage, buildMessage]} status="Reviewing the preview…" />,
@@ -1705,9 +1681,9 @@ describe("build details handoff", () => {
 		expect(screen.getByRole("status").textContent).toContain("Reviewing the preview");
 		expect(screen.getByTitle("Site preview")).toBe(preview);
 
-		await user.click(screen.getByRole("button", { name: "Back to site" }));
+		await user.click(screen.getByRole("button", { name: "Close Activity" }));
 		expect(screen.queryByRole("region", { name: "Build activity" })).toBeNull();
-		expect(preview.parentElement?.hasAttribute("inert")).toBe(false);
+		expect(preview.closest("[hidden]")).toBeNull();
 		expect(screen.getByTitle("Site preview")).toBe(preview);
 	});
 
@@ -1762,7 +1738,7 @@ describe("build details handoff", () => {
 		);
 		await user.click(actions[1]!);
 		expect(screen.getByRole("region", { name: "Build activity" })).toBeTruthy();
-		await user.click(screen.getByRole("button", { name: "Back to site" }));
+		await user.click(screen.getByRole("button", { name: "Close Activity" }));
 		expect(screen.queryByRole("region", { name: "Build activity" })).toBeNull();
 	});
 
@@ -1786,9 +1762,7 @@ describe("build details handoff", () => {
 
 	it("does not yank a reader to the bottom when new activity streams", () => {
 		const message = chat([buildMessage]).messages[0];
-		const view = render(
-			<BuildDetails message={message} streaming status="Checking pages…" onClose={vi.fn()} />,
-		);
+		const view = render(<BuildDetails message={message} streaming status="Checking pages…" />);
 		const scroll = view.container.querySelector<HTMLElement>(".build-details > div:last-child")!;
 		Object.defineProperties(scroll, {
 			scrollHeight: { configurable: true, value: 1000 },
@@ -1796,9 +1770,7 @@ describe("build details handoff", () => {
 		});
 		scroll.scrollTop = 100;
 		fireEvent.scroll(scroll);
-		view.rerender(
-			<BuildDetails message={message} streaming status="Finishing pages…" onClose={vi.fn()} />,
-		);
+		view.rerender(<BuildDetails message={message} streaming status="Finishing pages…" />);
 		expect(scroll.scrollTop).toBe(100);
 	});
 
@@ -1881,17 +1853,10 @@ describe("build details handoff", () => {
 		]).messages;
 		expect(setupAnswerForDetails(withLaterQuestionnaire, "assistant-build")).toBe("Editorial");
 		expect(setupAnswerForDetails(withLaterQuestionnaire, "assistant-later-build")).toBe("Modern");
-		const view = render(<BuildDetails message={messages[1]} streaming={false} onClose={vi.fn()} />);
+		const view = render(<BuildDetails message={messages[1]} streaming={false} />);
 		expect(screen.getByText("Design questions")).toBeTruthy();
 		expect(screen.getByText("Which style should I build?")).toBeTruthy();
-		view.rerender(
-			<BuildDetails
-				message={messages[3]}
-				streaming={false}
-				setupAnswer="Editorial"
-				onClose={vi.fn()}
-			/>,
-		);
+		view.rerender(<BuildDetails message={messages[3]} streaming={false} setupAnswer="Editorial" />);
 		expect(screen.getByText("Questions answered")).toBeTruthy();
 		expect(screen.getByText("Editorial")).toBeTruthy();
 		view.rerender(
@@ -1901,7 +1866,6 @@ describe("build details handoff", () => {
 				setupAnswer={
 					"Here are my answers:\n\nQ: Which style should I build?\nA: Dramatic one-sheet"
 				}
-				onClose={vi.fn()}
 			/>,
 		);
 		expect(screen.getByText("Which style should I build?")).toBeTruthy();
@@ -1914,7 +1878,6 @@ describe("build details handoff", () => {
 				setupAnswer={
 					"Here are my answers:\n\nQ: Which style?\nA: Warm and quiet\n\nWith a long introduction\n\nQ: Which audience?\nA: Readers\n\nUse your recommended defaults for any questions I skipped."
 				}
-				onClose={vi.fn()}
 			/>,
 		);
 		expect(screen.getByText(/Warm and quiet\s+With a long introduction/)).toBeTruthy();
@@ -2089,7 +2052,6 @@ describe("build details handoff", () => {
 					message={chat([screenshotMessage]).messages[0]}
 					streaming={false}
 					loadPreviewThumbnail={loadPreviewThumbnail}
-					onClose={vi.fn()}
 				/>
 			</>,
 		);
@@ -2106,13 +2068,7 @@ describe("build details handoff", () => {
 	});
 
 	it("shows one timeline of every step with no view switcher", () => {
-		render(
-			<BuildDetails
-				message={chat([buildMessage]).messages[0]}
-				streaming={false}
-				onClose={vi.fn()}
-			/>,
-		);
+		render(<BuildDetails message={chat([buildMessage]).messages[0]} streaming={false} />);
 		expect(screen.queryByRole("tablist")).toBeNull();
 		expect(screen.queryByRole("tab")).toBeNull();
 		expect(screen.getByRole("button", { name: "Thought" })).toBeTruthy();
@@ -2340,7 +2296,7 @@ describe("live timeline", () => {
 		vi.useFakeTimers();
 		try {
 			const details = (parts: unknown[], live = true) => (
-				<BuildDetails message={reply(parts)} streaming={live} live={live} onClose={vi.fn()} />
+				<BuildDetails message={reply(parts)} streaming={live} live={live} />
 			);
 			// Opened during a pause: the row is already there.
 			const view = render(details([done]));
@@ -2391,7 +2347,7 @@ describe("live timeline", () => {
 		vi.useFakeTimers();
 		try {
 			const details = (status?: string) => (
-				<BuildDetails message={reply([done])} streaming live status={status} onClose={vi.fn()} />
+				<BuildDetails message={reply([done])} streaming live status={status} />
 			);
 			const view = render(details("Connecting to CMS..."));
 			expect(liveRow().dataset.open).toBe("true");
@@ -2412,7 +2368,6 @@ describe("live timeline", () => {
 				})}
 				streaming={false}
 				live={false}
-				onClose={vi.fn()}
 			/>,
 		);
 		expect(screen.queryByText("Verbose build notes")).toBeNull();
@@ -2434,7 +2389,7 @@ describe("live timeline", () => {
 			},
 		);
 		const finished = render(
-			<BuildDetails message={reply([done])} streaming={false} live={false} onClose={vi.fn()} />,
+			<BuildDetails message={reply([done])} streaming={false} live={false} />,
 		);
 		const scroll = () => document.querySelector<HTMLElement>(".build-details > div:last-child")!;
 		let height = 900;
@@ -2450,7 +2405,7 @@ describe("live timeline", () => {
 		finished.unmount();
 
 		// While following live work, selecting text keeps following...
-		render(<BuildDetails message={reply([done, running])} streaming live onClose={vi.fn()} />);
+		render(<BuildDetails message={reply([done, running])} streaming live />);
 		height = 900;
 		Object.defineProperties(scroll(), {
 			scrollHeight: { configurable: true, get: () => height },
@@ -2473,14 +2428,10 @@ describe("live timeline", () => {
 		const long = "Writing the gallery page with care. ".repeat(60);
 		const grouped = (state: string) =>
 			reply([{ type: "text", text: long, state }], { initialGenerationStatus: "building" });
-		const view = render(
-			<BuildDetails message={grouped("streaming")} streaming live onClose={vi.fn()} />,
-		);
+		const view = render(<BuildDetails message={grouped("streaming")} streaming live />);
 		expect(screen.queryByText("Verbose build notes")).toBeNull();
 		expect(document.querySelector(".build-details")?.textContent).toContain("Writing the gallery");
-		view.rerender(
-			<BuildDetails message={grouped("done")} streaming={false} live={false} onClose={vi.fn()} />,
-		);
+		view.rerender(<BuildDetails message={grouped("done")} streaming={false} live={false} />);
 		expect(screen.queryByText("Verbose build notes")).toBeNull();
 		expect(document.querySelector(".build-details")?.textContent).not.toContain(
 			"Writing the gallery",
@@ -2489,23 +2440,19 @@ describe("live timeline", () => {
 
 	it("follows new work that starts after opening an idle, short timeline", () => {
 		let height = 200;
-		const view = render(
-			<BuildDetails message={reply([done])} streaming={false} live={false} onClose={vi.fn()} />,
-		);
+		const view = render(<BuildDetails message={reply([done])} streaming={false} live={false} />);
 		const scroll = view.container.querySelector<HTMLElement>(".build-details > div:last-child")!;
 		Object.defineProperties(scroll, {
 			scrollHeight: { configurable: true, get: () => height },
 			clientHeight: { configurable: true, value: 200 },
 		});
 		height = 900;
-		view.rerender(
-			<BuildDetails message={reply([done, running])} streaming live onClose={vi.fn()} />,
-		);
+		view.rerender(<BuildDetails message={reply([done, running])} streaming live />);
 		expect(scroll.scrollTop).toBe(900);
 	});
 
 	it("uses the active row instead of a redundant Live badge", () => {
-		render(<BuildDetails message={reply([running])} streaming live onClose={vi.fn()} />);
+		render(<BuildDetails message={reply([running])} streaming live />);
 		expect(screen.queryByText("Live")).toBeNull();
 		expect(document.querySelector('[data-tool-state="active"] .shimmer-text')).toBeTruthy();
 	});
@@ -2527,18 +2474,12 @@ describe("streamed rows", () => {
 		const first = { type: "text", text: "First note." };
 		const second = { type: "text", text: "Second note." };
 		const view = render(
-			<BuildDetails
-				message={reply([first, second, wrote(1)])}
-				streaming={false}
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={reply([first, second, wrote(1)])} streaming={false} />,
 		);
 		const step = screen.getByRole("button", { name: "Wrote src/pages/page-1.astro" });
 		await user.click(step);
 		expect(step.getAttribute("aria-expanded")).toBe("true");
-		view.rerender(
-			<BuildDetails message={reply([second, wrote(1)])} streaming={false} onClose={vi.fn()} />,
-		);
+		view.rerender(<BuildDetails message={reply([second, wrote(1)])} streaming={false} />);
 		expect(screen.getByRole("button", { name: "Wrote src/pages/page-1.astro" })).toBe(step);
 		expect(step.getAttribute("aria-expanded")).toBe("true");
 	});
@@ -2550,18 +2491,13 @@ describe("streamed rows", () => {
 			<BuildDetails
 				message={reply([thought("Plan"), wrote(1), thought("Check the page")])}
 				streaming={false}
-				onClose={vi.fn()}
 			/>,
 		);
 		const later = screen.getAllByRole("button", { name: "Thought" })[1]!;
 		await user.click(later);
 		expect(later.getAttribute("aria-expanded")).toBe("true");
 		view.rerender(
-			<BuildDetails
-				message={reply([wrote(1), thought("Check the page")])}
-				streaming={false}
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={reply([wrote(1), thought("Check the page")])} streaming={false} />,
 		);
 		expect(screen.getByRole("button", { name: "Thought" })).toBe(later);
 		expect(later.getAttribute("aria-expanded")).toBe("true");
@@ -2571,32 +2507,23 @@ describe("streamed rows", () => {
 			<BuildDetails
 				message={reply([wrote(1), thought(""), thought("Check the page")])}
 				streaming={false}
-				onClose={vi.fn()}
 			/>,
 		);
 		view.rerender(
-			<BuildDetails
-				message={reply([wrote(1), thought("Check the page")])}
-				streaming={false}
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={reply([wrote(1), thought("Check the page")])} streaming={false} />,
 		);
 		expect(screen.getByRole("button", { name: "Thought" })).toBe(later);
 		expect(later.getAttribute("aria-expanded")).toBe("true");
 	});
 
 	it("animates only rows that arrive after the timeline opens", () => {
-		const view = render(
-			<BuildDetails message={reply([wrote(1)])} streaming live onClose={vi.fn()} />,
-		);
+		const view = render(<BuildDetails message={reply([wrote(1)])} streaming live />);
 		const rowOf = (n: number) =>
 			screen
 				.getByRole("button", { name: `Wrote src/pages/page-${n}.astro` })
 				.closest(".build-details-step")!;
 		expect(rowOf(1).classList).not.toContain("timeline-row-in");
-		view.rerender(
-			<BuildDetails message={reply([wrote(1), wrote(2)])} streaming live onClose={vi.fn()} />,
-		);
+		view.rerender(<BuildDetails message={reply([wrote(1), wrote(2)])} streaming live />);
 		expect(rowOf(1).classList).not.toContain("timeline-row-in");
 		expect(rowOf(2).classList).toContain("timeline-row-in");
 	});
@@ -2604,25 +2531,16 @@ describe("streamed rows", () => {
 	it("holds rows while a reconnect replays the running reply", () => {
 		const earlier = wrote(1);
 		const latest = wrote(2);
-		const view = render(
-			<BuildDetails message={reply([earlier, latest])} streaming live onClose={vi.fn()} />,
-		);
+		const view = render(<BuildDetails message={reply([earlier, latest])} streaming live />);
 		const names = () =>
 			[...document.querySelectorAll("[data-tool-state] button")].map((button) =>
 				button.getAttribute("aria-label"),
 			);
 		expect(names()).toHaveLength(2);
 		// The replay empties the streaming reply before refilling it at once.
-		view.rerender(<BuildDetails message={reply([])} streaming live onClose={vi.fn()} />);
+		view.rerender(<BuildDetails message={reply([])} streaming live />);
 		expect(names()).toHaveLength(2);
-		view.rerender(
-			<BuildDetails
-				message={reply([earlier, latest, wrote(3)])}
-				streaming
-				live
-				onClose={vi.fn()}
-			/>,
-		);
+		view.rerender(<BuildDetails message={reply([earlier, latest, wrote(3)])} streaming live />);
 		expect(names()).toHaveLength(3);
 		// A reply that still has parts shows them as they are, never a stale copy:
 		// the library collapses a replayed duplicate note, and text keeps streaming.
@@ -2632,23 +2550,16 @@ describe("streamed rows", () => {
 				message={reply([earlier, note("Adding"), note("Adding the map")])}
 				streaming
 				live
-				onClose={vi.fn()}
 			/>,
 		);
 		view.rerender(
-			<BuildDetails
-				message={reply([earlier, note("Adding the map")])}
-				streaming
-				live
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={reply([earlier, note("Adding the map")])} streaming live />,
 		);
 		view.rerender(
 			<BuildDetails
 				message={reply([earlier, note("Adding the map and its pins")])}
 				streaming
 				live
-				onClose={vi.fn()}
 			/>,
 		);
 		const text = document.querySelector(".build-details")!.textContent!;
@@ -2656,9 +2567,7 @@ describe("streamed rows", () => {
 		expect(text).toContain("Adding the map and its");
 		expect(text.match(/Adding/g)).toHaveLength(1);
 		// A settled reply shows what it has.
-		view.rerender(
-			<BuildDetails message={reply([earlier])} streaming={false} live={false} onClose={vi.fn()} />,
-		);
+		view.rerender(<BuildDetails message={reply([earlier])} streaming={false} live={false} />);
 		expect(names()).toHaveLength(1);
 	});
 });

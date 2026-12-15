@@ -872,8 +872,11 @@ describe("application boot", () => {
 		await user.click(await screen.findByRole("button", { name: "View activity" }));
 		const preview = document.querySelector(".project-preview .preview-reveal");
 		expect(preview).toBeTruthy();
-		expect(document.querySelector(".project-preview [inert]")).toContain(preview);
-		expect(document.activeElement).toBe(screen.getByRole("button", { name: "Back to site" }));
+		const sitePanel = document.getElementById(
+			screen.getByRole("tab", { name: "Site" }).getAttribute("aria-controls")!,
+		);
+		expect(sitePanel?.hidden).toBe(true);
+		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Activity" }));
 		await user.click(screen.getByRole("button", { name: "Reviewed the preview" }));
 		await screen.findByRole("img", { name: "Preview screenshot captured during this step" });
 		expect(agentCall).toHaveBeenCalledWith("getPreviewThumbnail", [
@@ -886,9 +889,11 @@ describe("application boot", () => {
 		expect(activity.getAttribute("aria-current")).toBe("true");
 		await user.click(activity);
 		expect(screen.getByRole("region", { name: "Build activity" })).toBeTruthy();
-		await user.click(screen.getByRole("button", { name: "Back to site" }));
+		await user.click(screen.getByRole("button", { name: "Close Activity" }));
 		expect(screen.queryByRole("region", { name: "Build activity" })).toBeNull();
+		expect(screen.queryByRole("tab", { name: "Activity" })).toBeNull();
 		expect(document.querySelector(".project-preview .preview-reveal")).toBe(preview);
+		expect(sitePanel?.hidden).toBe(false);
 		await user.click(activity);
 
 		act(() => {
@@ -897,10 +902,16 @@ describe("application boot", () => {
 		});
 		expect(screen.getByRole("region", { name: "Build activity" })).toBeTruthy();
 		expect(document.getElementById("project-chat")?.hasAttribute("inert")).toBe(true);
+		// With the compact preview closed, Escape leaves the hidden Activity tab alone.
+		await user.click(screen.getByRole("button", { name: "Close preview" }));
+		fireEvent.keyDown(window, { key: "Escape" });
+		await user.click(screen.getByRole("button", { name: "Show preview" }));
+		expect(screen.getByRole("region", { name: "Build activity" })).toBeTruthy();
 		fireEvent.keyDown(window, { key: "Escape" });
 		expect(screen.queryByRole("region", { name: "Build activity" })).toBeNull();
 		expect(document.querySelector(".project-preview .preview-reveal")).toBe(preview);
-		expect(document.querySelector(".project-preview [inert]")).toBeNull();
+		expect(sitePanel?.isConnected).toBe(true);
+		expect(sitePanel?.hidden).toBe(false);
 		await waitFor(() =>
 			expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Site" })),
 		);

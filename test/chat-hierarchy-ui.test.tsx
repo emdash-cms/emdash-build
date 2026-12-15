@@ -95,7 +95,7 @@ describe("chat transcript", () => {
 		expect(screen.queryByText(/iceland landscape/)).toBeNull();
 		transcript.unmount();
 
-		render(<BuildDetails message={assistant} streaming={false} onClose={vi.fn()} />);
+		render(<BuildDetails message={assistant} streaming={false} />);
 		expect(screen.getByRole("button", { name: "Read file src/pages/index.astro" })).toBeTruthy();
 		expect(screen.getByText("I’ve verified the current homepage source.")).toBeTruthy();
 		expect(screen.getByText("The homepage hero update is ready.")).toBeTruthy();
@@ -129,26 +129,16 @@ describe("chat transcript", () => {
 			{ type: "text", text, state: "streaming" },
 		];
 		const view = render(
-			<BuildDetails
-				message={chat(activeParts(prefixes[0]!)).messages[0]}
-				streaming
-				live
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={chat(activeParts(prefixes[0]!)).messages[0]} streaming live />,
 		);
 
 		for (const prefix of prefixes) {
 			view.rerender(
-				<BuildDetails
-					message={chat(activeParts(prefix)).messages[0]}
-					streaming
-					live
-					onClose={vi.fn()}
-				/>,
+				<BuildDetails message={chat(activeParts(prefix)).messages[0]} streaming live />,
 			);
 			expect(view.container.textContent).not.toContain(prefix);
 		}
-		view.rerender(<BuildDetails message={chat([]).messages[0]} streaming live onClose={vi.fn()} />);
+		view.rerender(<BuildDetails message={chat([]).messages[0]} streaming live />);
 		expect(view.container.textContent).not.toContain("recipientname");
 		view.rerender(
 			<BuildDetails
@@ -160,7 +150,6 @@ describe("chat transcript", () => {
 				}
 				streaming={false}
 				live={false}
-				onClose={vi.fn()}
 			/>,
 		);
 		expect(view.container.textContent).not.toContain("recipientname");
@@ -187,7 +176,6 @@ describe("chat transcript", () => {
 				<BuildDetails
 					message={chat([{ type: "text", text: json }]).messages[0]}
 					streaming={false}
-					onClose={vi.fn()}
 				/>,
 			);
 			expect(details.container.textContent).toContain(`"${key}"`);
@@ -219,7 +207,6 @@ describe("chat transcript", () => {
 					]).messages[0]
 				}
 				streaming={false}
-				onClose={vi.fn()}
 			/>,
 		);
 
@@ -262,7 +249,6 @@ describe("chat transcript", () => {
 						.messages[0]
 				}
 				streaming={false}
-				onClose={vi.fn()}
 			/>,
 		);
 		expect(
@@ -275,11 +261,7 @@ describe("chat transcript", () => {
 	it("keeps expanded action details stable as new actions arrive", async () => {
 		const user = userEvent.setup();
 		const view = render(
-			<BuildDetails
-				message={chat([tool(1), tool(2)]).messages[0]}
-				streaming={false}
-				onClose={vi.fn()}
-			/>,
+			<BuildDetails message={chat([tool(1), tool(2)]).messages[0]} streaming={false} />,
 		);
 		const expanded = screen.getByRole("button", { name: "Wrote src/page-2.astro" });
 		await user.click(expanded);
@@ -288,7 +270,6 @@ describe("chat transcript", () => {
 			<BuildDetails
 				message={chat([tool(1), tool(2), { type: "step-start" }, tool(3)]).messages[0]}
 				streaming={false}
-				onClose={vi.fn()}
 			/>,
 		);
 		expect(screen.getByRole("button", { name: "Wrote src/page-2.astro" })).toBe(expanded);
@@ -319,7 +300,6 @@ describe("chat transcript", () => {
 					).messages[0]
 				}
 				streaming
-				onClose={vi.fn()}
 			/>,
 		);
 

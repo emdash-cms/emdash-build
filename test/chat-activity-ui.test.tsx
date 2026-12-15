@@ -85,7 +85,7 @@ describe("active chat activity", () => {
 		);
 		await user.click(screen.getByRole("button", { name: "Reviewed the preview" }));
 		await screen.findByText(
-			"Screenshot unavailable for this step. Back to site shows the current site.",
+			"Screenshot unavailable for this step. The Site tab shows the current site.",
 		);
 		expect(
 			screen.queryByRole("img", { name: "Preview screenshot captured during this step" }),

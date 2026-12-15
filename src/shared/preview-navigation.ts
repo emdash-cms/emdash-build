@@ -20,6 +20,10 @@ export type PreviewBridgeMessage =
 			title: string;
 			snapshot: PreviewSnapshot;
 			links?: PreviewLink[];
+			/** The page replaced its history entry rather than adding one. */
+			replace?: boolean;
+			/** Names the document that sent the report; a new document gets a new id. */
+			doc?: string;
 	  }
 	| { type: "navigating"; path?: string };
 
@@ -58,6 +62,21 @@ export function normalizePreviewPath(input: unknown, previewOrigin?: string): st
 export function previewDocumentPath(path: string): string {
 	const hash = path.indexOf("#");
 	return hash === -1 ? path : path.slice(0, hash) || "/";
+}
+
+// Characters a browser address bar keeps encoded: invisible, spacing and bidi controls.
+const UNSAFE_DISPLAY =
+	/[\s\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]/u;
+
+/** A path as people read it: "/menü" rather than "/men%C3%BC". */
+export function displayPreviewPath(path: string): string {
+	let decoded: string;
+	try {
+		decoded = decodeURI(path);
+	} catch {
+		return path;
+	}
+	return UNSAFE_DISPLAY.test(decoded) ? path : decoded;
 }
 
 export function isAdminPreviewPath(path: string): boolean {
@@ -117,6 +136,8 @@ export function parsePreviewBridgeMessage(data: unknown): PreviewBridgeMessage |
 		title: cleanText(record.title, 200) ?? "",
 		snapshot,
 	};
+	if (record.replace === true) message.replace = true;
+	if (typeof record.doc === "string" && record.doc) message.doc = record.doc.slice(0, 32);
 	if (Array.isArray(record.links)) {
 		const links: PreviewLink[] = [];
 		for (const link of record.links.slice(0, MAX_LINKS)) {
