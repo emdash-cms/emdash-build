@@ -30,6 +30,12 @@ async function chooseTarget(user: User, target: "Draft" | "Live") {
 	await user.click(await screen.findByRole("menuitemradio", { name: target }));
 }
 
+async function goTo(user: User, path: string) {
+	await user.click(screen.getByRole("combobox", { name: /Choose page/ }));
+	await user.type(await screen.findByPlaceholderText("Search pages or type a path"), path);
+	await user.click(await screen.findByRole("option", { name: `Go to ${path}` }));
+}
+
 function isDisabled(element: HTMLElement) {
 	return element.hasAttribute("disabled") || element.getAttribute("aria-disabled") === "true";
 }
@@ -745,6 +751,20 @@ describe("preview shell", () => {
 		expect(back.disabled).toBe(true);
 		await user.click(forward);
 		expect(frame.src).toBe(`${url}menu?sort=new`);
+	});
+
+	it("accepts the old page again once the app's navigation has loaded without reporting", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
+		report(frame, url, "/", { doc: "one" });
+		report(frame, url, "/menu", { doc: "one" });
+		await goTo(user, "/broken");
+		act(() => frame.dispatchEvent(new Event("load")));
+		report(frame, url, "/menu", { doc: "one" });
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /menu");
 	});
 
 	it("shows non-ASCII addresses decoded and finds them by their decoded name", async () => {
