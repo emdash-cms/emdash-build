@@ -282,7 +282,7 @@ export function PreviewPanel({
 					ref={tablistRef}
 					role="tablist"
 					aria-label="Preview views"
-					className="preview-tablist flex min-w-0 items-center gap-1 overflow-hidden"
+					className="preview-tablist -mx-0.5 -my-1 flex min-w-0 items-center gap-1 overflow-hidden px-0.5 py-1"
 				>
 					{tabButton("site", "Site", <Globe size={15} aria-hidden="true" />)}
 					{tabButton("admin", "Admin", <SquaresFour size={15} aria-hidden="true" />, {
@@ -310,11 +310,7 @@ export function PreviewPanel({
 						: null}
 				</div>
 				<Menu.Root>
-					<Menu.Trigger
-						className="icon-button ml-0.5 data-popup-open:bg-surface-sunken data-popup-open:text-text-primary"
-						title="Open a tab"
-						aria-label="Open a tab"
-					>
+					<Menu.Trigger className="preview-tab-add" title="Open a tab" aria-label="Open a tab">
 						<Plus size={15} />
 					</Menu.Trigger>
 					<Menu.Portal>
