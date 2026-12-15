@@ -753,7 +753,7 @@ describe("preview shell", () => {
 		expect(frame.src).toBe(`${url}menu?sort=new`);
 	});
 
-	it("accepts the old page again once the app's navigation has loaded without reporting", async () => {
+	it("ignores the page being left even after a load event", async () => {
 		const user = userEvent.setup();
 		const url = "https://4321-p-t.example.test/";
 		render(<Panel url={url} />);
@@ -761,10 +761,14 @@ describe("preview shell", () => {
 		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
 		report(frame, url, "/", { doc: "one" });
 		report(frame, url, "/menu", { doc: "one" });
-		await goTo(user, "/broken");
+		await goTo(user, "/about");
+		// The page being left can finish loading, and report, after the app navigates away.
 		act(() => frame.dispatchEvent(new Event("load")));
 		report(frame, url, "/menu", { doc: "one" });
-		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /menu");
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /about");
+		report(frame, url, "/about", { doc: "two" });
+		await user.click(screen.getByRole("button", { name: "Back" }));
+		expect(frame.src).toBe(`${url}menu`);
 	});
 
 	it("treats a fragment change on the live site as the same page", async () => {

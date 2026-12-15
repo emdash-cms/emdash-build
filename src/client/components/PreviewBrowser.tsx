@@ -502,9 +502,6 @@ export function PreviewBrowser({
 
 	const onFrameLoad = useCallback(() => {
 		setLoading(false);
-		// Reports from the page the app left arrive before the next load; after it, that
-		// page can only be back from the back/forward cache.
-		leavingDoc.current = undefined;
 		if (kind === "site" && targetRef.current === "draft" && !bridgeReady.current) {
 			clearTimeout(bridgeTimer.current);
 			bridgeTimer.current = setTimeout(() => {
