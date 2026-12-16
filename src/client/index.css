@@ -105,6 +105,12 @@ body,
 	margin: 0;
 }
 
+/* The page never scrolls; panels do. Without this, a scroll that runs past the
+end of a panel or the preview iframe rubber-bands the whole app on macOS. */
+html {
+	overscroll-behavior: none;
+}
+
 body {
 	background: var(--color-surface);
 	-webkit-font-smoothing: antialiased;
