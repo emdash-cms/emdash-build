@@ -1,4 +1,3 @@
-import { ArrowLeft } from "@phosphor-icons/react/ArrowLeft";
 import { ArrowRight } from "@phosphor-icons/react/ArrowRight";
 import { Check } from "@phosphor-icons/react/Check";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
@@ -877,7 +876,6 @@ export function BuildDetails({
 	resumingPreview = false,
 	setupAnswer,
 	loadPreviewThumbnail,
-	onClose,
 }: {
 	message?: ChatMessage;
 	status?: string;
@@ -891,7 +889,6 @@ export function BuildDetails({
 	loadPreviewThumbnail?: (
 		shotId: string,
 	) => Promise<{ base64: string; mediaType: "image/png" } | null>;
-	onClose: () => void;
 }) {
 	const live = liveProp ?? (streaming || Boolean(status));
 	const scrollRef = useRef<HTMLDivElement>(null);
@@ -1041,21 +1038,8 @@ export function BuildDetails({
 	return (
 		<section
 			aria-label="Build activity"
-			className="build-details absolute inset-0 z-10 flex min-h-0 flex-col overflow-hidden bg-surface"
+			className="build-details flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
 		>
-			<header className="build-details-header relative flex min-h-12 shrink-0 items-center gap-3 border-b border-border px-4">
-				<button
-					type="button"
-					onClick={onClose}
-					className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-[13px] text-text-secondary transition-[background-color,color] duration-150 hover:bg-surface-sunken hover:text-text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-				>
-					<ArrowLeft size={15} aria-hidden="true" />
-					Back to site
-				</button>
-				<h2 className="build-details-title absolute left-1/2 -translate-x-1/2 text-sm font-medium text-text-primary">
-					Activity
-				</h2>
-			</header>
 			<div
 				ref={scrollRef}
 				onScroll={(event) => {

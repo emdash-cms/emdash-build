@@ -14,10 +14,7 @@ import { useBuilderChat } from "./use-builder-chat.js";
 import { Sidebar, useSidebar } from "@cloudflare/kumo";
 import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
 import { ArrowUpRight } from "@phosphor-icons/react/ArrowUpRight";
-import { CaretDown } from "@phosphor-icons/react/CaretDown";
-import { CaretUp } from "@phosphor-icons/react/CaretUp";
 import { GithubLogo } from "@phosphor-icons/react/GithubLogo";
-import { TerminalWindow } from "@phosphor-icons/react/TerminalWindow";
 import type { FileUIPart } from "ai";
 import type { BuilderState } from "../worker/agent.js";
 import type { InitialGeneration } from "../shared/initial-generation.js";
@@ -32,9 +29,7 @@ import {
 	setupAnswerForDetails,
 	withoutEmptyReplies,
 } from "./components/BuildDetails.js";
-import { PreviewPanel } from "./components/PreviewPanel.js";
-import { PreviewDetailsStage } from "./components/PreviewDetailsStage.js";
-import { ConsolePanel } from "./components/ConsolePanel.js";
+import { PreviewPanel, usePreviewTabs } from "./components/PreviewPanel.js";
 import { ResizeHandle } from "./components/ResizeHandle.js";
 import { DeployCard, type DeployInfo } from "./components/DeployCard.js";
 import { ExportPanel, type CloneInfo } from "./components/CloneCard.js";
@@ -644,7 +639,6 @@ function AppInner({
 	const [interruptedChange, setInterruptedChange] = useState<string>();
 	const saveRetryInFlight = useRef(false);
 	const [consoleLines, setConsoleLines] = useState<string[]>([]);
-	const [consoleOpen, setConsoleOpen] = useState(false);
 	const [previewUrl, setPreviewUrl] = useState(session.previewUrl);
 	const [cmsReady, setCmsReady] = useState(false);
 	const [initialBuildStarted, setInitialBuildStarted] = useState(false);
@@ -683,7 +677,6 @@ function AppInner({
 	const thumbnailRequests = useRef(
 		new Map<string, Promise<{ base64: string; mediaType: "image/png" } | null>>(),
 	);
-	const [consoleHeight, setConsoleHeight] = useState(280);
 	const [sidebarDefaultOpen] = useState(readSidebarOpen);
 	const workspaceRef = useRef<HTMLDivElement>(null);
 	const chatRef = useRef<HTMLDivElement>(null);
@@ -713,6 +706,7 @@ function AppInner({
 		toggleExpanded,
 		restoreExpanded,
 	} = useWorkspacePreview(onCompactChange);
+	const previewTabs = usePreviewTabs();
 	const [workspaceSize, setWorkspaceSize] = useState({ width: 0, height: 0 });
 	const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>(
 		() => session.projects ?? readRecentProjects(),
@@ -1444,10 +1438,6 @@ function AppInner({
 		? Math.max(320, Math.min(800, workspaceSize.width - 392))
 		: 800;
 	const visibleChatWidth = Math.min(chatWidth, maxChatWidth);
-	const maxConsoleHeight = workspaceSize.height
-		? Math.max(100, Math.min(600, workspaceSize.height - 300))
-		: 600;
-	const visibleConsoleHeight = Math.min(consoleHeight, maxConsoleHeight);
 
 	const onChatResize = useCallback(
 		(delta: number) => {
@@ -1456,17 +1446,6 @@ function AppInner({
 			);
 		},
 		[maxChatWidth],
-	);
-
-	const onConsoleResize = useCallback(
-		(delta: number) => {
-			setConsoleHeight((height) =>
-				Math.round(
-					Math.max(100, Math.min(maxConsoleHeight, Math.min(height, maxConsoleHeight) - delta)),
-				),
-			);
-		},
-		[maxConsoleHeight],
 	);
 
 	const openCompactPreview = useCallback(() => {
@@ -1500,6 +1479,8 @@ function AppInner({
 			serverTurnActive,
 		],
 	);
+	const { select: selectPreviewTab, close: closePreviewTab } = previewTabs;
+	const activityShown = Boolean(detailsId) && previewTabs.active === "build";
 	const openDetails = useCallback(
 		(messageId: string) => {
 			detailsReturnFocus.current = document.activeElement as HTMLElement;
@@ -1508,15 +1489,17 @@ function AppInner({
 			detailsAnchor.current =
 				index >= 0 && (role === "user" || role === "assistant") ? { index, role } : null;
 			setDetailsId(messageId);
+			selectPreviewTab("build");
 			restoreExpanded();
 			if (compact) showPreview();
 		},
-		[replyMessages, compact, restoreExpanded, showPreview],
+		[replyMessages, compact, restoreExpanded, showPreview, selectPreviewTab],
 	);
 	const closeDetails = useCallback(() => {
 		detailsAnchor.current = null;
 		setDetailsId(null);
-	}, []);
+		closePreviewTab("build");
+	}, [closePreviewTab]);
 	const selectDetails = useCallback(
 		(messageId: string) => {
 			if (
@@ -1524,61 +1507,87 @@ function AppInner({
 				resolveDetails(replyMessages, detailsId, detailsAnchor.current, displayedInitialGeneration)
 					.message?.id === messageId
 			) {
+				if (!activityShown) detailsReturnFocus.current = document.activeElement as HTMLElement;
+				selectPreviewTab("build");
+				restoreExpanded();
+				if (compact) showPreview();
 				return;
 			}
 			openDetails(messageId);
 		},
-		[replyMessages, detailsId, openDetails, displayedInitialGeneration],
+		[
+			replyMessages,
+			detailsId,
+			openDetails,
+			displayedInitialGeneration,
+			activityShown,
+			selectPreviewTab,
+			restoreExpanded,
+			compact,
+			showPreview,
+		],
 	);
+	const latestReplyId = useMemo(
+		() => replyMessages.filter((message) => message.role === "assistant").at(-1)?.id,
+		[replyMessages],
+	);
+	const openLatestActivity = useCallback(() => {
+		if (latestReplyId) openDetails(latestReplyId);
+	}, [latestReplyId, openDetails]);
+	const wasCompact = useRef(compact);
 	useLayoutEffect(() => {
-		if (compact && detailsId && previewCollapsed) showPreview();
-	}, [compact, detailsId, previewCollapsed, showPreview]);
+		const turnedCompact = compact && !wasCompact.current;
+		wasCompact.current = compact;
+		if (turnedCompact && activityShown && previewCollapsed) showPreview();
+	}, [compact, activityShown, previewCollapsed, showPreview]);
 
+	const focusSelectedTab = useCallback(() => {
+		previewRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+	}, []);
+
+	const detailsWereOpen = useRef(false);
 	useLayoutEffect(() => {
-		if (detailsId) {
-			previewRef.current?.querySelector<HTMLElement>(".build-details button")?.focus();
-		} else if (detailsReturnFocus.current) {
-			if (compact) {
-				previewRef.current
-					?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-					?.focus();
-			} else {
-				detailsReturnFocus.current.focus();
-			}
+		const detailsClosed = detailsWereOpen.current && !detailsId;
+		detailsWereOpen.current = Boolean(detailsId);
+		if (activityShown) {
+			focusSelectedTab();
+		} else if (detailsId) {
+			// Another tab was chosen while details stay open; that choice keeps focus.
 			detailsReturnFocus.current = null;
+		} else if (detailsReturnFocus.current) {
+			if (compact || !detailsReturnFocus.current.isConnected) focusSelectedTab();
+			else detailsReturnFocus.current.focus();
+			detailsReturnFocus.current = null;
+		} else if (detailsClosed && document.activeElement === document.body) {
+			focusSelectedTab();
 		}
-	}, [detailsId, compact]);
+	}, [activityShown, detailsId, compact, focusSelectedTab]);
 
 	useLayoutEffect(() => {
-		if (detailsId && !previewCollapsed) {
-			if (!previewRef.current?.querySelector(".build-details")?.contains(document.activeElement)) {
-				previewRef.current?.querySelector<HTMLElement>(".build-details button")?.focus();
-			}
+		if (activityShown && !previewCollapsed) {
+			if (!previewRef.current?.contains(document.activeElement)) focusSelectedTab();
 			focusAfterPreviewChange.current = null;
 		} else if (focusAfterPreviewChange.current === "layout" && compact) {
 			if (previewCollapsed) previewTriggerRef.current?.focus();
-			else if (!previewRef.current?.contains(document.activeElement)) {
-				previewRef.current
-					?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-					?.focus();
-			}
+			else if (!previewRef.current?.contains(document.activeElement)) focusSelectedTab();
 			focusAfterPreviewChange.current = null;
 		} else if (focusAfterPreviewChange.current === "preview" && !previewCollapsed) {
-			previewRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+			focusSelectedTab();
 			focusAfterPreviewChange.current = null;
 		} else if (focusAfterPreviewChange.current === "trigger" && previewCollapsed) {
 			previewTriggerRef.current?.focus();
 			focusAfterPreviewChange.current = null;
 		} else if (compact && !previewCollapsed && chatRef.current?.contains(document.activeElement)) {
-			previewRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+			focusSelectedTab();
 		}
-	}, [compact, previewCollapsed, detailsId]);
+	}, [compact, previewCollapsed, activityShown, focusSelectedTab]);
 
+	const activityVisible = activityShown && !previewCollapsed;
 	useEffect(() => {
-		if (!detailsId && !previewExpanded && (!compact || previewCollapsed)) return;
+		if (!activityVisible && !previewExpanded && (!compact || previewCollapsed)) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.key !== "Escape") return;
-			if (detailsId) closeDetails();
+			if (activityVisible) closeDetails();
 			else if (previewExpanded) restoreExpanded();
 			else closeCompactPreview();
 		};
@@ -1588,7 +1597,7 @@ function AppInner({
 		compact,
 		previewCollapsed,
 		previewExpanded,
-		detailsId,
+		activityVisible,
 		closeDetails,
 		restoreExpanded,
 		closeCompactPreview,
@@ -1792,7 +1801,7 @@ function AppInner({
 										loadRecoveryState={loadRecoveryState}
 										loadPreviewThumbnail={loadPreviewThumbnail}
 										onPreviewSite={() => {
-											closeDetails();
+											selectPreviewTab("site");
 											openCompactPreview();
 										}}
 										onOpenDetails={selectDetails}
@@ -1818,78 +1827,47 @@ function AppInner({
 								className={`project-preview relative ${previewCollapsed ? "hidden" : "flex"} min-w-0 flex-1 flex-col`}
 								style={{ viewTransitionName: "preview-shell" }}
 							>
-								<PreviewDetailsStage
+								<PreviewPanel
+									tabs={previewTabs}
+									logLines={consoleLines}
 									details={
-										detailsId ? (
-											<BuildDetails
-												key={detailsId}
-												message={detailsMessage}
-												status={detailsLive.status}
-												streaming={detailsLive.streaming}
-												live={detailsLive.live}
-												resumingPreview={resumingPreview}
-												setupAnswer={setupAnswer}
-												loadPreviewThumbnail={loadPreviewThumbnail}
-												onClose={closeDetails}
-											/>
-										) : null
+										detailsId
+											? {
+													content: (
+														<BuildDetails
+															key={detailsId}
+															message={detailsMessage}
+															status={detailsLive.status}
+															streaming={detailsLive.streaming}
+															live={detailsLive.live}
+															resumingPreview={resumingPreview}
+															setupAnswer={setupAnswer}
+															loadPreviewThumbnail={loadPreviewThumbnail}
+														/>
+													),
+													onClose: closeDetails,
+												}
+											: undefined
 									}
-								>
-									<div className="flex min-h-0 flex-1 flex-col">
-										<PreviewPanel
-											url={previewUrl}
-											liveUrl={liveUrl}
-											reloadKey={reloadKey}
-											cmsReady={cmsReady}
-											buildComplete={initialBuildComplete}
-											previewRestarting={previewRestarting}
-											reopenState={reopenState}
-											onRetryRecovery={retryRecovery}
-											expanded={previewExpanded}
-											compact={compact}
-											onToggleExpanded={toggleExpanded}
-											onCollapse={closeCompactPreview}
-											onPreviewPathChange={reportPreviewPath}
-											onRefreshRoute={refreshPreviewRoute}
-											onCheckRouteSnapshot={checkPreviewRoute}
-											slotWait={slotWait}
-											paused={sandboxPaused && !resumingPreview && !provisionError}
-										/>
-									</div>
-
-									{consoleOpen && (
-										<ResizeHandle
-											direction="vertical"
-											onResize={onConsoleResize}
-											value={visibleConsoleHeight}
-											min={100}
-											max={maxConsoleHeight}
-											controls="activity-panel"
-											label="Logs height"
-										/>
-									)}
-
-									<div
-										id="activity-panel"
-										className="flex shrink-0 flex-col"
-										style={{ height: consoleOpen ? visibleConsoleHeight : 36 }}
-									>
-										<button
-											type="button"
-											onClick={() => setConsoleOpen((open) => !open)}
-											className={`flex h-9 shrink-0 items-center gap-2 px-3 text-[11px] text-text-secondary hover:text-text-primary ${consoleOpen ? "" : "border-t border-border"}`}
-										>
-											<TerminalWindow size={15} />
-											<span className="font-medium">Logs</span>
-											{consoleOpen ? (
-												<CaretDown className="ml-auto" size={14} />
-											) : (
-												<CaretUp className="ml-auto" size={14} />
-											)}
-										</button>
-										{consoleOpen ? <ConsolePanel lines={consoleLines} /> : null}
-									</div>
-								</PreviewDetailsStage>
+									onOpenActivity={latestReplyId ? openLatestActivity : undefined}
+									url={previewUrl}
+									liveUrl={liveUrl}
+									reloadKey={reloadKey}
+									cmsReady={cmsReady}
+									buildComplete={initialBuildComplete}
+									previewRestarting={previewRestarting}
+									reopenState={reopenState}
+									onRetryRecovery={retryRecovery}
+									expanded={previewExpanded}
+									compact={compact}
+									onToggleExpanded={toggleExpanded}
+									onCollapse={closeCompactPreview}
+									onPreviewPathChange={reportPreviewPath}
+									onRefreshRoute={refreshPreviewRoute}
+									onCheckRouteSnapshot={checkPreviewRoute}
+									slotWait={slotWait}
+									paused={sandboxPaused && !resumingPreview && !provisionError}
+								/>
 							</div>
 						</div>
 					</>

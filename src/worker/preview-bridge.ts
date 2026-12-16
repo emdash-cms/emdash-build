@@ -17,6 +17,7 @@ const BRIDGE_SCRIPT = `(function () {
 	if (w.__emdashPreviewBridge) return;
 	w.__emdashPreviewBridge = true;
 	var skip = /^\\/(_emdash|_astro|_image|@|node_modules|src)(\\/|$)/;
+	var doc = Math.random().toString(36).slice(2, 10);
 	function links() {
 		var seen = {};
 		var out = [];
@@ -33,23 +34,25 @@ const BRIDGE_SCRIPT = `(function () {
 		}
 		return out;
 	}
-	function post(type, withLinks) {
+	function post(type, withLinks, replace) {
 		var message = {
 			source: "emdash-preview",
 			type: type,
 			path: location.pathname + location.search + location.hash,
 			title: document.title,
-			snapshot: config.snapshot
+			snapshot: config.snapshot,
+			doc: doc
 		};
 		if (withLinks) message.links = links();
+		if (replace) message.replace = true;
 		try { w.parent.postMessage(message, config.parentOrigin); } catch (e) {}
 	}
-	function report() { post("state", document.readyState !== "loading"); }
+	function report(replace) { post("state", document.readyState !== "loading", replace === true); }
 	["pushState", "replaceState"].forEach(function (name) {
 		var original = history[name];
 		history[name] = function () {
 			var result = original.apply(this, arguments);
-			report();
+			report(name === "replaceState");
 			return result;
 		};
 	});

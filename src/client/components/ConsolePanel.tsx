@@ -128,6 +128,13 @@ function parseAnsi(text: string): Span[] {
 	return spans;
 }
 
+export function isProblemLine(line: string): boolean {
+	const text = parseAnsi(line)
+		.map((span) => span.text)
+		.join("");
+	return /\b(error|failed)\b/i.test(text) || text.startsWith("Warning");
+}
+
 /** Convert a 256-color index to a hex color */
 function ansi256(n: number): string {
 	if (n < 8) return ANSI_COLORS[30 + n] ?? "#c9d1d9";

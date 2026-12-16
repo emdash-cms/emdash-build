@@ -2,8 +2,67 @@
 
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState, type ComponentProps } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PreviewPanel } from "../src/client/components/PreviewPanel.js";
+import { PreviewPanel, usePreviewTabs } from "../src/client/components/PreviewPanel.js";
+
+type User = ReturnType<typeof userEvent.setup>;
+
+function Panel(props: Omit<ComponentProps<typeof PreviewPanel>, "tabs">) {
+	const tabs = usePreviewTabs();
+	return <PreviewPanel {...props} tabs={tabs} />;
+}
+
+function report(frame: HTMLIFrameElement, url: string, path: string, data: object = {}) {
+	act(() => {
+		window.dispatchEvent(
+			new MessageEvent("message", {
+				origin: new URL(url).origin,
+				source: frame.contentWindow,
+				data: { source: "emdash-preview", type: "state", path, title: "", ...data },
+			}),
+		);
+	});
+}
+
+async function chooseTarget(user: User, target: "Draft" | "Live") {
+	await user.click(screen.getByRole("button", { name: /^Site version/ }));
+	await user.click(await screen.findByRole("menuitemradio", { name: target }));
+}
+
+async function goTo(user: User, path: string) {
+	await user.click(screen.getByRole("combobox", { name: /Choose page/ }));
+	await user.type(await screen.findByPlaceholderText("Search pages or type a path"), path);
+	await user.click(await screen.findByRole("option", { name: `Go to ${path}` }));
+}
+
+function isDisabled(element: HTMLElement) {
+	return element.hasAttribute("disabled") || element.getAttribute("aria-disabled") === "true";
+}
+
+/** The "Edit this page" item in the More actions menu, or null; the menu is closed again. */
+async function editItem(user: User) {
+	const more = screen.getByRole("button", { name: "More actions" });
+	if (isDisabled(more)) return null;
+	await user.click(more);
+	await screen.findByRole("menu");
+	const item = screen.queryByRole("menuitem", { name: "Edit this page" });
+	const state = item
+		? { href: item.getAttribute("href"), disabled: item.getAttribute("aria-disabled") === "true" }
+		: null;
+	await user.keyboard("{Escape}");
+	await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+	return state;
+}
+
+function editRedirect(href: string | null) {
+	const login = new URL(href ?? "");
+	return {
+		action: `${login.origin}${login.pathname}`,
+		builderReturn: login.searchParams.get("__emdash_build_return"),
+		redirect: login.searchParams.get("redirect"),
+	};
+}
 
 const PROJECT_PATH = "/s/11111111-1111-4111-8111-111111111111";
 
@@ -35,25 +94,18 @@ afterAll(() => {
 describe("preview shell", () => {
 	it("keeps localhost editing inside the current draft preview", async () => {
 		window.history.replaceState(null, "", PROJECT_PATH);
+		const user = userEvent.setup();
 		const url = "http://4321-project-token.localhost:5175/";
-		render(<PreviewPanel url={url} cmsReady buildComplete />);
+		render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
-		act(() => {
-			window.dispatchEvent(
-				new MessageEvent("message", {
-					origin: new URL(url).origin,
-					source: frame.contentWindow,
-					data: { source: "emdash-preview", type: "state", path: "/work", title: "Work" },
-				}),
-			);
+		report(frame, url, "/work", { title: "Work" });
+		const edit = await editItem(user);
+		expect(edit?.disabled).toBe(false);
+		expect(editRedirect(edit?.href ?? null)).toEqual({
+			action: `${url}_emdash/api/auth/dev-bypass`,
+			builderReturn: PROJECT_PATH,
+			redirect: `/work?__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}`,
 		});
-		const edit = screen.getByRole("button", { name: "Edit site" });
-		const form = edit.closest("form");
-		expect(form?.method).toBe("get");
-		expect(form?.action).toBe(`${url}_emdash/api/auth/dev-bypass`);
-		expect(form?.querySelector<HTMLInputElement>('input[name="redirect"]')?.value).toBe(
-			`/work?__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}`,
-		);
 		expect(frame.src).toBe(url);
 	});
 
@@ -62,32 +114,16 @@ describe("preview shell", () => {
 		const user = userEvent.setup();
 		const url = "https://4321-project-token.example.test/";
 		const onPreviewPathChange = vi.fn();
-		const { rerender } = render(
-			<PreviewPanel url={url} onPreviewPathChange={onPreviewPathChange} />,
-		);
+		const { rerender } = render(<Panel url={url} onPreviewPathChange={onPreviewPathChange} />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
-		expect(screen.queryByRole("button", { name: "Edit site" })).toBeNull();
+		const more = screen.getByRole("button", { name: "More actions" });
+		expect(isDisabled(more)).toBe(true);
 
-		rerender(<PreviewPanel url={url} cmsReady onPreviewPathChange={onPreviewPathChange} />);
-		expect(screen.queryByRole("button", { name: "Edit site" })).toBeNull();
-		rerender(
-			<PreviewPanel url={url} cmsReady buildComplete onPreviewPathChange={onPreviewPathChange} />,
-		);
-		expect(screen.getByRole("button", { name: "Edit site" }).hasAttribute("disabled")).toBe(true);
-		act(() => {
-			window.dispatchEvent(
-				new MessageEvent("message", {
-					origin: new URL(url).origin,
-					source: frame.contentWindow,
-					data: {
-						source: "emdash-preview",
-						type: "state",
-						path: "/previous",
-						title: "Previous",
-					},
-				}),
-			);
-		});
+		rerender(<Panel url={url} cmsReady onPreviewPathChange={onPreviewPathChange} />);
+		expect(isDisabled(more)).toBe(true);
+		rerender(<Panel url={url} cmsReady buildComplete onPreviewPathChange={onPreviewPathChange} />);
+		expect((await editItem(user))?.disabled).toBe(true);
+		report(frame, url, "/previous", { title: "Previous" });
 		act(() => {
 			window.dispatchEvent(
 				new MessageEvent("message", {
@@ -97,88 +133,75 @@ describe("preview shell", () => {
 				}),
 			);
 		});
-		expect(screen.getByRole("button", { name: "Edit site" }).hasAttribute("disabled")).toBe(true);
+		expect((await editItem(user))?.disabled).toBe(true);
 		act(() => frame.dispatchEvent(new Event("load")));
-		expect(screen.getByRole("button", { name: "Edit site" }).hasAttribute("disabled")).toBe(true);
-		act(() => {
-			window.dispatchEvent(
-				new MessageEvent("message", {
-					origin: new URL(url).origin,
-					source: frame.contentWindow,
-					data: {
-						source: "emdash-preview",
-						type: "state",
-						path: "/work?sort=new#featured",
-						title: "Work",
-					},
-				}),
-			);
+		expect((await editItem(user))?.disabled).toBe(true);
+		report(frame, url, "/work?sort=new#featured", { title: "Work" });
+		const edit = await editItem(user);
+		expect(edit?.disabled).toBe(false);
+		expect(editRedirect(edit?.href ?? null)).toEqual({
+			action: `${url}_emdash/api/auth/dev-bypass`,
+			builderReturn: PROJECT_PATH,
+			redirect: `/work?sort=new&__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}#featured`,
 		});
-		const edit = screen.getByRole("button", { name: "Edit site" });
-		const form = edit.closest("form");
-		expect(form?.action).toBe(`${url}_emdash/api/auth/dev-bypass`);
-		expect(form?.querySelector<HTMLInputElement>('input[name="redirect"]')?.value).toBe(
-			`/work?sort=new&__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}#featured`,
-		);
 		expect(frame.src).toBe(url);
 
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
-		expect(screen.queryByRole("button", { name: "Edit site" })).toBeNull();
+		expect(await editItem(user)).toBeNull();
 		await user.click(screen.getByRole("tab", { name: "Site" }));
-		rerender(
-			<PreviewPanel url={url} cmsReady buildComplete liveUrl="https://live.example.test/" />,
-		);
-		await user.click(screen.getByRole("button", { name: "live" }));
-		expect(screen.queryByRole("button", { name: "Edit site" })).toBeNull();
+		rerender(<Panel url={url} cmsReady buildComplete liveUrl="https://live.example.test/" />);
+		await chooseTarget(user, "Live");
+		expect(await editItem(user)).toBeNull();
 	});
 
-	it("keeps the horizontal toolbar separator and an inset empty-state frame", () => {
-		render(<PreviewPanel />);
-		const toolbar = screen.getByRole("tablist").closest(".preview-toolbar");
-		expect(toolbar?.classList.contains("border-b")).toBe(true);
-		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("data-kumo-component")).toBe(
-			"Tabs",
-		);
-		expect(toolbar?.querySelector(".motion-reduce\\:transition-none")).not.toBeNull();
+	it("puts workspace tabs above one browser row and a full-bleed frame", () => {
+		render(<Panel onToggleExpanded={vi.fn()} />);
+		const tabRow = screen.getByRole("tablist").parentElement!;
+		expect(tabRow.classList.contains("border-b")).toBe(true);
 		expect(
-			screen.getByText("Preparing your site").parentElement?.parentElement?.classList,
-		).toContain("bg-surface-raised");
-		expect(toolbar?.nextElementSibling?.classList.contains("p-3")).toBe(true);
+			within(screen.getByRole("tablist"))
+				.getAllByRole("tab")
+				.map((tab) => tab.textContent),
+		).toEqual(["Site", "Admin", "Logs"]);
+		expect(within(tabRow).getByRole("button", { name: "Open a tab" })).toBeTruthy();
+		expect(within(tabRow).getByRole("button", { name: "Expand preview" })).toBeTruthy();
+
+		const browserRow = screen.getByRole("button", { name: "Back" }).parentElement!;
+		expect(browserRow.classList.contains("border-b")).toBe(true);
+		expect(tabRow.compareDocumentPosition(browserRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+			Node.DOCUMENT_POSITION_FOLLOWING,
+		);
+		for (const name of ["Forward", "Reload preview", "More actions"]) {
+			expect(within(browserRow).getByRole("button", { name })).toBeTruthy();
+		}
+		expect(within(browserRow).getByRole("combobox", { name: /Choose page/ })).toBeTruthy();
+		expect(within(browserRow).getByRole("button", { name: /Preview size/ })).toBeTruthy();
+		const frameArea = browserRow.nextElementSibling!;
+		expect(frameArea.contains(screen.getByText("Preparing your site"))).toBe(true);
+		expect(frameArea.classList.contains("p-3")).toBe(false);
 	});
 
 	it("says when a new or saved site waits for a free build slot", () => {
-		const { rerender } = render(<PreviewPanel slotWait={{ ahead: 2 }} />);
+		const { rerender } = render(<Panel slotWait={{ ahead: 2 }} />);
 		expect(screen.getByText("Waiting for a free build slot")).toBeTruthy();
 		expect(screen.getByText(/2 sites ahead of yours/)).toBeTruthy();
-		rerender(<PreviewPanel slotWait={{ ahead: 0 }} />);
+		rerender(<Panel slotWait={{ ahead: 0 }} />);
 		expect(screen.getByText(/Yours is next/)).toBeTruthy();
-		rerender(<PreviewPanel slotWait={{}} />);
+		rerender(<Panel slotWait={{}} />);
 		expect(screen.getByText(/Every build slot is in use/)).toBeTruthy();
-		rerender(<PreviewPanel slotWait={{ gaveUp: true }} />);
+		rerender(<Panel slotWait={{ gaveUp: true }} />);
 		expect(screen.getByText("Every build slot is busy")).toBeTruthy();
 
 		const url = "https://4321-project-token.example.test/";
 		rerender(
-			<PreviewPanel
-				url={url}
-				cmsReady
-				buildComplete
-				reopenState="waking"
-				slotWait={{ ahead: 1 }}
-			/>,
+			<Panel url={url} cmsReady buildComplete reopenState="waking" slotWait={{ ahead: 1 }} />,
 		);
 		expect(screen.getByRole("status").textContent).toContain("Waiting for a free build slot");
 		expect(screen.getByRole("status").textContent).toContain("1 site ahead of yours");
-		rerender(<PreviewPanel url={url} cmsReady buildComplete reopenState="waking" />);
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
 		expect(screen.getByRole("status").textContent).toContain("Opening your site");
 		rerender(
-			<PreviewPanel
-				url={url}
-				cmsReady
-				buildComplete
-				reopenState="failed"
-				slotWait={{ gaveUp: true }}
-			/>,
+			<Panel url={url} cmsReady buildComplete reopenState="failed" slotWait={{ gaveUp: true }} />,
 		);
 		expect(screen.getByRole("alert").textContent).toContain("Every build slot is busy");
 		expect(screen.getByRole("alert").textContent).not.toContain("Couldn't restore");
@@ -189,21 +212,19 @@ describe("preview shell", () => {
 		const url = "https://4321-project-token.example.test/";
 		const onRetryRecovery = vi.fn();
 		const { rerender } = render(
-			<PreviewPanel url={url} cmsReady buildComplete onRetryRecovery={onRetryRecovery} />,
+			<Panel url={url} cmsReady buildComplete onRetryRecovery={onRetryRecovery} />,
 		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		expect(frame.src).toBe(url);
 
-		rerender(
-			<PreviewPanel url={url} cmsReady buildComplete paused onRetryRecovery={onRetryRecovery} />,
-		);
+		rerender(<Panel url={url} cmsReady buildComplete paused onRetryRecovery={onRetryRecovery} />);
 		// No dev server answers a paused preview, so its HMR client must stop polling.
 		expect(frame.src).toBe("about:blank");
 		expect(screen.getByRole("status").textContent).toContain("Preview paused");
 		await user.click(screen.getByRole("button", { name: "Resume" }));
 		expect(onRetryRecovery).toHaveBeenCalledOnce();
 
-		rerender(<PreviewPanel url={url} cmsReady buildComplete reopenState="waking" />);
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
 		expect(frame.src).toBe(url);
 		expect(screen.queryByText("Preview paused")).toBeNull();
 	});
@@ -212,30 +233,28 @@ describe("preview shell", () => {
 		const user = userEvent.setup();
 		const url = "https://4321-project-token.example.test/";
 		const liveUrl = "https://site.example.test/";
-		const { rerender } = render(
-			<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete />,
-		);
-		await user.click(screen.getByRole("button", { name: "live" }));
+		const { rerender } = render(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
+		await chooseTarget(user, "Live");
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		expect(frame.src).toBe(liveUrl);
 
-		rerender(<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
 		expect(frame.src).toBe(liveUrl);
 		expect(screen.queryByText("Preview paused")).toBeNull();
 
 		// Admin needs the editor even while the site toggle shows Live.
-		rerender(<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
-		rerender(<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
 		expect((screen.getByTitle("Admin") as HTMLIFrameElement).src).toBe("about:blank");
 		expect(screen.getByRole("status").textContent).toContain("Preview paused");
 
-		rerender(<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
 		await user.click(screen.getByRole("tab", { name: "Site" }));
-		await user.click(screen.getByRole("button", { name: "draft" }));
+		await chooseTarget(user, "Draft");
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		expect(screen.getByTitle("Admin")).toBeTruthy();
-		rerender(<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
 		expect((screen.getByTitle("Admin") as HTMLIFrameElement).src).toBe("about:blank");
 		expect(screen.getByRole("status").textContent).toContain("Preview paused");
 	});
@@ -244,15 +263,13 @@ describe("preview shell", () => {
 		const user = userEvent.setup();
 		const url = "https://4321-project-token.example.test/";
 		const liveUrl = "https://site.example.test/";
-		const { rerender } = render(
-			<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete />,
-		);
-		await user.click(screen.getByRole("button", { name: "live" }));
+		const { rerender } = render(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
+		await chooseTarget(user, "Live");
 		// The live site needs no editor, so Admin can be chosen while the editor is paused.
-		rerender(<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete paused />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 
-		rerender(<PreviewPanel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
 		// The cross-origin frame has no editor session yet, so Admin alone shows a login.
 		expect((screen.getByTitle("Admin") as HTMLIFrameElement).src).toBe(
 			`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`,
@@ -263,7 +280,7 @@ describe("preview shell", () => {
 		const user = userEvent.setup();
 		const url = "https://4321-project-token.example.test/";
 		const { rerender } = render(
-			<PreviewPanel url={url} cmsReady buildComplete previewRestarting reopenState="waking" />,
+			<Panel url={url} cmsReady buildComplete previewRestarting reopenState="waking" />,
 		);
 
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -286,7 +303,7 @@ describe("preview shell", () => {
 		await user.click(admin);
 		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("aria-selected")).toBe("true");
 
-		rerender(<PreviewPanel url={url} cmsReady buildComplete reopenState="ready" />);
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="ready" />);
 		expect(screen.getByTitle("Site preview")).toBe(frame);
 		expect(screen.getByText("/")).toBeTruthy();
 		expect(admin.getAttribute("aria-disabled")).toBeNull();
@@ -294,7 +311,7 @@ describe("preview shell", () => {
 
 	it("fills the saved site's frame while it wakes, then reveals a validated cached page", () => {
 		const url = "https://4321-project-token.example.test/";
-		render(<PreviewPanel url={url} cmsReady buildComplete reopenState="waking" />);
+		render(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		expect(screen.getByRole("status").textContent).toContain("Opening your site");
 		act(() => frame.dispatchEvent(new Event("load")));
@@ -318,7 +335,7 @@ describe("preview shell", () => {
 		const user = userEvent.setup();
 		const retry = vi.fn();
 		const { rerender } = render(
-			<PreviewPanel
+			<Panel
 				url="https://4321-project-token.example.test/"
 				cmsReady
 				buildComplete
@@ -331,7 +348,7 @@ describe("preview shell", () => {
 		await user.click(screen.getByRole("button", { name: "Retry" }));
 		expect(retry).toHaveBeenCalledOnce();
 		rerender(
-			<PreviewPanel
+			<Panel
 				url="https://4321-project-token.example.test/"
 				liveUrl="https://live.example.test/"
 				cmsReady
@@ -340,7 +357,7 @@ describe("preview shell", () => {
 				onRetryRecovery={retry}
 			/>,
 		);
-		await user.click(screen.getByRole("button", { name: "live" }));
+		await chooseTarget(user, "Live");
 		expect(screen.getByRole("tab", { name: "Admin" }).getAttribute("aria-disabled")).toBe("true");
 		expect(screen.getByTitle("Site preview")).toBeTruthy();
 	});
@@ -348,7 +365,7 @@ describe("preview shell", () => {
 	it("replaces an unbridged draft load with an error screen and reload action", async () => {
 		vi.useFakeTimers();
 		const url = "https://4321-project-token.example.test/";
-		render(<PreviewPanel url={url} cmsReady buildComplete />);
+		render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		act(() => frame.dispatchEvent(new Event("load")));
 		await act(async () => vi.advanceTimersByTimeAsync(1000));
@@ -360,9 +377,9 @@ describe("preview shell", () => {
 		vi.useRealTimers();
 	});
 
-	it("keeps Admin disabled until CMS setup, then switches the iframe via Kumo tabs", async () => {
+	it("keeps Admin disabled until CMS setup, then switches between their frames", async () => {
 		const user = userEvent.setup();
-		const { rerender } = render(<PreviewPanel url="https://example.test/" />);
+		const { rerender } = render(<Panel url="https://example.test/" />);
 		const admin = screen.getByRole("tab", { name: "Admin" });
 		expect(admin.hasAttribute("disabled")).toBe(false);
 		expect(admin.getAttribute("aria-disabled")).toBe("true");
@@ -370,7 +387,7 @@ describe("preview shell", () => {
 		await user.click(admin);
 		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("aria-selected")).toBe("true");
 
-		rerender(<PreviewPanel url="https://example.test/" cmsReady />);
+		rerender(<Panel url="https://example.test/" cmsReady />);
 		expect(admin.getAttribute("aria-disabled")).toBeNull();
 		await user.click(admin);
 		expect(admin.getAttribute("aria-selected")).toBe("true");
@@ -380,25 +397,24 @@ describe("preview shell", () => {
 		expect(screen.getByTitle("Site preview")).toBeTruthy();
 	});
 
-	it("carries the validated Builder return marker on the editor login request", () => {
+	it("carries the validated Builder return marker on the editor login request", async () => {
 		window.history.replaceState(null, "", "/s/11111111-1111-4111-8111-111111111111");
-		render(
-			<PreviewPanel url="https://4321-project-token.build.emdashcms.com/" cmsReady buildComplete />,
-		);
-		const form = screen.getByRole("button", { name: "Edit site" }).closest("form")!;
-		expect(form.getAttribute("action")).toBe(
+		const user = userEvent.setup();
+		const url = "https://4321-project-token.build.emdashcms.com/";
+		render(<Panel url={url} cmsReady buildComplete />);
+		report(screen.getByTitle("Site preview") as HTMLIFrameElement, url, "/");
+		const { action, builderReturn } = editRedirect((await editItem(user))?.href ?? null);
+		expect(action).toBe(
 			"https://4321-project-token.build.emdashcms.com/_emdash/api/auth/dev-bypass",
 		);
-		expect(form.querySelector<HTMLInputElement>('input[name="__emdash_build_return"]')?.value).toBe(
-			"/s/11111111-1111-4111-8111-111111111111",
-		);
+		expect(builderReturn).toBe("/s/11111111-1111-4111-8111-111111111111");
 	});
 
 	it("opens quick-tunnel Admin in a top-level tab", async () => {
 		const user = userEvent.setup();
 		const open = vi.spyOn(window, "open").mockImplementation(() => null);
 		const url = "https://branch-preview.trycloudflare.com/";
-		render(<PreviewPanel url={url} cmsReady />);
+		render(<Panel url={url} cmsReady />);
 
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 
@@ -413,7 +429,7 @@ describe("preview shell", () => {
 
 	it("keeps unavailable Admin reachable by arrow keys without selecting it", async () => {
 		const user = userEvent.setup();
-		render(<PreviewPanel url="https://example.test/" />);
+		render(<Panel url="https://example.test/" />);
 		const site = screen.getByRole("tab", { name: "Site" });
 		const admin = screen.getByRole("tab", { name: "Admin" });
 
@@ -430,16 +446,16 @@ describe("preview shell", () => {
 		const onToggleExpanded = vi.fn();
 		const onCollapse = vi.fn();
 		const { rerender } = render(
-			<PreviewPanel onToggleExpanded={onToggleExpanded} onCollapse={onCollapse} />,
+			<Panel onToggleExpanded={onToggleExpanded} onCollapse={onCollapse} />,
 		);
 		const action = screen.getByRole("button", { name: "Expand preview" });
 
-		rerender(<PreviewPanel compact onToggleExpanded={onToggleExpanded} onCollapse={onCollapse} />);
+		rerender(<Panel compact onToggleExpanded={onToggleExpanded} onCollapse={onCollapse} />);
 		expect(screen.getByRole("button", { name: "Close preview" })).toBe(action);
 		await user.click(action);
 		expect(onCollapse).toHaveBeenCalledTimes(1);
 
-		rerender(<PreviewPanel onToggleExpanded={onToggleExpanded} onCollapse={onCollapse} />);
+		rerender(<Panel onToggleExpanded={onToggleExpanded} onCollapse={onCollapse} />);
 		expect(screen.getByRole("button", { name: "Expand preview" })).toBe(action);
 		await user.click(action);
 		expect(onToggleExpanded).toHaveBeenCalledTimes(1);
@@ -449,10 +465,7 @@ describe("preview shell", () => {
 		const user = userEvent.setup();
 		const onPreviewPathChange = vi.fn();
 		const { rerender } = render(
-			<PreviewPanel
-				url="https://4321-p-t.example.test/"
-				onPreviewPathChange={onPreviewPathChange}
-			/>,
+			<Panel url="https://4321-p-t.example.test/" onPreviewPathChange={onPreviewPathChange} />,
 		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		expect(frame.src).toBe("https://4321-p-t.example.test/");
@@ -493,7 +506,7 @@ describe("preview shell", () => {
 		// An agent reload goes through the bridge and keeps the current route.
 		const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
 		rerender(
-			<PreviewPanel
+			<Panel
 				url="https://4321-p-t.example.test/"
 				reloadKey={1}
 				onPreviewPathChange={onPreviewPathChange}
@@ -527,7 +540,7 @@ describe("preview shell", () => {
 		const onRefreshRoute = vi.fn(
 			() => new Promise<{ refreshed: boolean }>((resolve) => (finish = resolve)),
 		);
-		render(<PreviewPanel url="https://4321-p-t.example.test/" onRefreshRoute={onRefreshRoute} />);
+		render(<Panel url="https://4321-p-t.example.test/" onRefreshRoute={onRefreshRoute} />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		const report = (path: string) =>
 			act(() => {
@@ -562,10 +575,7 @@ describe("preview shell", () => {
 			const states: ("current" | "stale" | "missing")[] = ["stale", "current"];
 			const onCheckRouteSnapshot = vi.fn(async () => states.shift() ?? "current");
 			render(
-				<PreviewPanel
-					url="https://4321-p-t.example.test/"
-					onCheckRouteSnapshot={onCheckRouteSnapshot}
-				/>,
+				<Panel url="https://4321-p-t.example.test/" onCheckRouteSnapshot={onCheckRouteSnapshot} />,
 			);
 			const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 			const report = (snapshot: string) =>
@@ -605,12 +615,11 @@ describe("preview shell", () => {
 		}
 	});
 
-	it("does not claim a route after unfollowable navigation on the live site", () => {
-		render(
-			<PreviewPanel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />,
-		);
+	it("does not claim a route after unfollowable navigation on the live site", async () => {
+		const user = userEvent.setup();
+		render(<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
-		act(() => screen.getByRole("button", { name: "live" }).click());
+		await chooseTarget(user, "Live");
 		expect(frame.src).toBe("https://site.workers.dev/");
 		act(() => frame.dispatchEvent(new Event("load")));
 		expect(screen.getByRole("combobox", { name: "Choose page, current page /" })).toBeTruthy();
@@ -627,14 +636,15 @@ describe("preview shell", () => {
 	});
 
 	it("leaves a live-site view alone when the agent reloads the draft", async () => {
+		const user = userEvent.setup();
 		const { rerender } = render(
-			<PreviewPanel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />,
+			<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />,
 		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
-		act(() => screen.getByRole("button", { name: "live" }).click());
+		await chooseTarget(user, "Live");
 		const setSrc = vi.spyOn(frame, "src", "set");
 		rerender(
-			<PreviewPanel
+			<Panel
 				url="https://4321-p-t.example.test/"
 				liveUrl="https://site.workers.dev/"
 				reloadKey={1}
@@ -647,7 +657,7 @@ describe("preview shell", () => {
 	it("leaves Admin alone when the agent reloads the draft", async () => {
 		const user = userEvent.setup();
 		const url = "https://4321-p-t.example.test/";
-		const { rerender } = render(<PreviewPanel url={url} cmsReady />);
+		const { rerender } = render(<Panel url={url} cmsReady />);
 
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const frame = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -667,16 +677,408 @@ describe("preview shell", () => {
 		});
 		const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
 
-		rerender(<PreviewPanel url={url} cmsReady reloadKey={1} />);
+		rerender(<Panel url={url} cmsReady reloadKey={1} />);
 		await new Promise((resolve) => setTimeout(resolve, 300));
 
 		expect(postMessage).not.toHaveBeenCalled();
 	});
 
 	it("does not impose a white background on the embedded site frame", () => {
-		render(<PreviewPanel url="https://example.test/" />);
+		render(<Panel url="https://example.test/" />);
 		const frame = screen.getByTitle("Site preview").parentElement;
 		expect(frame?.classList.contains("bg-surface-raised")).toBe(true);
 		expect(frame?.classList.contains("bg-white")).toBe(false);
+	});
+
+	it("steps back and forward through in-page and address navigation", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const back = screen.getByRole("button", { name: "Back" }) as HTMLButtonElement;
+		const forward = screen.getByRole("button", { name: "Forward" }) as HTMLButtonElement;
+		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
+		expect(back.disabled).toBe(true);
+		expect(forward.disabled).toBe(true);
+
+		report(frame, url, "/");
+		report(frame, url, "/about");
+		expect(back.disabled).toBe(false);
+		await user.click(back);
+		expect(frame.src).toBe(url);
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /");
+		report(frame, url, "/");
+		expect(forward.disabled).toBe(false);
+		await user.click(forward);
+		expect(frame.src).toBe(`${url}about`);
+		report(frame, url, "/about");
+		expect(forward.disabled).toBe(true);
+
+		// An address navigation after going back drops the page ahead.
+		await user.click(back);
+		report(frame, url, "/");
+		await user.click(address());
+		await user.type(await screen.findByPlaceholderText("Search pages or type a path"), "/contact");
+		await user.click(await screen.findByRole("option", { name: /Go to \/contact/ }));
+		expect(frame.src).toBe(`${url}contact`);
+		report(frame, url, "/contact");
+		expect(forward.disabled).toBe(true);
+		await user.click(back);
+		expect(frame.src).toBe(url);
+		report(frame, url, "/");
+		await user.click(back);
+		expect(frame.src).toBe(url);
+		expect(back.disabled).toBe(true);
+	});
+
+	it("ignores late reports from the page being left and records replaceState in place", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const back = screen.getByRole("button", { name: "Back" }) as HTMLButtonElement;
+		const forward = screen.getByRole("button", { name: "Forward" }) as HTMLButtonElement;
+		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
+
+		report(frame, url, "/", { doc: "one" });
+		report(frame, url, "/menu", { doc: "one" });
+		report(frame, url, "/menu?sort=new", { doc: "one", replace: true });
+		await user.click(back);
+		expect(frame.src).toBe(url);
+		report(frame, url, "/menu?sort=old", { doc: "one" });
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /");
+		report(frame, url, "/", { doc: "two" });
+		expect(back.disabled).toBe(true);
+		await user.click(forward);
+		expect(frame.src).toBe(`${url}menu?sort=new`);
+	});
+
+	it("ignores the page being left even after a load event", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
+		report(frame, url, "/", { doc: "one" });
+		report(frame, url, "/menu", { doc: "one" });
+		await goTo(user, "/about");
+		// The page being left can finish loading, and report, after the app navigates away.
+		act(() => frame.dispatchEvent(new Event("load")));
+		report(frame, url, "/menu", { doc: "one" });
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /about");
+		report(frame, url, "/about", { doc: "two" });
+		await user.click(screen.getByRole("button", { name: "Back" }));
+		expect(frame.src).toBe(`${url}menu`);
+	});
+
+	it("treats a fragment change on the live site as the same page", async () => {
+		const user = userEvent.setup();
+		render(
+			<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.example.workers.dev/" />,
+		);
+		await chooseTarget(user, "Live");
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
+		act(() => frame.dispatchEvent(new Event("load")));
+		await goTo(user, "/menu");
+		act(() => frame.dispatchEvent(new Event("load")));
+		await goTo(user, "/menu#hours");
+		expect(frame.src).toBe("https://site.example.workers.dev/menu#hours");
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page /menu#hours");
+		// No load follows a fragment change, so the next load is a link clicked inside the site.
+		act(() => frame.dispatchEvent(new Event("load")));
+		expect(address().getAttribute("aria-label")).toBe("Choose page, current page Live site");
+	});
+
+	it("shows non-ASCII addresses decoded and finds them by their decoded name", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		report(frame, url, "/men%C3%BC/fr%C3%BChst%C3%BCck", { title: "Frühstück" });
+		const address = screen.getByRole("combobox", { name: /Choose page/ });
+		expect(address.getAttribute("aria-label")).toBe("Choose page, current page /menü/frühstück");
+		await user.click(address);
+		await user.type(await screen.findByPlaceholderText("Search pages or type a path"), "früh");
+		expect(await screen.findByRole("option", { name: /^\/menü\/frühstück/ })).toBeTruthy();
+	});
+
+	it("offers Open in new tab only where a top-level visit works", async () => {
+		window.history.replaceState(null, "", PROJECT_PATH);
+		const user = userEvent.setup();
+		const actions = async () => {
+			await user.click(screen.getByRole("button", { name: "More actions" }));
+			const menu = await screen.findByRole("menu");
+			const names = within(menu)
+				.getAllByRole("menuitem")
+				.map((item) => item.textContent);
+			await user.keyboard("{Escape}");
+			await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+			return names;
+		};
+		const { unmount } = render(
+			<Panel
+				url="https://4321-p-t.example.test/"
+				liveUrl="https://site.example.workers.dev/"
+				cmsReady
+				buildComplete
+			/>,
+		);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		report(frame, "https://4321-p-t.example.test/", "/");
+		expect(await actions()).toEqual(["Edit this page"]);
+		await chooseTarget(user, "Live");
+		expect(await actions()).toEqual(["Open in new tab"]);
+		unmount();
+
+		render(<Panel url="https://quiet-river.trycloudflare.com/" />);
+		expect(await actions()).toEqual(["Open in new tab"]);
+	});
+
+	it("keeps Admin's frame and page while switching between Site and Admin", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		const site = screen.getByTitle("Site preview") as HTMLIFrameElement;
+
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		expect(admin.src).toBe(`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`);
+		report(admin, url, "/_emdash/admin");
+		report(admin, url, "/_emdash/admin/content/posts");
+		expect(
+			screen.getByRole("combobox", {
+				name: "Choose page, current page /_emdash/admin/content/posts",
+			}),
+		).toBeTruthy();
+
+		const setAdminSrc = vi.spyOn(admin, "src", "set");
+		await user.click(screen.getByRole("tab", { name: "Site" }));
+		expect(admin.closest("[hidden]")).toBeTruthy();
+		expect(site.closest("[hidden]")).toBeNull();
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		expect(screen.getByTitle("Admin")).toBe(admin);
+		expect(screen.getByTitle("Site preview")).toBe(site);
+		expect(setAdminSrc).not.toHaveBeenCalled();
+		expect(
+			screen.getByRole("combobox", {
+				name: "Choose page, current page /_emdash/admin/content/posts",
+			}),
+		).toBeTruthy();
+
+		await user.click(screen.getByRole("button", { name: "Back" }));
+		expect(admin.src).toBe(`${url}_emdash/admin`);
+	});
+
+	it("keeps Admin in front while the editor restarts, and falls back to Site without the CMS", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		expect(screen.getByRole("tab", { name: "Admin" }).getAttribute("aria-selected")).toBe("true");
+		expect(admin.closest("[hidden]")).toBeNull();
+
+		rerender(<Panel url={url} />);
+		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("aria-selected")).toBe("true");
+		expect(admin.closest("[hidden]")).toBeTruthy();
+	});
+
+	it("unloads every mounted frame while paused", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		await user.click(screen.getByRole("tab", { name: "Site" }));
+		const site = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+
+		rerender(<Panel url={url} cmsReady buildComplete paused />);
+		expect(site.src).toBe("about:blank");
+		expect(admin.src).toBe("about:blank");
+
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		expect(site.src).toBe(url);
+		expect(admin.src).toBe(`${url}_emdash/admin`);
+	});
+
+	it("reloads the draft for the agent without touching a mounted Admin", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		const site = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		report(site, url, "/");
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		report(admin, url, "/_emdash/admin");
+		const adminMessage = vi.spyOn(admin.contentWindow!, "postMessage");
+		const setAdminSrc = vi.spyOn(admin, "src", "set");
+		const siteMessage = vi.spyOn(site.contentWindow!, "postMessage");
+
+		rerender(<Panel url={url} cmsReady reloadKey={1} />);
+		await waitFor(() =>
+			expect(siteMessage).toHaveBeenCalledWith(
+				{ source: "emdash-build", type: "command", command: "reload" },
+				new URL(url).origin,
+			),
+		);
+		expect(adminMessage).not.toHaveBeenCalled();
+		expect(setAdminSrc).not.toHaveBeenCalled();
+	});
+
+	it("badges new problem lines on Logs until Logs is viewed", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const lines = ["$ astro dev"];
+		const { rerender } = render(<Panel url={url} logLines={lines} />);
+		expect(screen.getByRole("tab", { name: "Logs" })).toBeTruthy();
+
+		rerender(
+			<Panel
+				url={url}
+				logLines={[...lines, "\x1b[31m[ERROR]\x1b[0m Could not resolve", "Warning: slow", "ready"]}
+			/>,
+		);
+		const logs = screen.getByRole("tab", { name: "Logs 2 new problems" });
+		await user.click(logs);
+		expect(logs.getAttribute("aria-selected")).toBe("true");
+		expect(screen.getByRole("tab", { name: "Logs" })).toBe(logs);
+		expect(screen.getByRole("tabpanel").textContent).toContain("Could not resolve");
+
+		await user.click(screen.getByRole("tab", { name: "Site" }));
+		expect(screen.getByRole("tab", { name: "Logs" })).toBe(logs);
+		rerender(
+			<Panel
+				url={url}
+				logLines={[
+					...lines,
+					"\x1b[31m[ERROR]\x1b[0m Could not resolve",
+					"Warning: slow",
+					"ready",
+					"Build failed",
+					"errors: 0 is fine to mention as a word",
+				]}
+			/>,
+		);
+		expect(screen.getByRole("tab", { name: "Logs 1 new problem" })).toBe(logs);
+	});
+
+	it("does not badge problems that arrive while Logs is shown", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} logLines={["ready"]} />);
+		await user.click(screen.getByRole("tab", { name: "Logs" }));
+		rerender(<Panel url={url} logLines={["ready", "Build failed"]} />);
+		await user.click(screen.getByRole("tab", { name: "Site" }));
+		expect(screen.getByRole("tab", { name: "Logs" })).toBeTruthy();
+		rerender(<Panel url={url} logLines={["ready", "Build failed", "ERROR: again", "ok"]} />);
+		expect(screen.getByRole("tab", { name: "Logs 1 new problem" })).toBeTruthy();
+	});
+
+	it("does not badge the saved backlog that arrives all at once", () => {
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} logLines={[]} />);
+		const backlog = Array.from({ length: 40 }, (_, i) =>
+			i % 5 ? `[vite] hmr update ${i}` : `ERROR: old failure ${i}`,
+		);
+		rerender(<Panel url={url} logLines={backlog} />);
+		expect(screen.getByRole("tab", { name: "Logs" })).toBeTruthy();
+		rerender(<Panel url={url} logLines={[...backlog, "Build failed"]} />);
+		expect(screen.getByRole("tab", { name: "Logs 1 new problem" })).toBeTruthy();
+	});
+
+	it("returns to the last browser tab when the shown Logs or Activity tab closes", async () => {
+		const user = userEvent.setup();
+		function WithActivity() {
+			const tabs = usePreviewTabs();
+			const [open, setOpen] = useState(false);
+			return (
+				<PreviewPanel
+					tabs={tabs}
+					url="https://4321-p-t.example.test/"
+					cmsReady
+					details={
+						open
+							? {
+									content: <p>Activity body</p>,
+									onClose: () => {
+										setOpen(false);
+										tabs.close("build");
+									},
+								}
+							: undefined
+					}
+					onOpenActivity={() => {
+						setOpen(true);
+						tabs.select("build");
+					}}
+				/>
+			);
+		}
+		render(<WithActivity />);
+		const admin = screen.getByRole("tab", { name: "Admin" });
+		await user.click(admin);
+		await user.click(screen.getByRole("tab", { name: "Logs" }));
+		await user.click(screen.getByTitle("Close Logs"));
+		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
+		expect(admin.getAttribute("aria-selected")).toBe("true");
+
+		await user.click(screen.getByRole("button", { name: "Open a tab" }));
+		await user.click(await screen.findByRole("menuitem", { name: "Activity" }));
+		const activity = screen.getByRole("tab", { name: "Activity" });
+		expect(activity.getAttribute("aria-selected")).toBe("true");
+		expect(screen.getByRole("tabpanel").textContent).toBe("Activity body");
+		await user.click(screen.getByTitle("Close Activity"));
+		expect(screen.queryByRole("tab", { name: "Activity" })).toBeNull();
+		expect(admin.getAttribute("aria-selected")).toBe("true");
+		expect(screen.queryByText("Activity body")).toBeNull();
+	});
+
+	it("closes Logs from the keyboard or the mouse and keeps focus on the tab row", async () => {
+		const user = userEvent.setup();
+		render(<Panel url="https://4321-p-t.example.test/" logLines={["ready"]} />);
+		const close = screen.getByTitle("Close Logs");
+		expect(close.tabIndex).toBe(-1);
+		expect(close.getAttribute("aria-hidden")).toBe("true");
+		const logs = screen.getByRole("tab", { name: "Logs" });
+		expect(logs.getAttribute("aria-keyshortcuts")).toBe("Delete");
+
+		await user.click(logs);
+		await user.keyboard("{Delete}");
+		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
+		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Site" }));
+
+		await user.click(screen.getByRole("button", { name: "Open a tab" }));
+		await user.click(await screen.findByRole("menuitem", { name: "Logs" }));
+		await user.click(screen.getByTitle("Close Logs"));
+		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
+		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Site" }));
+	});
+
+	it("reopens a closed Logs tab from the + menu", async () => {
+		const user = userEvent.setup();
+		render(<Panel url="https://4321-p-t.example.test/" logLines={["ready"]} />);
+		await user.click(screen.getByTitle("Close Logs"));
+		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
+		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("aria-selected")).toBe("true");
+
+		await user.click(screen.getByRole("button", { name: "Open a tab" }));
+		const item = await screen.findByRole("menuitem", { name: "Logs" });
+		expect(screen.getByRole("menuitem", { name: "Activity" }).getAttribute("aria-disabled")).toBe(
+			"true",
+		);
+		await user.click(item);
+		const logs = screen.getByRole("tab", { name: "Logs" });
+		expect(logs.getAttribute("aria-selected")).toBe("true");
+		expect(screen.getByRole("tabpanel").textContent).toContain("ready");
+
+		// An open tab is marked in the menu, and choosing it switches to it.
+		await user.click(screen.getByRole("tab", { name: "Site" }));
+		await user.click(screen.getByRole("button", { name: "Open a tab" }));
+		await user.click(await screen.findByRole("menuitem", { name: "Logs, open" }));
+		expect(screen.getByRole("tab", { name: "Logs" })).toBe(logs);
+		expect(logs.getAttribute("aria-selected")).toBe("true");
 	});
 });

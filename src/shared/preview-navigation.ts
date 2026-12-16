@@ -20,6 +20,10 @@ export type PreviewBridgeMessage =
 			title: string;
 			snapshot: PreviewSnapshot;
 			links?: PreviewLink[];
+			/** The page replaced its history entry rather than adding one. */
+			replace?: boolean;
+			/** Names the document that sent the report; a new document gets a new id. */
+			doc?: string;
 	  }
 	| { type: "navigating"; path?: string };
 
@@ -58,6 +62,22 @@ export function normalizePreviewPath(input: unknown, previewOrigin?: string): st
 export function previewDocumentPath(path: string): string {
 	const hash = path.indexOf("#");
 	return hash === -1 ? path : path.slice(0, hash) || "/";
+}
+
+// Characters a browser address bar keeps encoded: spacing, controls, format and
+// bidi characters, and the Hangul fillers that render as blanks.
+const UNSAFE_DISPLAY = /[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0]/u;
+
+/** A path as people read it: "/menü" rather than "/men%C3%BC". "%25" stays encoded so the text still names the same path. */
+export function displayPreviewPath(path: string): string {
+	let decoded: string;
+	try {
+		decoded = decodeURI(path.replace(/%25/gi, "%2525"));
+	} catch {
+		return path;
+	}
+	// Zero-width joiners (U+200C, U+200D) shape Persian, Indic and emoji text.
+	return UNSAFE_DISPLAY.test(decoded.replace(/[\u200c\u200d]/g, "")) ? path : decoded;
 }
 
 export function isAdminPreviewPath(path: string): boolean {
@@ -117,6 +137,8 @@ export function parsePreviewBridgeMessage(data: unknown): PreviewBridgeMessage |
 		title: cleanText(record.title, 200) ?? "",
 		snapshot,
 	};
+	if (record.replace === true) message.replace = true;
+	if (typeof record.doc === "string" && record.doc) message.doc = record.doc.slice(0, 32);
 	if (Array.isArray(record.links)) {
 		const links: PreviewLink[] = [];
 		for (const link of record.links.slice(0, MAX_LINKS)) {
