@@ -5,13 +5,11 @@ import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	activityImage,
 	BuildDetails,
 	detailsActivity,
 	isTurnActive,
 	resolveDetails,
 	setupAnswerForDetails,
-	setupAnswerSummaryForDetails,
 	withoutEmptyReplies,
 } from "../src/client/components/BuildDetails.js";
 import { ChatPanel } from "../src/client/components/ChatPanel.js";
@@ -56,6 +54,15 @@ function chat(messages: unknown[], isStreaming = false) {
 /** The live row's words while it is open; a folded row keeps its last words but says nothing. */
 function openLiveRow(root: { querySelector(selector: string): Element | null } = document) {
 	return root.querySelector('[data-live-row][data-open="true"]')?.textContent ?? undefined;
+}
+
+/** What each working turn's header reads, such as "Working for 4s", leaving out a status line on its way out. */
+function workingHeaders() {
+	return screen.getAllByText("Working for").map((label) => {
+		const header = label.parentElement!.cloneNode(true) as HTMLElement;
+		for (const leaving of header.querySelectorAll('[aria-hidden="true"]')) leaving.remove();
+		return header.textContent;
+	});
 }
 
 const firstMessage = {
@@ -201,7 +208,7 @@ const generatedMessage = {
 };
 
 describe("initial generation activity", () => {
-	it("shows stable follow-up phases and a live elapsed timer while work is running", () => {
+	it("shows a working header with elapsed time and one row per step", () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-09-25T12:00:00Z"));
 		try {
@@ -236,9 +243,9 @@ describe("initial generation activity", () => {
 					chatStatus="submitted"
 				/>,
 			);
-			expect(screen.getByLabelText("Elapsed time 0s")).toBeTruthy();
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
 			act(() => vi.advanceTimersByTime(10_000));
-			expect(screen.getByLabelText("Elapsed time 10s")).toBeTruthy();
+			expect(workingHeaders()).toEqual(["Working for 10s· Thinking…"]);
 
 			view.rerender(
 				<Workspace
@@ -247,17 +254,22 @@ describe("initial generation activity", () => {
 					streaming
 				/>,
 			);
-			const progress = screen.getByRole("list", { name: "Change progress" });
-			expect(within(progress).getByText("Working on your request")).toBeTruthy();
-			const activeIcon = progress.querySelector('[data-phase-icon="active"]');
+			const header = screen.getByRole("button", { name: /^Working for 10s/ });
+			expect(header.textContent).toContain("Adjusting the layout…");
+			expect(header.getAttribute("aria-expanded")).toBe("true");
+			const steps = document.getElementById(header.getAttribute("aria-controls")!)!;
 			expect(
-				activeIcon?.querySelectorAll("svg")[1]?.classList.contains("motion-safe:animate-spin"),
-			).toBe(true);
-			expect(within(progress).getByText("Checking the site")).toBeTruthy();
-			expect(progress.querySelector('[data-phase-icon="pending"]')?.textContent).toBe("2");
-			expect(progress.querySelectorAll('[data-phase-state="active"]')).toHaveLength(1);
-			expect(within(progress).queryByText("Wrote")).toBeNull();
-			expect(within(progress).queryByText("Editing file")).toBeNull();
+				within(steps)
+					.getAllByRole("button")
+					.map((row) => row.textContent),
+			).toEqual(["Write src/pages/index.astro", "Edit src/styles/global.css"]);
+			expect(within(steps).getByText("Edit src/styles/global.css").className).toContain(
+				"shimmer-text",
+			);
+			expect(within(steps).getByText("Write src/pages/index.astro").className).not.toContain(
+				"shimmer-text",
+			);
+			expect(within(steps).queryByText("Adjusting the layout…")).toBeNull();
 
 			view.rerender(
 				<Workspace
@@ -282,19 +294,9 @@ describe("initial generation activity", () => {
 					streaming
 				/>,
 			);
-			const checking = screen.getByRole("list", { name: "Change progress" });
-			expect(within(checking).getByText("Checking the site")).toBeTruthy();
-			expect(checking.querySelectorAll('[data-phase-icon="complete"]')).toHaveLength(1);
-			expect(checking.querySelectorAll('[data-phase-icon="active"]')).toHaveLength(1);
-			expect(
-				within(checking)
-					.getByText("Working on your request")
-					.closest("[data-phase-state]")
-					?.getAttribute("data-phase-state"),
-			).toBe("complete");
+			expect(within(steps).getByRole("button", { name: "Take screenshot" })).toBeTruthy();
 			act(() => vi.advanceTimersByTime(64_000));
-			expect(screen.getByLabelText("Elapsed time 1m 14s")).toBeTruthy();
-			expect(screen.queryByText("Live")).toBeNull();
+			expect(workingHeaders()).toEqual(["Working for 1m 14s· Reviewing the preview…"]);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -321,58 +323,26 @@ describe("initial generation activity", () => {
 				draftStorageKey,
 			};
 			const firstTab = render(<ChatPanel {...props} />);
-			expect(screen.getByLabelText("Elapsed time 0s")).toBeTruthy();
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
 			act(() => vi.advanceTimersByTime(10_000));
 
 			const secondTab = render(<ChatPanel {...props} />);
-			expect(screen.getAllByLabelText("Elapsed time 10s")).toHaveLength(2);
+			expect(workingHeaders()).toEqual([
+				"Working for 10s· Thinking…",
+				"Working for 10s· Thinking…",
+			]);
 			firstTab.unmount();
 			secondTab.unmount();
 
 			render(<ChatPanel {...props} />);
-			expect(screen.getByLabelText("Elapsed time 10s")).toBeTruthy();
+			expect(workingHeaders()).toEqual(["Working for 10s· Thinking…"]);
 		} finally {
 			stored.delete(`${draftStorageKey}:activity-start:turn:user-running`);
 			vi.useRealTimers();
 		}
 	});
 
-	it("returns to making changes when an edit follows a preview review", () => {
-		const request = {
-			id: "user-edit-after-review",
-			role: "user",
-			parts: [{ type: "text", text: "Polish the layout" }],
-		};
-		const reply = {
-			id: "assistant-edit-after-review",
-			role: "assistant",
-			parts: [
-				{ type: "tool-view_preview", toolCallId: "preview-1", state: "output-available" },
-				{ type: "tool-edit_file", toolCallId: "edit-2", state: "input-available" },
-			],
-		};
-		render(
-			<Workspace
-				messages={[firstMessage, buildMessage, request, reply]}
-				status="Reviewing the preview…"
-			/>,
-		);
-		const progress = screen.getByRole("list", { name: "Change progress" });
-		expect(
-			within(progress)
-				.getByText("Working on your request")
-				.closest("li")
-				?.getAttribute("data-phase-state"),
-		).toBe("active");
-		expect(
-			within(progress)
-				.getByText("Checking the site")
-				.closest("li")
-				?.getAttribute("data-phase-state"),
-		).toBe("pending");
-	});
-
-	it("does not claim an edit happened when review comes first", () => {
+	it("keeps the agent's status beside the timer while a step waits", () => {
 		const request = {
 			id: "user-review-first",
 			role: "user",
@@ -386,15 +356,7 @@ describe("initial generation activity", () => {
 		const view = render(
 			<Workspace messages={[firstMessage, buildMessage, request, review]} status="Reviewing…" />,
 		);
-		const progress = screen.getByRole("list", { name: "Change progress" });
-		expect(within(progress).getByText("Working on your request")).toBeTruthy();
-		expect(
-			within(progress)
-				.getByText("Checking the site")
-				.closest("li")
-				?.getAttribute("data-phase-state"),
-		).toBe("active");
-		expect(within(progress).queryByText("Making your changes")).toBeNull();
+		expect(workingHeaders()).toEqual(["Working for 0s· Reviewing…"]);
 
 		view.rerender(
 			<Workspace
@@ -406,19 +368,112 @@ describe("initial generation activity", () => {
 						...review,
 						parts: [
 							...review.parts,
-							{ type: "tool-read_file", toolCallId: "read-2", state: "input-available" },
+							{
+								type: "tool-read_file",
+								toolCallId: "read-2",
+								state: "input-available",
+								input: { path: "src/pages/about.astro" },
+							},
 						],
 					},
 				]}
-				status="Reviewing…"
+				status="Restoring session…"
 			/>,
 		);
-		expect(
-			within(progress)
-				.getByText("Working on your request")
-				.closest("li")
-				?.getAttribute("data-phase-state"),
-		).toBe("active");
+		expect(workingHeaders()).toEqual(["Working for 0s· Restoring session…"]);
+		expect(screen.getByRole("button", { name: "Read src/pages/about.astro" })).toBeTruthy();
+	});
+
+	it("swaps the status line, and calls a pause between steps thinking", () => {
+		vi.useFakeTimers();
+		try {
+			const request = {
+				id: "user-footer",
+				role: "user",
+				parts: [{ type: "text", text: "Tidy the footer" }],
+			};
+			const read = {
+				type: "tool-read_file",
+				toolCallId: "read-footer",
+				input: { path: "src/components/Footer.astro" },
+			};
+			const turn = (parts: unknown[], status?: string) => (
+				<Workspace
+					messages={[
+						firstMessage,
+						buildMessage,
+						request,
+						{ id: "reply", role: "assistant", parts },
+					]}
+					status={status}
+					streaming
+				/>
+			);
+			const reasoning = { type: "reasoning", text: "Checking the footer", state: "done" };
+			const done = { ...read, state: "output-available", output: { success: true } };
+			const view = render(turn([reasoning]));
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+
+			view.rerender(turn([reasoning, { ...read, state: "input-available" }]));
+			expect(workingHeaders()).toEqual(["Working for 0s"]);
+			expect(screen.getByText("· Thinking…").parentElement?.className).toContain(
+				"thinking-line-exit",
+			);
+			act(() => vi.advanceTimersByTime(200));
+			expect(screen.queryByText("· Thinking…")).toBeNull();
+
+			view.rerender(turn([reasoning, done]));
+			act(() => vi.advanceTimersByTime(400));
+			expect(workingHeaders()).toEqual(["Working for 0s"]);
+			act(() => vi.advanceTimersByTime(100));
+			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+			expect(screen.getByText("· Thinking…").parentElement?.className).toContain(
+				"thinking-line-enter",
+			);
+
+			view.rerender(turn([reasoning, done], "Updating content…"));
+			expect(workingHeaders()).toEqual(["Working for 0s· Updating content…"]);
+			const leaving = screen.getByText("· Thinking…").parentElement!;
+			expect(leaving.getAttribute("aria-hidden")).toBe("true");
+			expect(leaving.className).toContain("thinking-line-exit");
+			act(() => vi.advanceTimersByTime(200));
+			expect(screen.queryByText("· Thinking…")).toBeNull();
+
+			view.rerender(turn([reasoning, done, { type: "text", text: "Tidied the footer." }]));
+			act(() => vi.advanceTimersByTime(1_000));
+			expect(workingHeaders()).toEqual(["Working for 1s"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("reveals the steps a working turn adds, not a finished turn's", () => {
+		const request = {
+			id: "user-reveal",
+			role: "user",
+			parts: [{ type: "text", text: "Swap the hero photo" }],
+		};
+		const reply = {
+			id: "assistant-reveal",
+			role: "assistant",
+			parts: [
+				{
+					type: "tool-search_unsplash",
+					toolCallId: "search-hero",
+					state: "input-available",
+					input: { query: "bakery" },
+				},
+			],
+		};
+		const view = render(
+			<Workspace messages={[firstMessage, buildMessage, request, reply]} streaming />,
+		);
+		const row = screen.getByRole("button", { name: /bakery/ });
+		expect(row.querySelector("svg")?.classList.contains("step-reveal")).toBe(true);
+		expect(row.querySelector(".step-reveal-delayed")?.textContent).toBe(row.textContent);
+
+		view.rerender(<Workspace messages={[firstMessage, buildMessage, request, reply]} />);
+		expect(document.querySelector(".step-reveal")).toBeNull();
 	});
 
 	it("keeps stopped tools out of the initial build phases when retrying", () => {
@@ -510,10 +565,14 @@ describe("initial generation activity", () => {
 		expect(progress.querySelectorAll('[data-phase-icon="active"]')).toHaveLength(0);
 	});
 
-	it("uses a compact completed update card for follow-up work", () => {
+	it("folds a finished follow-up under Worked when its duration was not recorded", () => {
 		render(<Workspace messages={[firstMessage, buildMessage]} />);
-		expect(screen.getByText("Update complete")).toBeTruthy();
-		expect(screen.queryByRole("list", { name: "Change progress" })).toBeNull();
+		expect(screen.getByRole("button", { name: "Worked" }).getAttribute("aria-expanded")).toBe(
+			"false",
+		);
+		expect(screen.getByText("Your site is ready.")).toBeTruthy();
+		expect(screen.getByRole("button", { name: "Copy reply" })).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "View activity" })).toBeNull();
 		expect(screen.queryByText("Your site is ready")).toBeNull();
 	});
 
@@ -1161,8 +1220,9 @@ describe("initial generation activity", () => {
 				initialGeneration={{ id: "user-1", status: "ready" }}
 			/>,
 		);
-		expect(screen.getAllByRole("button", { name: "View activity" })).toHaveLength(2);
+		expect(screen.getAllByRole("button", { name: "View activity" })).toHaveLength(1);
 		expect(screen.getByText("I'll add a contact page.")).toBeTruthy();
+		expect(screen.getByRole("button", { name: "Copy reply" })).toBeTruthy();
 	});
 
 	it("groups an untagged build reply after structured setup answers", () => {
@@ -1264,7 +1324,7 @@ describe("initial generation activity", () => {
 			/>,
 		);
 
-		expect(screen.getAllByRole("button", { name: "View activity" })).toHaveLength(2);
+		expect(screen.getAllByRole("button", { name: "View activity" })).toHaveLength(1);
 		expect(screen.getByText("Add a contact page.")).toBeTruthy();
 		expect(screen.getByText("Contact page added.")).toBeTruthy();
 		expect(screen.queryByText(/Here are my answers/)).toBeNull();
@@ -1548,7 +1608,16 @@ describe("initial generation activity", () => {
 		const laterAssistant = {
 			id: "assistant-later",
 			role: "assistant",
-			parts: [{ type: "text", text: "Gallery ready." }],
+			parts: [
+				{
+					type: "tool-write_file",
+					toolCallId: "write-gallery",
+					state: "output-available",
+					input: { path: "src/pages/gallery.astro" },
+					output: { success: true },
+				},
+				{ type: "text", text: "Gallery ready." },
+			],
 		};
 		const mixed = {
 			...structuredAnswer,
@@ -1571,10 +1640,11 @@ describe("initial generation activity", () => {
 			laterAssistant,
 		];
 		render(<Workspace messages={messages} initialGeneration={{ id: "user-1", status: "ready" }} />);
-		expect(screen.getAllByRole("button", { name: "View activity" })).toHaveLength(2);
+		expect(screen.getAllByRole("button", { name: "View activity" })).toHaveLength(1);
 		expect(screen.getByText(/Also add a gallery/)).toBeTruthy();
 		expect(screen.getByText("Add a gallery")).toBeTruthy();
-		await user.click(screen.getAllByRole("button", { name: "View activity" })[1]!);
+		await user.click(screen.getByRole("button", { name: "Worked" }));
+		await user.click(screen.getByRole("button", { name: "Write src/pages/gallery.astro" }));
 		expect(screen.getByRole("region", { name: "Build activity" }).textContent).toContain(
 			"Gallery ready",
 		);
@@ -1686,23 +1756,26 @@ describe("initial generation activity", () => {
 });
 
 describe("build details handoff", () => {
-	it("opens during initial setup and follows the first streamed assistant response", async () => {
+	it("opens a running turn's steps and follows its live status", async () => {
 		const user = userEvent.setup();
 		const view = render(
 			<Workspace messages={[firstMessage]} status="Opening a blank site canvas…" />,
 		);
 		const preview = screen.getByTitle("Site preview");
-		await user.click(screen.getByRole("button", { name: "View activity" }));
-		expect(screen.getByRole("status").textContent).toContain("Opening a blank site canvas");
-		expect(preview.parentElement?.hasAttribute("inert")).toBe(true);
-		expect(preview.parentElement?.getAttribute("aria-hidden")).toBe("true");
+		expect(workingHeaders()).toEqual(["Working for 0s· Opening a blank site canvas…"]);
 
 		view.rerender(
 			<Workspace messages={[firstMessage, buildMessage]} status="Reviewing the preview…" />,
 		);
-		expect(screen.getByRole("button", { name: "Wrote src/pages/index.astro" })).toBeTruthy();
-		expect(screen.getByRole("button", { name: "Thought" })).toBeTruthy();
-		expect(screen.getByRole("status").textContent).toContain("Reviewing the preview");
+		await user.click(screen.getByRole("button", { name: "Write src/pages/index.astro" }));
+		const details = screen.getByRole("region", { name: "Build activity" });
+		expect(preview.parentElement?.hasAttribute("inert")).toBe(true);
+		expect(preview.parentElement?.getAttribute("aria-hidden")).toBe("true");
+		expect(
+			within(details).getByRole("button", { name: "Wrote src/pages/index.astro" }),
+		).toBeTruthy();
+		expect(within(details).getByRole("button", { name: "Thought" })).toBeTruthy();
+		expect(within(details).getByRole("status").textContent).toContain("Reviewing the preview");
 		expect(screen.getByTitle("Site preview")).toBe(preview);
 
 		await user.click(screen.getByRole("button", { name: "Back to site" }));
@@ -1717,20 +1790,17 @@ describe("build details handoff", () => {
 		const view = render(
 			<Workspace messages={[firstMessage, streamingMessage]} status="Finishing the site…" />,
 		);
-		await user.click(screen.getByRole("button", { name: "View activity" }));
+		await user.click(screen.getByRole("button", { name: "Write src/pages/index.astro" }));
 		expect(screen.getByRole("button", { name: "Wrote src/pages/index.astro" })).toBeTruthy();
 
 		view.rerender(
 			<Workspace messages={[firstMessage, { ...buildMessage, id: "persisted-assistant" }]} />,
 		);
-		expect(screen.getByRole("button", { name: "View activity" }).getAttribute("aria-current")).toBe(
-			"true",
-		);
 		expect(screen.getByRole("button", { name: "Wrote src/pages/index.astro" })).toBeTruthy();
 		expect(screen.queryByText("No activity recorded for this response.")).toBeNull();
 	});
 
-	it("selects another turn without closing Activity when the selected action is clicked again", async () => {
+	it("selects another turn without closing Activity when the selected step is clicked again", async () => {
 		const user = userEvent.setup();
 		const nextRequest = {
 			id: "user-2",
@@ -1740,27 +1810,33 @@ describe("build details handoff", () => {
 		const nextResponse = {
 			id: "assistant-2",
 			role: "assistant",
-			parts: [{ type: "text", text: "I am updating the gallery now." }],
+			parts: [
+				{
+					type: "tool-edit_file",
+					toolCallId: "edit-gallery",
+					state: "output-available",
+					input: { path: "src/pages/gallery.astro" },
+					output: { success: true },
+				},
+				{ type: "text", text: "I am updating the gallery now." },
+			],
 		};
 		render(<Workspace messages={[firstMessage, buildMessage, nextRequest, nextResponse]} />);
 
-		const actions = screen.getAllByRole("button", { name: "View activity" });
-		expect(
-			document.getElementById(actions[0]!.getAttribute("aria-describedby")!)?.textContent,
-		).toBe("Update complete");
-		await user.click(actions[0]!);
-		expect(actions[0]!.getAttribute("aria-current")).toBe("true");
+		for (const header of screen.getAllByRole("button", { name: "Worked" })) {
+			await user.click(header);
+		}
+		await user.click(screen.getByRole("button", { name: "Write src/pages/index.astro" }));
 		expect(screen.getByRole("region", { name: "Build activity" }).textContent).toContain(
 			"Writing the first page.",
 		);
 
-		await user.click(actions[1]!);
-		expect(actions[0]!.hasAttribute("aria-current")).toBe(false);
-		expect(actions[1]!.getAttribute("aria-current")).toBe("true");
+		const gallery = screen.getByRole("button", { name: "Edit src/pages/gallery.astro" });
+		await user.click(gallery);
 		expect(screen.getByRole("region", { name: "Build activity" }).textContent).toContain(
 			"I am updating the gallery now.",
 		);
-		await user.click(actions[1]!);
+		await user.click(gallery);
 		expect(screen.getByRole("region", { name: "Build activity" })).toBeTruthy();
 		await user.click(screen.getByRole("button", { name: "Back to site" }));
 		expect(screen.queryByRole("region", { name: "Build activity" })).toBeNull();
@@ -1772,7 +1848,8 @@ describe("build details handoff", () => {
 		expect(screen.getByText("Your site is ready.")).toBeTruthy();
 		expect(screen.queryByText("Writing the first page.")).toBeNull();
 		expect(screen.queryByText("Wrote src/pages/index.astro")).toBeNull();
-		await user.click(screen.getByRole("button", { name: "View activity" }));
+		await user.click(screen.getByRole("button", { name: "Worked" }));
+		await user.click(screen.getByRole("button", { name: "Write src/pages/index.astro" }));
 		expect(screen.getByText("Writing the first page.")).toBeTruthy();
 		expect(screen.getByRole("button", { name: "Wrote src/pages/index.astro" })).toBeTruthy();
 		expect(screen.getAllByText("Your site is ready.")).toHaveLength(2);
@@ -1800,41 +1877,6 @@ describe("build details handoff", () => {
 			<BuildDetails message={message} streaming status="Finishing pages…" onClose={vi.fn()} />,
 		);
 		expect(scroll.scrollTop).toBe(100);
-	});
-
-	it("binds pending setup details to the new request, not the previous response", async () => {
-		const user = userEvent.setup();
-		const nextRequest = {
-			id: "user-2",
-			role: "user",
-			parts: [{ type: "text", text: "Add a gallery" }],
-		};
-		const view = render(
-			<Workspace
-				messages={[firstMessage, buildMessage, nextRequest]}
-				status="Starting the gallery…"
-			/>,
-		);
-		await user.click(screen.getAllByRole("button", { name: "View activity" })[1]!);
-		expect(screen.getByRole("status").textContent).toContain("Starting the gallery");
-		expect(screen.queryByText("Writing the first page.")).toBeNull();
-		const galleryResponse = {
-			id: "assistant-2",
-			role: "assistant",
-			parts: [{ type: "text", text: "Gallery ready." }],
-		};
-		view.rerender(
-			<Workspace
-				messages={[firstMessage, buildMessage, nextRequest, galleryResponse]}
-				status="Final checks…"
-			/>,
-		);
-		expect(screen.getByRole("region", { name: "Build activity" }).textContent).toContain(
-			"Gallery ready.",
-		);
-		expect(screen.getByRole("region", { name: "Build activity" }).textContent).not.toContain(
-			"Writing the first page.",
-		);
 	});
 
 	it("shows design questions and keeps answers in only the setup turn", () => {
@@ -1921,150 +1963,6 @@ describe("build details handoff", () => {
 		expect(screen.getByText("Use recommended defaults for questions not answered.")).toBeTruthy();
 	});
 
-	it("shows the chosen design direction in the response card without echoing the full questionnaire", () => {
-		const question = {
-			id: "assistant-question",
-			role: "assistant",
-			parts: [
-				{
-					type: "tool-ask_questions",
-					toolCallId: "ask-1",
-					state: "output-available",
-					input: {
-						questions: [
-							{ question: "What name should appear?", options: ["Slow Light"] },
-							{
-								question: "Which design direction should I build?",
-								options: ["Dramatic one-sheet"],
-							},
-						],
-					},
-				},
-			],
-		};
-		const answer = {
-			id: "user-answer",
-			role: "user",
-			parts: [
-				{
-					type: "text",
-					text: "Here are my answers:\n\nQ: What name should appear?\nA: Slow Light\n\nQ: Which design direction should I build?\nA: Dramatic one-sheet",
-				},
-			],
-		};
-		const response = {
-			id: "assistant-build",
-			role: "assistant",
-			parts: [{ type: "text", text: "Your blog is ready." }],
-		};
-		const messages = chat([firstMessage, question, answer, response]).messages;
-		expect(setupAnswerSummaryForDetails(messages, response.id)).toEqual({
-			question: "Which design direction should I build?",
-			answer: "Dramatic one-sheet",
-		});
-		const card = render(
-			<ChatPanel chat={chat(messages)} />,
-		).container.querySelectorAll<HTMLElement>(".my-3")[1]!;
-		expect(within(card).getByText("Which design direction should I build?")).toBeTruthy();
-		expect(within(card).getByText("• Dramatic one-sheet")).toBeTruthy();
-		expect(within(card).queryByText("What name should appear?")).toBeNull();
-		expect(setupAnswerSummaryForDetails(messages, question.id)).toBeUndefined();
-	});
-
-	it("summarises answers by the first one beyond the name when no question names the visuals", () => {
-		const question = {
-			id: "assistant-question",
-			role: "assistant",
-			parts: [
-				{
-					type: "tool-ask_questions",
-					toolCallId: "ask-1",
-					state: "output-available",
-					input: {
-						questions: [
-							{ question: "What's the name of your dog grooming business?" },
-							{
-								question: "What's the heart of Pawfect Grooming?",
-								options: [{ label: "Gentle, reassuring care" }],
-							},
-							{
-								question: "What should your site feel like?",
-								options: [{ label: "Warm and calming" }],
-							},
-						],
-					},
-				},
-			],
-		};
-		const answer = {
-			id: "user-answer",
-			role: "user",
-			parts: [
-				{
-					type: "text",
-					text: "Here are my answers:\n\nQ: What's the name of your dog grooming business?\nA: Pawfect Grooming\n\nQ: What's the heart of Pawfect Grooming?\nA: Gentle, reassuring care\n\nQ: What should your site feel like?\nA: Warm and calming",
-				},
-			],
-		};
-		const response = { id: "assistant-build", role: "assistant", parts: [] };
-		const messages = chat([firstMessage, question, answer, response]).messages;
-		expect(setupAnswerSummaryForDetails(messages, response.id)).toEqual({
-			question: "What's the heart of Pawfect Grooming?",
-			answer: "Gentle, reassuring care",
-		});
-	});
-
-	it("uses a successful uploaded image for the card without pretending it is a screenshot", () => {
-		const mediaMessage = {
-			...buildMessage,
-			parts: [
-				...buildMessage.parts,
-				{
-					type: "tool-view_preview",
-					state: "output-available",
-					output: { success: true, shotId: "shot-1" },
-				},
-				{
-					type: "tool-upload_media",
-					state: "output-available",
-					input: {
-						images: [{ url: "https://images.unsplash.com/photo-123?w=1200", alt: "Iceland coast" }],
-					},
-					output: {
-						success: true,
-						results: [{ url: "https://images.unsplash.com/photo-123?w=1200", success: true }],
-					},
-				},
-			],
-		};
-		const message = chat([mediaMessage]).messages[0];
-		expect(activityImage(message)?.alt).toBe("Iceland coast");
-		const failed = chat([
-			{
-				...mediaMessage,
-				parts: mediaMessage.parts.map((part) =>
-					part.type === "tool-upload_media"
-						? {
-								...part,
-								output: {
-									success: true,
-									results: [
-										{ url: "https://images.unsplash.com/photo-123?w=1200", success: false },
-									],
-								},
-							}
-						: part,
-				),
-			},
-		]).messages[0];
-		expect(activityImage(failed)).toBeUndefined();
-		render(<ChatPanel chat={chat([firstMessage, mediaMessage])} />);
-		expect(screen.getByRole("img", { name: "Iceland coast" })).toBeTruthy();
-		expect(screen.getByText("Image added to the site")).toBeTruthy();
-		expect(screen.getByRole("button", { name: "View activity" })).toBeTruthy();
-		expect(screen.queryByRole("button", { name: "Preview current site" })).toBeNull();
-	});
-
 	it("keeps captured screenshots in their timeline steps rather than the chat card", async () => {
 		const user = userEvent.setup();
 		const screenshotMessage = {
@@ -2147,7 +2045,9 @@ describe("live activity", () => {
 		);
 		expect(screen.queryByText("Building your site")).toBeNull();
 		expect(document.querySelector(".animate-spin")).toBeNull();
-		await user.click(screen.getByRole("button", { name: "View activity" }));
+		expect(document.querySelector(".shimmer-text")).toBeNull();
+		await user.click(screen.getByRole("button", { name: "Worked" }));
+		await user.click(screen.getByRole("button", { name: "Add entries" }));
 		const details = screen.getByRole("region", { name: "Build activity" });
 		expect(details.querySelector('[data-tool-state="interrupted"]')).toBeTruthy();
 		expect(details.querySelector('[data-tool-state="active"]')).toBeNull();
@@ -2159,8 +2059,7 @@ describe("live activity", () => {
 		expect(within(details).getByRole("button", { name: "Thought" })).toBeTruthy();
 	});
 
-	it("shows a sent follow-up as working before its first streamed chunk", async () => {
-		const user = userEvent.setup();
+	it("shows a sent follow-up as working before its first streamed chunk", () => {
 		const nextRequest = {
 			id: "user-2",
 			role: "user",
@@ -2173,10 +2072,8 @@ describe("live activity", () => {
 				chatStatus="submitted"
 			/>,
 		);
-		const pending = within(screen.getByRole("list", { name: "Change progress" })).getByText(
-			"Working on your request",
-		);
-		expect(pending.closest('[data-phase-state="active"]')).toBeTruthy();
+		expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+		expect(screen.queryByRole("button", { name: /^Working for/ })).toBeNull();
 		view.rerender(
 			<Workspace
 				messages={[firstMessage, buildMessage, nextRequest]}
@@ -2185,17 +2082,11 @@ describe("live activity", () => {
 				chatStatus="submitted"
 			/>,
 		);
-		await user.click(screen.getAllByRole("button", { name: "View activity" })[1]!);
-		const details = screen.getByRole("region", { name: "Build activity" });
-		expect(within(details).getByRole("status").textContent).toBe("Restoring session...");
-		const row = details.querySelector('[data-live-row][data-open="true"]')!;
-		expect(row.textContent).toBe("Restoring session...");
-		expect(row.querySelector(".shimmer-text")).toBeTruthy();
-		expect(within(details).queryByText("Live")).toBeNull();
+		expect(workingHeaders()).toEqual(["Working for 0s· Restoring session…"]);
+		expect(screen.queryByText("Live")).toBeNull();
 	});
 
-	it("keeps a reloaded tab's pending turn live before its stream reaches the tab", async () => {
-		const user = userEvent.setup();
+	it("keeps a reloaded tab's pending turn live before its stream reaches the tab", () => {
 		const nextRequest = {
 			id: "user-2",
 			role: "user",
@@ -2209,10 +2100,7 @@ describe("live activity", () => {
 				serverTurnActive
 			/>,
 		);
-		await user.click(screen.getAllByRole("button", { name: "View activity" })[1]!);
-		const details = screen.getByRole("region", { name: "Build activity" });
-		expect(within(details).getByRole("status").textContent).toBe("Installing dependencies...");
-		expect(within(details).queryByText("Live")).toBeNull();
+		expect(workingHeaders()).toEqual(["Working for 0s· Installing dependencies…"]);
 	});
 
 	it("follows the first build's phase while no chat turn is streaming", async () => {
@@ -2660,29 +2548,6 @@ describe("streamed rows", () => {
 			<BuildDetails message={reply([earlier])} streaming={false} live={false} onClose={vi.fn()} />,
 		);
 		expect(names()).toHaveLength(1);
-	});
-});
-
-describe("empty replies", () => {
-	it("keeps the working card selected while its details are open", async () => {
-		const user = userEvent.setup();
-		const request = { id: "user-2", role: "user", parts: [{ type: "text", text: "Add a map" }] };
-		const empty = { id: "empty-reply", role: "assistant", parts: [] };
-		render(
-			<Workspace
-				messages={[firstMessage, buildMessage, request, empty]}
-				streaming={false}
-				serverTurnActive
-			/>,
-		);
-		const actions = screen.getAllByRole("button", { name: "View activity" });
-		await user.click(actions[1]!);
-		expect(actions[1]!.getAttribute("aria-current")).toBe("true");
-		expect(
-			within(screen.getByRole("region", { name: "Build activity" })).queryByText(
-				"No activity recorded for this response.",
-			),
-		).toBeNull();
 	});
 });
 

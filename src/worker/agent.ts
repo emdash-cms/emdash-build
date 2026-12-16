@@ -2,7 +2,11 @@ import { Sessions } from "agents/sessions";
 import type { UIMessage } from "ai";
 import { BuilderHarness, BUILD_STEP_CAP } from "./builder/harness.js";
 import { BuilderInbox, digest, type Turn, type Phase } from "./builder/inbox.js";
-import { createBuilderReplyUpdate, finishInterruptedReply } from "./builder/projection.js";
+import {
+	createBuilderReplyUpdate,
+	finishInterruptedReply,
+	withTurnDuration,
+} from "./builder/projection.js";
 import {
 	readHistory,
 	seedRoot,
@@ -4326,7 +4330,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			const settled = await this.builder.settledReply(id, afterEntryId, turn.generationId);
 			if (settled) {
 				if (settled.reply.parts.length && !(await this.history.getMessage(id)))
-					await this.appendMessage(settled.reply);
+					await this.appendMessage(withTurnDuration(settled.reply, turn.startedAt));
 				if (settled.submission.status === "unanswered") throw new Error(settled.submission.reason);
 				if (phase !== "interview") {
 					const recovered = await this.builder.recoveredBuild(id, (revision) =>
@@ -4566,7 +4570,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			committed = result.reply.committed;
 			if (committed.parts.length)
 				await this.appendMessage(
-					result.result.status === "done" ? committed : finishInterruptedReply(committed),
+					withTurnDuration(
+						result.result.status === "done" ? committed : finishInterruptedReply(committed),
+						turn.startedAt,
+					),
 				);
 			else if (this.visible) this.updateChat([], { removeMessageId: this.visible.id });
 			committed = undefined;
@@ -4583,7 +4590,9 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		} catch (error) {
 			await convergence.waitForIdle();
 			if (committed?.parts.length) {
-				await this.appendMessage(finishInterruptedReply(committed));
+				await this.appendMessage(
+					withTurnDuration(finishInterruptedReply(committed), turn.startedAt),
+				);
 				this.visible = undefined;
 			}
 			this.recordTurnMetrics(metrics.finish(signal.aborted ? "stopped" : "error", { error }));
