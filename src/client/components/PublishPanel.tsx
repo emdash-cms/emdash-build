@@ -5,8 +5,6 @@ import type { PublishState } from "../../platform/publish-state.js";
 import { fetchWithTransientRetries } from "../retry.js";
 
 const DOMAIN = "em-da.sh";
-const actionClass =
-	"rounded-lg bg-accent px-3 py-2 text-sm font-medium text-white hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60";
 
 export function PublishPanel({
 	projectId,
@@ -128,7 +126,7 @@ export function PublishPanel({
 					<div className="mt-5 rounded-lg bg-surface-sunken p-4 text-sm">
 						<p className="font-medium">Sign in to publish</p>
 						<p className="mt-1 text-text-secondary">Your draft stays here while you sign in.</p>
-						<button type="button" onClick={onSignIn} className={`mt-3 ${actionClass}`}>
+						<button type="button" onClick={onSignIn} className="primary-button mt-3 h-9 text-sm">
 							Sign in
 						</button>
 					</div>
@@ -185,12 +183,7 @@ export function PublishPanel({
 							>
 								<Copy size={15} aria-hidden="true" /> Copy link
 							</button>
-							<a
-								href={currentUrl}
-								target="_blank"
-								rel="noreferrer"
-								className={`${actionClass} text-center`}
-							>
+							<a href={currentUrl} target="_blank" rel="noreferrer" className="primary-button">
 								Visit site ↗
 							</a>
 						</div>
@@ -213,7 +206,7 @@ export function PublishPanel({
 								<button
 									type="button"
 									onClick={() => setAddressAttempt((attempt) => attempt + 1)}
-									className="ml-auto shrink-0 rounded-lg px-2 py-1 font-medium ring-1 ring-danger/30 hover:bg-danger/10"
+									className="secondary-button ml-auto h-7 shrink-0 px-2.5 text-sm"
 								>
 									Retry
 								</button>
@@ -224,7 +217,7 @@ export function PublishPanel({
 								<label htmlFor={inputId} className="block text-sm font-medium">
 									Site address
 								</label>
-								<div className="mt-2 flex items-center rounded-lg border border-border bg-surface">
+								<div className="text-field mt-2 flex items-center rounded-lg">
 									<input
 										id={inputId}
 										value={slug}
@@ -252,7 +245,7 @@ export function PublishPanel({
 						<button
 							type="submit"
 							disabled={!addressReady || !publishingAvailable || Boolean(addressError)}
-							className={`mt-4 ${actionClass}`}
+							className="primary-button mt-4 h-9 text-sm"
 						>
 							{state.stage === "failed"
 								? "Try again"

@@ -833,7 +833,7 @@ export function PreviewBrowser({
 										<button
 											type="button"
 											onClick={fallback === "error" ? reloadFrame : onRetryRecovery}
-											className="mt-5 min-h-9 rounded-lg bg-accent px-4 text-sm font-medium text-white hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+											className="primary-button mt-5 min-h-9 px-4 text-sm"
 										>
 											{fallback === "error"
 												? "Reload preview"

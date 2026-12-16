@@ -800,11 +800,7 @@ export function BuildActivityCard({
 				) : null}
 				<div className="mt-3 flex min-h-9 items-center justify-end gap-2">
 					{phase === "ready" && onPreview ? (
-						<button
-							type="button"
-							onClick={onPreview}
-							className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-accent px-3 text-xs font-medium text-white transition-[background-color,scale] duration-150 hover:bg-accent-hover active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-						>
+						<button type="button" onClick={onPreview} className="primary-button min-h-9 gap-1">
 							Preview site <ArrowRight size={14} aria-hidden="true" />
 						</button>
 					) : null}
@@ -813,7 +809,7 @@ export function BuildActivityCard({
 						onClick={onSelect}
 						aria-current={selected ? "true" : undefined}
 						aria-describedby={titleId}
-						className="group/activity inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-border px-3 text-xs font-medium text-text-primary transition-[background-color,color,scale] duration-150 hover:bg-surface-sunken hover:text-accent-text active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+						className="secondary-button group/activity min-h-9 shrink-0 gap-1"
 					>
 						View activity
 						<ArrowRight

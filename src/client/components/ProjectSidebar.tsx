@@ -380,7 +380,7 @@ export function ProjectSidebar({
 								required
 								value={name}
 								onChange={(event) => setName(event.target.value)}
-								className="mt-1 w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-accent"
+								className="text-field mt-1 w-full rounded-lg px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-accent"
 							/>
 							{error ? (
 								<p role="alert" className="mt-2 text-sm text-danger">
@@ -409,7 +409,7 @@ export function ProjectSidebar({
 								</Dialog.Close>
 								<button
 									type="button"
-									className="rounded-lg bg-danger px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+									className="danger-button"
 									disabled={busy}
 									onClick={() => void submitAction()}
 								>

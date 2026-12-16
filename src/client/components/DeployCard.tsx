@@ -70,7 +70,7 @@ export function DeployCard({
 						href={deploy.claimUrl}
 						target="_blank"
 						rel="noopener noreferrer"
-						className="inline-flex min-h-9 shrink-0 items-center rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+						className="primary-button min-h-9 shrink-0 text-sm"
 					>
 						Claim on Cloudflare
 					</a>

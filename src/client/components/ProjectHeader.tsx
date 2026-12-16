@@ -84,7 +84,7 @@ export function ProjectHeader({
 									setError(undefined);
 								}
 							}}
-							className="min-w-0 rounded border border-border bg-surface px-2 py-1 text-sm focus-visible:outline-2 focus-visible:outline-accent"
+							className="text-field min-w-0 rounded px-2 py-1 text-sm focus-visible:outline-2 focus-visible:outline-accent"
 						/>
 						<button type="submit" disabled={saving || !name.trim()} className="secondary-button">
 							Save
