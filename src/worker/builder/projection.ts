@@ -107,6 +107,15 @@ export function finishInterruptedReply(message: UIMessage): UIMessage {
 	return { ...message, parts };
 }
 
+export function withTurnDuration(message: UIMessage, startedAt: number): UIMessage {
+	const metadata =
+		message.metadata && typeof message.metadata === "object" ? message.metadata : undefined;
+	return {
+		...message,
+		metadata: { ...metadata, durationMs: Math.max(0, Date.now() - startedAt) },
+	};
+}
+
 function toolOutput(result: ToolResultMessage): unknown {
 	if (result.details !== undefined) return result.details;
 	const text = result.content.flatMap((part) => (part.type === "text" ? [part.text] : []));

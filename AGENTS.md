@@ -54,7 +54,7 @@ src/
 
    The model has no deployment tool. User-initiated static WfP publishing remains behind the server-owned `ENABLE_PUBLIC_PUBLISHING` release flag and account/project authorization.
 
-5. **State and secrets.** Non-sensitive session state (`siteReady`, `previewUrl`, `provisionError`, `persistenceError`) lives in the agent's durable `this.state` (persisted across DO eviction and broadcast to clients for UI; `validateStateChange` rejects client-sent state, so only the server writes it). The API token is a secret/server-only, persisted separately in the agent's SQLite (`this.sql`, `builder_secrets` table, key `apiToken`) and never broadcast. Cloudflare's `PiHarness` resumes model requests and child tasks. The builder restores the workspace and reconnects MCP before releasing site tools. The builder keeps the API token out of the transcript and specialist evidence.
+5. **State and secrets.** Non-sensitive session state (`siteReady`, `previewUrl`, `provisionError`, `persistenceError`) lives in the agent's durable `this.state` (persisted across DO eviction and broadcast to clients for UI; `validateStateChange` rejects client-sent state, so only the server writes it). The API token is a secret/server-only, persisted separately in the agent's SQLite (`this.sql`, `builder_secrets` table, key `apiToken`) and never broadcast. Cloudflare's `PiHarness` resumes model requests and child tasks. Every site tool call waits at the turn's site gate (`builder/site-gate.ts`) until the workspace is restored and MCP has reconnected. The builder keeps the API token out of the transcript and specialist evidence.
 
 6. **Sessions persist across sandbox sleep (via Artifacts/git).** A session lives at `/s/<uuid>`; the client mints the id in memory and only writes it to the URL on the first prompt, keeping `/` clean. The uuid is the DO name, the sandbox id, and the session's **Artifacts repo name** (`ARTIFACTS` binding, namespace `emdash-build`). Sandbox disk is ephemeral (gone when the idle container stops), so `backupSite` commits `SITE_PATH` and `git push`es it to the session's Artifacts repo after initial provisioning, after each successful mutating tool, and after each completed turn. The template `.gitignore` excludes `node_modules`/`dist`/`.astro` (reinstalled/rebuilt on restore) but **not** `.wrangler`, so the EmDash D1 + R2 local state (content + media) rides along. Opening an existing sidebar project calls `resumePreview` immediately: warm → reuse the stable preview URL; site dir gone → `git clone` the repo + restore dependencies + restart. An established site with no usable snapshot fails closed and is never replaced by a clean template. The Worker only mints short-lived, repo-scoped git tokens (`repo.createToken`); commit/push/clone run in the sandbox via `http.extraHeader` (token kept out of the remote URL and never echoed). This replaced the R2 `createBackup`/`restoreBackup` path, whose container-side exclude-file step failed on our custom image.
 
@@ -82,7 +82,7 @@ The root can request a schema proposal or a preview review during the initial bu
 
 To finish a changed site, the root must validate it and receive a screenshot of the same revision in a request with tools disabled. The final save has a separate retry path. After eviction, `onStart` resumes the durable input at its recorded phase. An input already saving cannot run the model again.
 
-Opening an existing session calls `resumePreview` without waiting for another message. Follow-up messages also call `recoverSite`: it reuses the warm sandbox, or starts a container and `git clone`s the session's Artifacts repo and restarts the dev server if the idle container was stopped. Recovery never re-scaffolds an established project; missing or failed persistence is surfaced to the user instead.
+Opening an existing session calls `resumePreview` without waiting for another message. Follow-up messages also call `recoverSite`: it reuses the warm sandbox, or starts a container and `git clone`s the session's Artifacts repo and restarts the dev server if the idle container was stopped. When the CMS tool definitions are known (live, or pinned in SQLite from the last connection) a follow-up starts the model at once; its tool calls wait at the site gate, a failed restore ends the turn at its first tool call with the restore's error, and no checkpoint is saved until the restore finds the site in place. Recovery never re-scaffolds an established project; missing or failed persistence is surfaced to the user instead.
 
 ## Conventions
 
@@ -92,3 +92,39 @@ Opening an existing session calls `resumePreview` without waiting for another me
 - Run `pnpm check` (tsc) after changes
 - Run `pnpm format` (oxfmt) to format
 - `UNSPLASH_ACCESS_KEY` lives in `.dev.vars` locally; push to secrets for deploy
+
+## Pull requests
+
+Write the title as `type(scope): subject`. When opening a PR with `gh` or the API, copy `.github/PULL_REQUEST_TEMPLATE.md` into the body and fill every section; the CLI does not load the template.
+
+A PR that changes the front end (`src/client/`, `index.html` or `public/`) must show the change in its description, under `## Screenshots`, with either:
+
+- before-and-after screenshots of every screen it affects, side by side in a two-column table, cropped to the changed area, at the same viewport and with the same content. For a new screen, the after state is enough: write "New screen" in the Before cell. Put extra states such as dark mode or a narrow panel in a collapsed `<details>` block.
+- a video recording of the interaction, for changes that move: tabs, menus, animations, layout that reflows.
+
+Describe the behaviour in text as well, and give every image alt text that names the screen and its state.
+
+```markdown
+| Before                                                      | After                                                                     |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------- |
+| ![Preview toolbar before the change, one row](./before.png) | ![Preview toolbar after the change, tabs over a browser row](./after.png) |
+
+<details>
+<summary>Dark mode</summary>
+
+| Before                                            | After                                           |
+| ------------------------------------------------- | ----------------------------------------------- |
+| ![Dark preview toolbar before](./before-dark.png) | ![Dark preview toolbar after](./after-dark.png) |
+
+</details>
+```
+
+In the GitHub web interface, drag or paste images and videos into the body. From GitHub CLI 2.99.0 or later, the repeatable `--attach` flag on `gh pr create|edit|comment` uploads them; a body reference such as `![alt](./after.png)` is replaced in place, and unreferenced files are appended. CLI uploads need write access to the repository.
+
+```bash
+gh pr create --body-file /tmp/pr.md \
+	--attach './before.png#Preview toolbar before the change' \
+	--attach './after.png#Preview toolbar after the change'
+```
+
+The `PR UI evidence` check (`scripts/check-ui-evidence.mjs`) fails a front-end PR whose description has neither a Before/After table with screenshots nor a video. Only a maintainer adds the `no-visible-ui-change` label, for front-end changes with nothing to see, such as a type-only refactor.

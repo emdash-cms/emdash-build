@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent, BuilderState } from "../src/worker/agent.js";
 import { BuildConvergence, mutationKey } from "../src/worker/build-convergence.js";
 import type { CmsClient } from "../src/worker/builder/cms/client.js";
+import { SiteGate } from "../src/worker/builder/site-gate.js";
 import {
 	NOT_RUNNING,
 	RESTORED,
@@ -443,10 +444,18 @@ interface RestoreHarness {
 	doRecoverSite: (hostname: string) => Promise<{ ready: boolean; restored?: boolean }>;
 	recoverSite: (hostname: string) => Promise<{ ready: boolean }>;
 	activeBuild?: BuildConvergence;
+	siteGate?: SiteGate;
 	toolSandboxOps: () => {
 		readFile: (path: string) => Promise<{ success: boolean; content: string }>;
 	};
 	noteToolCallReported: (event: { success: boolean; output?: unknown; error?: unknown }) => void;
+}
+
+/** The gate of a turn one of whose tool calls has reached the site. */
+async function reachedGate() {
+	const gate = new SiteGate(Promise.resolve({ ready: true }));
+	await gate.enter();
+	return gate;
 }
 
 /** A finished tool call whose error carries the restore message, as the model then sees it. */
@@ -775,8 +784,15 @@ describe("tool calls that find the container stopped", () => {
 			await harness.recoverSite("localhost:5173");
 			await expect(read()).resolves.toMatchObject({ success: true });
 
-			// The preview's Resume restored the site while the model was building.
+			// A follow-up's model started before the restore, but none of its tools reached the site.
 			harness.activeBuild = new BuildConvergence();
+			harness.siteGate = new SiteGate(Promise.resolve({ ready: true }));
+			await harness.recoverSite("localhost:5173");
+			await expect(read()).resolves.toMatchObject({ success: true });
+			expect(harness.activeBuild.currentRevision()).toBe(0);
+
+			// The preview's Resume restored the site after the build's tools had reached it.
+			await harness.siteGate.enter();
 			await harness.recoverSite("localhost:5173");
 			await expect(read()).rejects.toThrow("restored from its last checkpoint");
 			harness.noteToolCallReported(reportedRestore());
@@ -811,6 +827,7 @@ describe("tool calls that find the container stopped", () => {
 			const harness = instance as unknown as RestoreHarness;
 			const convergence = new BuildConvergence();
 			harness.activeBuild = convergence;
+			harness.siteGate = await reachedGate();
 			const key = mutationKey("write_file", { path: "src/pages/index.astro", content: "x" });
 			const write = vi.fn(async () => ({ success: true }));
 			await convergence.runMutation(write, { key });
@@ -831,6 +848,7 @@ describe("tool calls that find the container stopped", () => {
 			restorableSite(instance, { present: false, installCode: 0 });
 			const harness = instance as unknown as RestoreHarness;
 			harness.activeBuild = new BuildConvergence();
+			harness.siteGate = await reachedGate();
 			await harness.recoverSite("localhost:5173");
 		});
 		// The owner reads the preview a while before the next message.
@@ -931,6 +949,7 @@ describe("tool calls that find the container stopped", () => {
 			restorableSite(instance, { present: false, installCode: 1 });
 			const harness = instance as unknown as RestoreHarness;
 			harness.activeBuild = new BuildConvergence();
+			harness.siteGate = await reachedGate();
 
 			await expect(harness.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: false });
 			// The container runs on, with the checkpoint's files in place of the model's.
@@ -1025,10 +1044,12 @@ describe("tool calls that find the container stopped", () => {
 			restorableSite(instance, { present: false, installCode: 0 });
 			const harness = instance as unknown as RestoreHarness & { restoreUnreported: boolean };
 			harness.activeBuild = new BuildConvergence();
+			harness.siteGate = await reachedGate();
 			// Stop ends the turn while its call waits for a slot for the restore.
 			Object.assign(instance, {
 				waitForSandbox: async () => {
 					harness.activeBuild = undefined;
+					harness.siteGate = undefined;
 					return { ok: true };
 				},
 			});

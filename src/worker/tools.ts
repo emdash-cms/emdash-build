@@ -850,8 +850,8 @@ interface ToolOptions {
 	imageSources?: ImageSources;
 	/** Full-scope API token for the site's EmDash instance (Worker-side only) */
 	apiToken?: string;
-	/** Public preview URL of the site (ends with `/`), used to reach the CMS API */
-	cmsBaseUrl?: string;
+	/** Public preview URL of the site (ends with `/`), used to reach the CMS API. Read at call time: a restore can move a quick-tunnel preview. */
+	cmsBaseUrl?: () => string | undefined;
 	/** Deliver screenshot image bytes to the model for visual QA. */
 	previewImagesEnabled?: boolean;
 	/** Maximum exploratory screenshot images delivered before final validation. */
@@ -1276,7 +1276,7 @@ export function createMediaTools(options: {
 	/** Searches add to it; uploads take stock and random photos only from it. */
 	imageSources: ImageSources;
 	apiToken?: string;
-	cmsBaseUrl?: string;
+	cmsBaseUrl?: () => string | undefined;
 }) {
 	const unsourcedImage = options.unsplashAccessKey
 		? "Not a photo search_unsplash returned or the user gave. Search for photos instead of writing photo URLs from memory, and do not put this URL in a page or an image field instead: remembered and random-photo URLs show the wrong subject or no longer exist. If the user linked a photo's page, ask them for the image itself. If search fails, design without photography."
@@ -1361,7 +1361,7 @@ export function createMediaTools(options: {
 			}),
 			execute: async ({ images }) => {
 				const token = options.apiToken;
-				const base = options.cmsBaseUrl;
+				const base = options.cmsBaseUrl?.();
 				if (!token || !base) {
 					return {
 						success: false as const,

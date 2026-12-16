@@ -261,7 +261,7 @@ const TOOL_LABELS: Record<string, ToolLabels> = {
  * resize params, so we request a small cropped variant rather than downloading
  * the full-size image.
  */
-export function thumbUrl(url: string, size = 96): string {
+function thumbUrl(url: string, size = 96): string {
 	try {
 		const u = new URL(url);
 		if (u.hostname.endsWith("unsplash.com") || u.hostname.includes("imgix")) {
@@ -278,7 +278,7 @@ export function thumbUrl(url: string, size = 96): string {
 }
 
 /** Images passed to upload_media, normalized from the tool input. */
-export function getUploadImages(
+function getUploadImages(
 	input: Record<string, unknown>,
 ): Array<{ url?: string; alt?: string; filename?: string }> {
 	return Array.isArray(input.images)
@@ -413,6 +413,142 @@ function toolSummary(toolName: string, state: ToolDisplayState, input: Record<st
 	const label = toolActionLabel(toolName, state);
 	const detail = toolDetail(toolName, input);
 	return `${label}${detail ? ` ${detail}` : ""}${state === "active" ? "…" : ""}`;
+}
+
+export type StepKind =
+	| "search"
+	| "read"
+	| "edit"
+	| "run"
+	| "check"
+	| "screenshot"
+	| "media"
+	| "refresh";
+
+const STEP_KINDS: Record<string, StepKind> = {
+	view_preview: "screenshot",
+	review_site_preview: "screenshot",
+	validate_site: "check",
+	exec: "run",
+	restart_dev_server: "refresh",
+	refresh_types: "refresh",
+	read_file: "read",
+	read_files: "read",
+	upload_media: "media",
+	search: "search",
+	search_unsplash: "search",
+};
+
+const IMPERATIVE_VERBS: Record<string, string> = {
+	activated: "activate",
+	added: "add",
+	created: "create",
+	deleted: "delete",
+	deployed: "deploy",
+	duplicated: "duplicate",
+	got: "get",
+	listed: "list",
+	planned: "plan",
+	prepared: "prepare",
+	published: "publish",
+	read: "read",
+	searched: "search",
+	set: "set",
+	unpublished: "unpublish",
+	updated: "update",
+};
+
+function imperative(label: string): string {
+	const words = label.split(" ");
+	const index = words.findIndex((word) => IMPERATIVE_VERBS[word.toLowerCase()]);
+	const verb = IMPERATIVE_VERBS[words[index]?.toLowerCase() ?? ""];
+	if (!verb) return label;
+	words[index] = index === 0 ? verb.charAt(0).toUpperCase() + verb.slice(1) : verb;
+	return words.join(" ");
+}
+
+function stringAt(value: unknown, key: string): string | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const item = (value as Record<string, unknown>)[key];
+	return typeof item === "string" && item.trim() ? item : undefined;
+}
+
+function pathsLabel(verb: string, paths: unknown[] | undefined): string {
+	const unique = [
+		...new Set(paths?.filter((path): path is string => typeof path === "string" && !!path.trim())),
+	];
+	if (unique.length === 0) return `${verb} files`;
+	return unique.length === 1 ? `${verb} ${unique[0]}` : `${verb} ${unique.length} files`;
+}
+
+function listAt(input: Record<string, unknown> | undefined, key: string): unknown[] | undefined {
+	const value = input?.[key];
+	return Array.isArray(value) ? value : undefined;
+}
+
+/** `input` is absent until the call's arguments finish streaming. */
+const STEP_LABELS: Record<string, (input?: Record<string, unknown>) => string> = {
+	read_file: (input) => `Read ${stringAt(input, "path") ?? "file"}`,
+	read_files: (input) => pathsLabel("Read", listAt(input, "paths")),
+	write_file: (input) => `Write ${stringAt(input, "path") ?? "file"}`,
+	write_files: (input) =>
+		pathsLabel(
+			"Write",
+			listAt(input, "files")?.map((file) => stringAt(file, "path")),
+		),
+	edit_file: (input) => `Edit ${stringAt(input, "path") ?? "file"}`,
+	edit_files: (input) =>
+		pathsLabel(
+			"Edit",
+			listAt(input, "edits")?.map((edit) => stringAt(edit, "path")),
+		),
+	exec: (input) => {
+		const command = stringAt(input, "command")?.replace(/\s+/g, " ").trim();
+		if (!command) return "Run command";
+		return `Run ${command.length > 60 ? `${command.slice(0, 60)}…` : command}`;
+	},
+	search_unsplash: (input) => {
+		const query = stringAt(input, "query");
+		return query ? `Search photos for “${query}”` : "Search photos";
+	},
+	search: (input) => {
+		const query = stringAt(input, "query");
+		return query ? `Search “${query}”` : "Search content";
+	},
+	upload_media: (input) => {
+		const count = input ? getUploadImages(input).length : 0;
+		return count === 1 ? "Add image" : count > 1 ? `Add ${count} images` : "Add images";
+	},
+	view_preview: () => "Take screenshot",
+	review_site_preview: () => "Review preview",
+	validate_site: () => "Validate site",
+	restart_dev_server: () => "Restart preview",
+	refresh_types: () => "Refresh content types",
+};
+
+export function toolStep(part: {
+	type: string;
+	toolName?: unknown;
+	state?: unknown;
+	input?: unknown;
+	args?: unknown;
+}): { kind: StepKind; label: string } {
+	const name =
+		part.type === "dynamic-tool" ? String(part.toolName ?? "") : part.type.replace(/^tool-/, "");
+	const raw = part.input ?? part.args;
+	const settled =
+		part.state !== "input-streaming" &&
+		part.state !== "partial-call" &&
+		raw !== null &&
+		typeof raw === "object" &&
+		!Array.isArray(raw);
+	const input = settled ? (raw as Record<string, unknown>) : undefined;
+	const kind = STEP_KINDS[name] ?? (/_(list|get)(_|$)/.test(name) ? "search" : "edit");
+	const special = STEP_LABELS[name];
+	if (special) return { kind, label: special(input) };
+	const label = imperative(toolActionLabel(name, "complete"));
+	const detail = input ? toolDetail(name, input) : null;
+	return { kind, label: detail ? `${label} ${detail}` : label };
 }
 
 function correctionSummary(

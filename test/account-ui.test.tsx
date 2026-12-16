@@ -869,7 +869,9 @@ describe("application boot", () => {
 		expect(
 			screen.queryByRole("img", { name: "Site screenshot captured during this response" }),
 		).toBeNull();
-		await user.click(await screen.findByRole("button", { name: "View activity" }));
+		await user.click(await screen.findByRole("button", { name: "Worked" }));
+		const activity = screen.getByRole("button", { name: "Take screenshot" });
+		await user.click(activity);
 		const preview = document.querySelector(".project-preview .preview-reveal");
 		expect(preview).toBeTruthy();
 		const sitePanel = document.getElementById(
@@ -885,8 +887,6 @@ describe("application boot", () => {
 		expect(
 			agentCall.mock.calls.filter(([method]) => method === "getPreviewThumbnail"),
 		).toHaveLength(1);
-		const activity = screen.getByRole("button", { name: "View activity" });
-		expect(activity.getAttribute("aria-current")).toBe("true");
 		await user.click(activity);
 		expect(screen.getByRole("region", { name: "Build activity" })).toBeTruthy();
 		await user.click(screen.getByTitle("Close Activity"));

@@ -13,6 +13,8 @@ import {
 	findPendingQuestionnaire,
 } from "../src/shared/questionnaire.js";
 import { encodeBuilderChatRequest } from "../src/shared/builder-chat.js";
+import { NOT_RESTORED } from "../src/worker/sandbox-ops.js";
+import { SNAPSHOT_PATH } from "../src/worker/session-snapshot.js";
 import { sendTurn, settled } from "./builder-turn.js";
 
 const testEnv = env as typeof env & {
@@ -837,6 +839,294 @@ describe("Pi builder on workerd", () => {
 			});
 			expect((await agent.getClientRecoveryState()).pendingMessageIds).toEqual([]);
 			expect(agent.messages).toEqual([]);
+		});
+	});
+});
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => (resolve = done));
+	return { promise, resolve };
+}
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+/** An established site whose idle container stopped after an earlier turn pinned its CMS tools. */
+async function stoppedSite(agent: BuilderAgent) {
+	readyWorkspace(agent);
+	agent.setState({ ...agent.state, complete: true, siteReady: true });
+	await sendTurn(agent, guest, { ...brief, id: "earlier" });
+	await settled(agent);
+	agent["pinTemplateGuidance"]("Use the scaffold's primitives.");
+	const commands: string[] = [];
+	const sandbox = agent["sandboxOps"]();
+	Object.assign(agent, {
+		// MCP connects again only once the site is back.
+		getMcpServers: () => ({ servers: {}, tools: [] }),
+		sandboxOps: () => ({
+			...sandbox,
+			exec: async (command: string) => {
+				commands.push(command);
+				return { success: true, exitCode: 0, stdout: "", stderr: "" };
+			},
+		}),
+	});
+	// The real recovery and saves.
+	Reflect.deleteProperty(agent, "provisionSite");
+	Reflect.deleteProperty(agent, "backupSite");
+	return { snapshots: () => commands.filter((command) => command.includes(SNAPSHOT_PATH)) };
+}
+
+const ask = (id: string, text: string) => ({
+	...brief,
+	id,
+	parts: [{ type: "text" as const, text }],
+});
+
+describe("follow-ups on a site that is restoring", () => {
+	beforeEach(async () => {
+		await reset();
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("answers before the restore finishes, and saves nothing while it runs", async () => {
+		const bodies = gateway("Ready.", "Hello! What would you like to change?");
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			const site = await stoppedSite(agent);
+			const restore = deferred<{ ready: boolean }>();
+			Object.assign(agent, { doRecoverSite: () => restore.promise });
+
+			await sendTurn(agent, guest, ask("hi", "hi"));
+			// The reply finishes while the restore is still under way.
+			await settled(agent);
+			expect(bodies[1]?.tools.map((tool) => tool.name)).toContain("schema_list_collections");
+			expect(JSON.stringify(agent.messages.at(-1))).toContain("What would you like to change?");
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+			expect(agent.state.lastTurnMetrics?.error).toBeUndefined();
+
+			restore.resolve({ ready: true });
+			await pause();
+			expect(site.snapshots()).toEqual([]);
+		});
+	});
+
+	it("holds a tool call until the restore is back, then calls the reconnected CMS server", async () => {
+		const bodies = gateway(
+			"Ready.",
+			{ name: "schema_list_collections", args: {} },
+			"There are no collections yet.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			await stoppedSite(agent);
+			const slot = deferred<{ ok: true }>();
+			Object.assign(agent, {
+				backupSite: async () => undefined,
+				waitForSandbox: () => slot.promise,
+				// No dev server answers and the site is gone, so the checkpoint is cloned.
+				execRecoveryCommand: async () => ({ success: false, exitCode: 1, stdout: "", stderr: "" }),
+				getArtifactsRepoForRead: async () => ({
+					remote: "https://artifacts.example/site.git",
+					token: "token",
+				}),
+				restoreDependencies: async () => 0,
+				exposePreview: async () => ({ url: "http://4321-site-tok.localhost:5173/" }),
+				startDevServer: async () => {},
+				refreshPreviewSnapshots: async () => true,
+				getApiToken: () => undefined,
+			});
+			const callTool = vi.fn(async (_call: object) => ({
+				content: [{ type: "text", text: '{"items":[]}' }],
+			}));
+			Object.assign(agent.mcp, { callTool });
+
+			await sendTurn(agent, guest, ask("list", "Which collections are there?"));
+			await vi.waitFor(() => expect(bodies).toHaveLength(2));
+			await pause();
+			expect(callTool).not.toHaveBeenCalled();
+
+			// The restore connects MCP again, under a new server id.
+			withCmsTool(agent, "schema_list_collections");
+			const reconnected = agent.getMcpServers().tools.map((tool) => ({
+				...tool,
+				serverId: "reconnected",
+			}));
+			Object.assign(agent, { getMcpServers: () => ({ servers: {}, tools: reconnected }) });
+			slot.resolve({ ok: true });
+			await settled(agent);
+			expect(callTool).toHaveBeenCalledWith(
+				expect.objectContaining({ name: "schema_list_collections", serverId: "reconnected" }),
+			);
+			// No tool had reached the site, so nothing of this turn was lost to the restore.
+			expect(JSON.stringify(bodies[2]?.input)).toContain("items");
+			expect(JSON.stringify(bodies[2]?.input)).not.toContain("restored from its last checkpoint");
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	});
+
+	it("ends the turn with the restore's error when a write waited on a failed restore", async () => {
+		const bodies = gateway(
+			"Ready.",
+			{ name: "write_file", args: { path: "src/pages/index.astro", content: "<h1>Hi</h1>" } },
+			"I could not change it.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			const site = await stoppedSite(agent);
+			const restore = deferred<{ ready: boolean; error?: string }>();
+			const writeFile = vi.fn(async () => ({ success: true }));
+			const sandbox = agent["sandboxOps"]();
+			Object.assign(agent, {
+				doRecoverSite: () => restore.promise,
+				sandboxOps: () => ({ ...sandbox, writeFile }),
+			});
+
+			await sendTurn(agent, guest, ask("edit", "Change the heading to Hi"));
+			await vi.waitFor(() => expect(bodies).toHaveLength(2));
+			restore.resolve({ ready: false, error: "The saved site snapshot could not be restored." });
+			await settled(agent);
+			// The refused write ends the run: with no site there is nothing more the model can do.
+			expect(bodies).toHaveLength(2);
+			expect(writeFile).not.toHaveBeenCalled();
+			// Nothing was sent, so there is no change for the owner to review.
+			expect(agent.state.interruptedChange).toBeUndefined();
+			expect((await agent.getClientRecoveryState()).error).toBe(
+				"Something went wrong on that turn. Please try again in a moment.",
+			);
+			expect(agent.state.lastTurnMetrics?.tools.write_file).toEqual(
+				expect.objectContaining({ calls: 1, failures: 1 }),
+			);
+			expect(site.snapshots()).toEqual([]);
+		});
+	});
+
+	it("connects the CMS again when the restored site's connection did not come back", async () => {
+		gateway(
+			"Ready.",
+			{ name: "schema_list_collections", args: {} },
+			"There are no collections yet.",
+		);
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			await stoppedSite(agent);
+			agent.setState({ ...agent.state, previewUrl: "http://4321-site-tok.localhost:5173/" });
+			const connectMcp = vi.fn(async () => {
+				withCmsTool(agent, "schema_list_collections");
+				return true;
+			});
+			const callTool = vi.fn(async (_call: object) => ({
+				content: [{ type: "text", text: '{"items":[]}' }],
+			}));
+			Object.assign(agent, {
+				doRecoverSite: async () => ({ ready: true }),
+				getApiToken: () => "token",
+				connectMcp,
+			});
+			Object.assign(agent.mcp, { callTool });
+
+			await sendTurn(agent, guest, ask("list", "Which collections are there?"));
+			await settled(agent);
+			expect(connectMcp).toHaveBeenCalledOnce();
+			expect(callTool).toHaveBeenCalledWith(
+				expect.objectContaining({ name: "schema_list_collections", serverId: "cms" }),
+			);
+			expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+		});
+	});
+
+	it("saves once a recovery finds the site running, and not before", async () => {
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		gateway("Ready.");
+		await runInDurableObject(stub, async (agent) => {
+			const site = await stoppedSite(agent);
+			const probe = deferred<{
+				success: boolean;
+				exitCode: number;
+				stdout: string;
+				stderr: string;
+			}>();
+			const refreshed = deferred<void>();
+			const refreshPreviewCache = vi.fn(() => refreshed.promise);
+			const sandbox = agent["sandboxOps"]();
+			Object.assign(agent, {
+				waitForSandbox: async () => ({ ok: true }),
+				execRecoveryCommand: () => probe.promise,
+				sandboxOps: () => ({
+					...sandbox,
+					readFile: async () => ({ success: false }),
+				}),
+				exposePreview: async () => ({ url: "http://4321-site-tok.localhost:5173/" }),
+				stopDevServer: async () => {},
+				startDevServer: async () => {},
+				refreshPreviewCache,
+			});
+
+			const recovery = agent["recoverSite"]("localhost");
+			// Until the probe answers, the container may hold no site.
+			await agent["backupSite"]({ quiet: true, background: true });
+			expect(site.snapshots()).toEqual([]);
+
+			probe.resolve({ success: true, exitCode: 0, stdout: "", stderr: "" });
+			await vi.waitFor(() => expect(refreshPreviewCache).toHaveBeenCalled());
+			await agent["backupSite"]({ quiet: true, background: true });
+			expect(site.snapshots()).not.toEqual([]);
+			refreshed.resolve();
+			await recovery;
+		});
+	});
+
+	it("lets the owner delete the site after a reply while its restore waits for a slot", async () => {
+		gateway("Ready.", "Hello!");
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			await stoppedSite(agent);
+			Object.assign(agent, {
+				// Every slot stays taken until the deletion gives the site's place up.
+				waitForSandbox: (signal: AbortSignal) =>
+					new Promise((_resolve, reject) =>
+						signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+					),
+				eraseProjectData: async () => {},
+			});
+
+			await sendTurn(agent, guest, ask("hi", "hi"));
+			await settled(agent);
+			expect(await agent.deleteProjectForOwner(guest)).toBe("deleted");
+		});
+	});
+
+	it("restores the site before the model when no CMS tools are known", async () => {
+		const bodies = gateway("Hello!");
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		await runInDurableObject(stub, async (agent) => {
+			readyWorkspace(agent);
+			agent.setState({ ...agent.state, complete: true, siteReady: true });
+			Object.assign(agent, { getMcpServers: () => ({ servers: {}, tools: [] }) });
+			Reflect.deleteProperty(agent, "provisionSite");
+			const restore = deferred<{ ready: boolean }>();
+			const doRecoverSite = vi.fn(() => restore.promise);
+			Object.assign(agent, { doRecoverSite });
+
+			await sendTurn(agent, guest, ask("hi", "hi"));
+			await vi.waitFor(() => expect(doRecoverSite).toHaveBeenCalled());
+			await pause();
+			expect(bodies).toHaveLength(0);
+
+			withCmsTool(agent, "schema_list_collections");
+			restore.resolve({ ready: true });
+			await settled(agent);
+			expect(bodies).toHaveLength(1);
+			expect(bodies[0]?.tools.map((tool) => tool.name)).toContain("schema_list_collections");
 		});
 	});
 });

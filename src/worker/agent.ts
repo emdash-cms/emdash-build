@@ -2,7 +2,11 @@ import { Sessions } from "agents/sessions";
 import type { UIMessage } from "ai";
 import { BuilderHarness, BUILD_STEP_CAP } from "./builder/harness.js";
 import { BuilderInbox, digest, type Turn, type Phase } from "./builder/inbox.js";
-import { createBuilderReplyUpdate, finishInterruptedReply } from "./builder/projection.js";
+import {
+	createBuilderReplyUpdate,
+	finishInterruptedReply,
+	withTurnDuration,
+} from "./builder/projection.js";
 import {
 	readHistory,
 	seedRoot,
@@ -10,8 +14,9 @@ import {
 	streamDisplayHistory,
 	trimDisplayHistory,
 } from "./builder/history.js";
-import { createCmsClient } from "./builder/cms/client.js";
+import { createCmsClient, type CmsTool } from "./builder/cms/client.js";
 import { createCmsTools, validateLiveBlockContracts } from "./builder/cms/tools.js";
+import { SiteGate, type SiteReadiness } from "./builder/site-gate.js";
 import {
 	parseBuilderChatRequest,
 	type BuilderChatRequest,
@@ -555,6 +560,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	private stopPromise: Promise<void> | null = null;
 	private activeInitialUserMessageId?: string;
 	private activeBuild?: BuildConvergence;
+	/** The running turn's tools wait here for its site. */
+	private siteGate?: SiteGate;
 	override initialState: BuilderState = { siteReady: false };
 
 	constructor(ctx: AgentContext, env: Env) {
@@ -907,7 +914,12 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	private readonly checkpoints = new SessionCheckpoints({
 		sandbox: () => this.sandboxOps(),
 		previewGeneration: () => this.env.Sandbox.getByName(this.name).getPreviewGeneration(),
-		canSave: () => !this.isDeletionPending() && this.state.siteReady,
+		// A restore under way, or one this turn saw fail, leaves no site of the session's to save.
+		canSave: () =>
+			!this.isDeletionPending() &&
+			this.state.siteReady &&
+			!this.restoringSite &&
+			!this.siteGate?.failed,
 		mintWriteAccess: () => this.ensureArtifactsRepo(),
 		readPhase: () => this.readSecret("checkpointPhase"),
 		writePhase: (phase) => this.writeSecret("checkpointPhase", phase),
@@ -925,7 +937,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	/** An idle-stop check under way, which later asks share. */
 	private stopCheck?: Promise<{ busy: boolean }>;
 	private recoveryReconnectMcp = false;
-
+	/** A recovery has not yet found the site's dev server running: the container may hold no site. */
+	private restoringSite = false;
 	/** Astro's Cloudflare dev runner becomes unresponsive under parallel MCP requests. */
 	private mcpCallQueue = new SerialTaskQueue();
 
@@ -2661,10 +2674,12 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	private recoverSite(hostname: string, reconnectMcp = false): Promise<SiteRecoveryResult> {
 		if (reconnectMcp) this.recoveryReconnectMcp = true;
 		if (this.recoveryPromise) return this.recoveryPromise;
+		this.restoringSite = true;
 		const pending = this.doRecoverSite(hostname).finally(() => {
 			if (this.recoveryPromise === pending) {
 				this.recoveryPromise = null;
 				this.recoveryReconnectMcp = false;
+				this.restoringSite = false;
 			}
 		});
 		this.recoveryPromise = pending;
@@ -2672,8 +2687,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	}
 
 	private async doRecoverSite(hostname: string): Promise<SiteRecoveryResult> {
-		// A build under way when the container stopped may be stopped while this waits.
-		const duringBuild = this.activeBuild !== undefined;
+		// A turn whose tools reached the site may be stopped while this waits.
+		const reached = this.siteGate?.reached;
 		const slotWait = new AbortController();
 		this.recoverySlotWait = slotWait;
 		const started = await this.waitForSandbox(slotWait.signal)
@@ -2699,6 +2714,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			5000,
 		).catch(() => null);
 		if (probe?.success) {
+			// The site is in place; restarting its dev server changes no files, so saves go on.
+			this.restoringSite = false;
 			const workerEntry = await sandbox.readFile(`${SITE_PATH}/src/worker.ts`, {
 				encoding: "utf-8",
 			});
@@ -2776,11 +2793,11 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				);
 				return { ready: false, error: "The saved site snapshot could not be restored." };
 			}
-			// The site is its checkpoint now, whatever happens next. What the model changed
-			// since may be gone: mid-build, or before a build when the last save failed.
+			// The site is its checkpoint now, whatever happens next. What the turn's tools
+			// changed since may be gone, as may an earlier turn's when its save failed.
 			if (
-				duringBuild ||
-				this.activeBuild !== undefined ||
+				reached ||
+				this.siteGate?.reached ||
 				this.state.persistenceError ||
 				this.checkpoints.hasUnconfirmedCheckpoint()
 			) {
@@ -2788,7 +2805,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			}
 			this.checkpoints.siteRestored();
 			this.writeSecret("checkout", crypto.randomUUID());
-			this.activeBuild?.noteSiteReplaced();
+			if (this.siteGate?.reached) this.activeBuild?.noteSiteReplaced();
 			const installCode = await this.restoreDependencies();
 			if (installCode !== 0) {
 				this.sendConsole(`pnpm install failed during restore (exit ${installCode})`);
@@ -4269,6 +4286,9 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				this.visible = undefined;
 				this.activeInitialUserMessageId = undefined;
 				this.activeBuild = undefined;
+				this.siteGate = undefined;
+				// Nothing aborts the turn's provision now; deletion stops its restore as a recovery.
+				this.activeProvisionPromise = null;
 				this.inbox.finish(turn.id, error, findPendingQuestionnaire(this.messages)?.toolCallId);
 				if (this.state.initialBuildInFlight)
 					this.setState({ ...this.state, initialBuildInFlight: false });
@@ -4326,7 +4346,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			const settled = await this.builder.settledReply(id, afterEntryId, turn.generationId);
 			if (settled) {
 				if (settled.reply.parts.length && !(await this.history.getMessage(id)))
-					await this.appendMessage(settled.reply);
+					await this.appendMessage(withTurnDuration(settled.reply, turn.startedAt));
 				if (settled.submission.status === "unanswered") throw new Error(settled.submission.reason);
 				if (phase !== "interview") {
 					const recovered = await this.builder.recoveredBuild(id, (revision) =>
@@ -4383,16 +4403,44 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			this.inbox.update(turn, { kind: "setup" });
 		}
 		this.markMilestone("buildEligible");
+		const phase = turn.generationId ? "initial-build" : "follow-up";
 		const provision = setup ?? this.provisionSite(this.recoveryHostname(), signal);
 		this.activeProvisionPromise = provision;
-		const site = await provision.finally(() => {
-			this.activeProvisionPromise = null;
+		const provisioned = provision.finally(() => {
+			if (this.activeProvisionPromise === provision) this.activeProvisionPromise = null;
 		});
-		signal.throwIfAborted();
-		if (!site.ready) throw new Error(site.error ?? "Site setup failed.");
-		await abortableWait(this.mcp.waitForConnections({ timeout: 20000 }), signal);
-		this.sendStatus("");
-		const phase = turn.generationId ? "initial-build" : "follow-up";
+		let gate: SiteGate;
+		if (
+			phase === "follow-up" &&
+			this.state.siteReady &&
+			this.cmsTools().length &&
+			this.readSecret("templateGuidance")
+		) {
+			// A reply needs no site: the model starts now, and its tools wait for the restore.
+			const readiness = (async (): Promise<SiteReadiness> => {
+				try {
+					const site = await provisioned;
+					if (!site.ready) return { ready: false, error: site.error ?? "Site setup failed." };
+					await this.connectCms();
+					return { ready: true };
+				} catch (error) {
+					return { ready: false, error: error instanceof Error ? error.message : String(error) };
+				} finally {
+					// A stopped turn's restore goes on, and its status with it.
+					if (!this.recoveryPromise) this.sendStatus("");
+				}
+			})();
+			this.ctx.waitUntil(readiness);
+			gate = new SiteGate(readiness);
+		} else {
+			const site = await provisioned;
+			signal.throwIfAborted();
+			if (!site.ready) throw new Error(site.error ?? "Site setup failed.");
+			await abortableWait(this.connectCms(), signal);
+			this.sendStatus("");
+			gate = new SiteGate(Promise.resolve({ ready: true }));
+		}
+		this.siteGate = gate;
 		if (phase === "initial-build") {
 			this.setInitialGenerationStatus("building");
 			this.setState({ ...this.state, buildStarted: true, initialBuildInFlight: true });
@@ -4403,8 +4451,20 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			(turn.userId === turn.generationId && turn.step.kind === "running")
 				? "The workspace is ready. Build the site from the opening brief."
 				: userContent(input);
-		const result = await this.runPhase(turn, phase, content, signal);
-		return this.finishBuild(turn, phase, { ...result, text: result.result.text ?? "" });
+		const result = await this.runPhase(turn, phase, content, signal, gate);
+		return this.finishBuild(turn, phase, {
+			...result,
+			text: result.result.text ?? "",
+			refused: gate.refused,
+		});
+	}
+
+	/** Connections the agent restored on start can have failed while the site was down. */
+	private async connectCms(): Promise<void> {
+		await this.mcp.waitForConnections({ timeout: 20000 });
+		const token = this.getApiToken();
+		if (this.getMcpServers().tools.length || !token || !this.state.previewUrl) return;
+		await this.connectMcp(this.state.previewUrl, token);
 	}
 
 	private async finishBuild(
@@ -4418,6 +4478,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			toolNames,
 			changed,
 			text,
+			refused,
 		}: {
 			record: TurnMetricsRecord;
 			certified: boolean;
@@ -4426,11 +4487,14 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			toolNames: string[];
 			changed: boolean;
 			text: string;
+			/** Why the site refused this turn's tools: the turn fails as one that found no site. */
+			refused?: string;
 		},
 	) {
 		const requiresProof = phase === "initial-build" || changed;
-		const error =
-			requiresProof && !certified
+		const error = refused
+			? friendlyTurnError(refused)
+			: requiresProof && !certified
 				? "The site could not be verified. Check the preview and retry the build."
 				: undefined;
 		if (changed) this.dropSuggestions();
@@ -4482,6 +4546,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		phase: Phase,
 		input: Parameters<BuilderHarness["run"]>[0],
 		signal: AbortSignal,
+		gate?: SiteGate,
 	) {
 		const resuming = turn.step.kind === "running";
 		const id = turn.id + "." + phase;
@@ -4519,6 +4584,9 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					convergence,
 					signal,
 					generationId: turn.generationId,
+					enter: async (signal) => {
+						await gate?.enter(signal);
+					},
 					revision: async (intent) => {
 						if (
 							phase === "interview" ||
@@ -4566,7 +4634,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			committed = result.reply.committed;
 			if (committed.parts.length)
 				await this.appendMessage(
-					result.result.status === "done" ? committed : finishInterruptedReply(committed),
+					withTurnDuration(
+						result.result.status === "done" ? committed : finishInterruptedReply(committed),
+						turn.startedAt,
+					),
 				);
 			else if (this.visible) this.updateChat([], { removeMessageId: this.visible.id });
 			committed = undefined;
@@ -4583,7 +4654,9 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		} catch (error) {
 			await convergence.waitForIdle();
 			if (committed?.parts.length) {
-				await this.appendMessage(finishInterruptedReply(committed));
+				await this.appendMessage(
+					withTurnDuration(finishInterruptedReply(committed), turn.startedAt),
+				);
 				this.visible = undefined;
 			}
 			this.recordTurnMetrics(metrics.finish(signal.aborted ? "stopped" : "error", { error }));
@@ -4593,15 +4666,27 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		}
 	}
 
+	/** The live MCP tools, or while there are none, those pinned from the last connection. */
+	private cmsTools(): readonly CmsTool[] {
+		const live = this.getMcpServers().tools;
+		if (live.length) return live;
+		const pinned = this.readSecret("mcpTools");
+		if (!pinned) return [];
+		return (JSON.parse(pinned) as Omit<CmsTool, "serverId">[]).map((t) => ({ ...t, serverId: "" }));
+	}
+
 	private createCmsClient() {
 		return createCmsClient({
-			listTools: () => this.getMcpServers().tools,
+			listTools: () => this.cmsTools(),
 			callTool: (request, signal, dispatched) =>
 				this.mcpCallQueue.run(async () => {
 					await this.preview.waitForRender(signal);
 					signal?.throwIfAborted();
+					// Each connection has a new server id, and pinned tools have none.
+					const live = this.getMcpServers().tools.find((tool) => tool.name === request.name);
+					if (!live) throw new Error(`${request.name} is reconnecting. Try again shortly.`);
 					dispatched();
-					return this.mcp.callTool(request);
+					return this.mcp.callTool({ ...request, serverId: live.serverId });
 				}),
 			waitForDevServer: (signal) => this.waitForDevServer(signal, this.toolSandboxOps(signal)),
 			log: (text) => this.sendConsole(text),
@@ -4620,6 +4705,14 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		buildAbortSignal: AbortSignal,
 		tracksInitialBuild: boolean,
 	) {
+		const live = this.getMcpServers().tools;
+		if (live.length) {
+			// The next turn can define its CMS tools before its site has reconnected.
+			const pinned = JSON.stringify(
+				live.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+			);
+			if (this.readSecret("mcpTools") !== pinned) this.writeSecret("mcpTools", pinned);
+		}
 		const cms = this.createCmsClient();
 		const imageSources = imageSourcesFrom(this.messages);
 		const sandboxTools = createTools(
@@ -4659,7 +4752,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 				imageSources,
 				apiToken: this.getApiToken(),
-				cmsBaseUrl: this.state.previewUrl,
+				cmsBaseUrl: () => this.state.previewUrl,
 				previewImagesEnabled: true,
 				maxPreviewImages: 3,
 			},
@@ -4684,7 +4777,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 			imageSources,
 			apiToken: this.getApiToken(),
-			cmsBaseUrl: this.state.previewUrl,
+			cmsBaseUrl: () => this.state.previewUrl,
 			availableToolNames: Object.keys(sandboxTools),
 			log: (text) => this.sendConsole(text),
 		});

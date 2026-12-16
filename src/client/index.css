@@ -911,6 +911,89 @@ depends on the row width and the tab count, never on which tab is shown. */
 	}
 }
 
+/* Transitions.dev "Thinking states": a turn's status line shimmers while it
+   holds, and on a change the old line leaves upward through a small blur as
+   the next rises in. Both lines share one grid cell. */
+.thinking-state {
+	--think-swap: 150ms;
+	--think-gap: 50ms;
+	--think-distance: 8px;
+	--think-blur: 2px;
+	--think-ease: ease-in-out;
+	display: inline-grid;
+	grid-template-columns: minmax(0, auto);
+	min-width: 0;
+}
+
+/* Flex, so the truncated shimmer text is a block item: an inline-block with
+   overflow hidden sits on the baseline by its bottom edge, which lifted the
+   line 2.5px above the timer. */
+.thinking-line {
+	grid-area: 1 / 1;
+	display: flex;
+	min-width: 0;
+}
+
+@keyframes thinking-enter {
+	from {
+		opacity: 0;
+		transform: translateY(var(--think-distance));
+		filter: blur(var(--think-blur));
+	}
+}
+
+@keyframes thinking-exit {
+	to {
+		opacity: 0;
+		transform: translateY(calc(var(--think-distance) * -1));
+		filter: blur(var(--think-blur));
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.thinking-line-enter {
+		animation: thinking-enter var(--think-swap) var(--think-ease) var(--think-gap) both;
+	}
+
+	.thinking-line-exit {
+		animation: thinking-exit var(--think-swap) var(--think-ease) forwards;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.thinking-line-exit {
+		visibility: hidden;
+	}
+}
+
+/* Transitions.dev "Texts reveal": a new step rises in through a small blur,
+   its label a beat behind its icon. */
+.step-reveal {
+	--stagger-dur: 500ms;
+	--stagger-distance: 12px;
+	--stagger-stagger: 40ms;
+	--stagger-blur: 3px;
+	--stagger-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes step-reveal {
+	from {
+		opacity: 0;
+		transform: translateY(var(--stagger-distance));
+		filter: blur(var(--stagger-blur));
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.step-reveal {
+		animation: step-reveal var(--stagger-dur) var(--stagger-ease) both;
+	}
+
+	.step-reveal-delayed {
+		animation-delay: var(--stagger-stagger);
+	}
+}
+
 .reasoning-stream {
 	--reason-step: 500ms;
 	--reason-fade: 1rem;

@@ -68,6 +68,7 @@ interface ActionScope {
 	signal: AbortSignal;
 	metrics: TurnMetrics;
 	convergence: BuildConvergence;
+	enter(signal: AbortSignal): Promise<void>;
 	revision(intent?: "write"): Promise<string | null>;
 	interrupted(): boolean;
 	restoreNotice(): string | undefined;
@@ -163,6 +164,22 @@ export class SiteActions {
 					? AbortSignal.any([context.abortSignal, scope.signal])
 					: scope.signal;
 				signal.throwIfAborted();
+				// Before the stamp and the effect row: a call that waited here sent nothing.
+				try {
+					await scope.enter(signal);
+				} catch (error) {
+					signal.throwIfAborted();
+					scope.metrics.onToolCallFinish({
+						toolCall: { toolName: spec.name, toolCallId: api.callId },
+						durationMs: 0,
+						success: false,
+					});
+					// With no site the turn can do nothing more: it ends, and fails with the restore's error.
+					return {
+						...failure(error instanceof Error ? error.message : String(error)),
+						control: { terminate: true },
+					};
+				}
 				const name = spec.name;
 				const tool = scope.tools[name];
 				if (!tool?.execute || api.conversationId !== ROOT_CONVERSATION_ID)

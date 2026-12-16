@@ -30,6 +30,9 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 function install(instance: BuilderAgent, stub: unknown) {
 	instance.setState({ ...instance.state, siteReady: true });
 	Reflect.set(Reflect.get(instance, "env") as object, "Sandbox", { getByName: () => stub });
+	// A CMS call goes to the server that lists its tool now.
+	const servers = instance.getMcpServers();
+	Reflect.set(instance, "getMcpServers", () => ({ ...servers, tools: [readTool] }));
 	const harness = instance as unknown as Harness;
 	const broadcasts: string[] = [];
 	// The SDK broadcasts its MCP state on its own; these tests watch the builder's messages.
