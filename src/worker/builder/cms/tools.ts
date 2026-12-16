@@ -28,7 +28,7 @@ interface ScriptOptions extends CmsToolContext {
 	unsplashAccessKey?: string;
 	imageSources: ImageSources;
 	apiToken?: string;
-	cmsBaseUrl?: string;
+	cmsBaseUrl?: () => string | undefined;
 }
 
 interface CmsToolOptions extends ScriptOptions {

@@ -102,7 +102,7 @@ function install(programs: Record<string, Program>) {
 		abortSignal: new AbortController().signal,
 		imageSources: new ImageSources(),
 		apiToken: "test-token",
-		cmsBaseUrl: "https://preview.test/",
+		cmsBaseUrl: () => "https://preview.test/",
 		sync: { refreshPreview: refresh, checkpoint },
 		statusLine: () => ({ set: () => {}, clear: () => {} }),
 		log,

@@ -25,6 +25,8 @@ export interface RunScope {
 	metrics: TurnMetrics;
 	convergence: BuildConvergence;
 	signal: AbortSignal;
+	/** Wait for the site to be restored and its CMS connected; throws when it was not. */
+	enter(signal: AbortSignal): Promise<void>;
 	revision(intent?: "write"): Promise<string | null>;
 	/** A change may have applied without a reply; the owner must review it first. */
 	interrupted(): boolean;
