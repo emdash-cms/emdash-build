@@ -696,8 +696,12 @@ body {
 	min-width: 0;
 }
 
+/* Flex, so the truncated shimmer text is a block item: an inline-block with
+   overflow hidden sits on the baseline by its bottom edge, which lifted the
+   line 2.5px above the timer. */
 .thinking-line {
 	grid-area: 1 / 1;
+	display: flex;
 	min-width: 0;
 }
 
