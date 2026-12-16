@@ -198,7 +198,7 @@ describe("deployment feedback", () => {
 			/>,
 		);
 		const claim = screen.getByRole("link", { name: "Claim on Cloudflare" });
-		expect(claim.classList.contains("bg-accent")).toBe(true);
+		expect(claim.classList.contains("primary-button")).toBe(true);
 		expect(claim.parentElement?.classList.contains("flex-wrap")).toBe(true);
 		expect(screen.getByRole("button", { name: "Dismiss deployment details" })).toBeTruthy();
 	});

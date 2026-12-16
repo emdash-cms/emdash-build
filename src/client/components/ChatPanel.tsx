@@ -799,7 +799,7 @@ export function ChatPanel({
 						</span>
 						<button
 							type="button"
-							className="ml-auto shrink-0 rounded-lg px-2 py-1 font-medium ring-1 ring-warning/30 disabled:opacity-50"
+							className="secondary-button ml-auto h-7 shrink-0 px-2.5"
 							disabled={acknowledgingChange}
 							onClick={() => {
 								setAcknowledgingChange(true);
@@ -848,7 +848,7 @@ export function ChatPanel({
 								type="button"
 								onClick={retryIncompleteBuild}
 								disabled={Boolean(questionnaireSubmission || onAcknowledgeInterruptedChange)}
-								className="ml-auto shrink-0 rounded-xl px-2 py-1 font-medium ring-1 ring-warning/30 hover:bg-warning/10 disabled:opacity-50"
+								className="secondary-button ml-auto h-7 shrink-0 rounded-xl px-2.5 text-[11px]"
 							>
 								Retry build
 							</button>
@@ -899,7 +899,7 @@ export function ChatPanel({
 										setInput(suggestion.prompt);
 										inputRef.current?.focus();
 									}}
-									className={`h-8 shrink-0 rounded-full border border-border bg-surface-raised px-3.5 text-sm whitespace-nowrap transition-transform duration-150 hover:border-border-strong hover:text-text-primary active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${index === 0 ? "text-text-primary" : "text-text-secondary"}`}
+									className={`secondary-button h-8 shrink-0 rounded-full px-3.5 text-sm font-normal whitespace-nowrap hover:text-text-primary ${index === 0 ? "text-text-primary" : "text-text-secondary"}`}
 								>
 									{suggestion.label}
 								</button>
@@ -947,7 +947,11 @@ export function ChatPanel({
 										(showSendAction &&
 											(photosPending || !input.trim() || Boolean(onAcknowledgeInterruptedChange)))
 									}
-									className={`flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,scale] duration-150 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${showQueueFeedback ? "cursor-default bg-accent-light text-accent-text" : showSendAction ? "bg-text-primary text-surface-raised hover:opacity-90 disabled:cursor-not-allowed disabled:bg-border disabled:text-text-tertiary disabled:active:scale-100" : "border border-danger/30 bg-danger-light text-danger hover:bg-danger/10"}`}
+									className={
+										showSendAction && !showQueueFeedback
+											? "ink-button size-8 shrink-0 rounded-full p-0"
+											: `flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,scale] duration-150 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${showQueueFeedback ? "cursor-default bg-accent-light text-accent-text" : "border border-danger/30 bg-danger-light text-danger hover:bg-danger/10"}`
+									}
 									aria-label={actionLabel}
 									title={actionLabel}
 								>

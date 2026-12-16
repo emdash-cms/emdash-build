@@ -2070,7 +2070,7 @@ function LandingView({
 										<button
 											type="submit"
 											disabled={!input.trim() || photosPending || submitting}
-											className="flex h-9 items-center gap-1.5 rounded-full bg-text-primary ps-4 pe-3 text-sm font-medium text-surface-raised transition-[background-color,color,scale] duration-150 hover:opacity-90 active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:bg-border disabled:text-text-tertiary disabled:active:scale-100"
+											className="ink-button h-9 gap-1.5 rounded-full ps-4 pe-3 text-sm"
 										>
 											Build <ArrowUp size={15} weight="bold" aria-hidden="true" />
 										</button>
@@ -2092,7 +2092,7 @@ function LandingView({
 										setInput(suggestion.prompt);
 										inputRef.current?.focus();
 									}}
-									className="rounded-full border border-border bg-surface-raised/70 px-3 py-1.5 text-xs text-text-secondary transition-colors hover:border-border-strong hover:bg-surface-raised hover:text-text-primary"
+									className="secondary-button h-auto rounded-full px-3 py-1.5 text-xs font-normal text-text-secondary hover:text-text-primary"
 								>
 									{suggestion.label}
 								</button>

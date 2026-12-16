@@ -270,7 +270,7 @@ export function ClarifyingQuestions({
 											question.options?.length ? "Or add your own answer" : "Type your answer"
 										}
 										aria-label={`Custom answer for ${question.question}`}
-										className="questionnaire-custom-input chat-text-input min-w-0 rounded-lg border border-border-strong bg-surface px-3 text-text-primary outline-none placeholder:text-text-tertiary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50"
+										className="questionnaire-custom-input chat-text-input text-field min-w-0 rounded-lg px-3 text-text-primary outline-none placeholder:text-text-tertiary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50"
 									/>
 								) : null}
 							</div>
@@ -292,7 +292,7 @@ export function ClarifyingQuestions({
 								type="button"
 								onClick={goNext}
 								disabled={unavailable || transitioning}
-								className="h-10 rounded-lg border border-border-strong bg-surface-raised px-3 text-sm font-medium whitespace-nowrap text-text-secondary shadow-sm transition-[background-color,scale] hover:bg-surface-sunken active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50 motion-reduce:scale-100 motion-reduce:transition-none sm:h-9"
+								className="secondary-button h-10 px-3 text-sm whitespace-nowrap sm:h-9"
 							>
 								{isLast ? "Skip & finish" : "Skip"}
 							</button>
@@ -300,7 +300,7 @@ export function ClarifyingQuestions({
 								type="button"
 								onClick={goNext}
 								disabled={unavailable || transitioning || !isAnswered}
-								className="flex h-10 items-center gap-1 rounded-lg bg-text-primary px-3 text-sm font-medium whitespace-nowrap text-surface-raised shadow-sm transition-[opacity,scale] hover:opacity-85 active:scale-[0.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50 motion-reduce:scale-100 motion-reduce:transition-none sm:h-9"
+								className="ink-button h-10 gap-1 px-3 text-sm whitespace-nowrap sm:h-9"
 							>
 								{isLast ? (
 									<>

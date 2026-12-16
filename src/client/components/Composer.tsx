@@ -160,9 +160,7 @@ export function Composer({
 	};
 
 	return (
-		<div
-			className={`flex flex-col border border-border bg-surface-raised shadow-[0_1px_2px_oklch(0_0_0/0.04),0_10px_28px_-14px_oklch(0_0_0/0.22)] transition-[border-color] duration-150 focus-within:border-border-strong ${sizing.card}`}
-		>
+		<div className={`chat-composer flex flex-col ${sizing.card}`}>
 			{photos.length ? (
 				<ul aria-label="Attached photos" className="flex flex-wrap gap-2 px-1 pt-1 pb-1.5">
 					{photos.map((photo, index) => (
@@ -207,7 +205,7 @@ export function Composer({
 			<div className="flex items-center gap-1.5">
 				<label
 					title={pickerTitle}
-					className={`${sizing.button} flex shrink-0 cursor-pointer items-center justify-center rounded-full border border-border text-text-secondary active:scale-[0.94] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-40 has-[:disabled]:active:scale-100 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-accent hover:bg-surface-sunken hover:text-text-primary`}
+					className={`secondary-button ${sizing.button} shrink-0 cursor-pointer rounded-full p-0 text-text-secondary hover:text-text-primary has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-55 has-[:disabled]:active:scale-100 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-accent`}
 				>
 					<input
 						type="file"
@@ -246,7 +244,11 @@ export function Composer({
 										: "Start dictation"
 							}
 							title={dictation.state === "recording" ? "Stop dictation" : "Dictate"}
-							className={`${sizing.button} flex shrink-0 items-center justify-center rounded-full border transition-[background-color,color,scale] duration-150 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:active:scale-100 ${dictation.state === "recording" ? "border-transparent bg-accent-light text-accent-text" : "border-border text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"}`}
+							className={
+								dictation.state === "recording"
+									? `${sizing.button} flex shrink-0 items-center justify-center rounded-full border border-transparent bg-accent-light text-accent-text transition-[background-color,color,scale] duration-150 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent`
+									: `secondary-button ${sizing.button} shrink-0 rounded-full p-0 text-text-secondary hover:text-text-primary`
+							}
 						>
 							{dictation.state === "recording" ? (
 								<span aria-hidden="true" className="flex h-3.5 items-center gap-[2.5px]">
