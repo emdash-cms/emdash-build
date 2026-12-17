@@ -53,6 +53,7 @@ describe("preview illustration", () => {
 	it("draws the scene each state belongs to", () => {
 		const scenes: Record<PreviewIllustrationState, string> = {
 			preparing: "build",
+			building: "build",
 			needsChat: "build",
 			error: "build",
 			opening: "restore",

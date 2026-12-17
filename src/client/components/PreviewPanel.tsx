@@ -24,6 +24,7 @@ import {
 	adminLoginHref,
 	isQuickTunnel,
 	PreviewBrowser,
+	type PreviewBuild,
 } from "./PreviewBrowser.js";
 
 export type PreviewTabId = "site" | "admin" | "logs" | "build";
@@ -85,6 +86,7 @@ export function PreviewPanel({
 	onCheckRouteSnapshot,
 	slotWait,
 	paused = false,
+	build,
 }: {
 	tabs: ReturnType<typeof usePreviewTabs>;
 	logLines?: string[];
@@ -114,6 +116,8 @@ export function PreviewPanel({
 	slotWait?: { ahead?: number; gaveUp?: boolean };
 	/** The idle editor was stopped; `onRetryRecovery` resumes it. */
 	paused?: boolean;
+	/** The first build, which the Site view shows being made until it is ready. */
+	build?: PreviewBuild;
 }) {
 	const id = useId();
 	const lines = logLines ?? NO_LINES;
@@ -369,6 +373,7 @@ export function PreviewPanel({
 				<PreviewBrowser
 					kind="site"
 					{...browserProps}
+					build={build}
 					liveUrl={liveUrl}
 					reloadKey={reloadKey}
 					onPreviewPathChange={onPreviewPathChange}

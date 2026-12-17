@@ -10,7 +10,17 @@ import { DeviceTablet } from "@phosphor-icons/react/DeviceTablet";
 import { DotsThree } from "@phosphor-icons/react/DotsThree";
 import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { Menu } from "@base-ui/react/menu";
-import { useState, useRef, useCallback, useEffect, useMemo } from "react";
+import type { UIMessage } from "ai";
+import {
+	useState,
+	useRef,
+	useCallback,
+	useEffect,
+	useMemo,
+	useSyncExternalStore,
+	type CSSProperties,
+} from "react";
+import type { InitialGenerationStatus } from "../../shared/initial-generation.js";
 import {
 	isAdminPreviewPath,
 	mergePreviewRoutes,
@@ -34,6 +44,8 @@ import {
 	stepPreviewHistory,
 	type PreviewHistory,
 } from "../preview-history.js";
+import { deriveBuildProgress, isScaffoldPage } from "../build-progress.js";
+import { LiveBuild, type FrameBox } from "./LiveBuild.js";
 import { PreviewAddressBar } from "./PreviewAddressBar.js";
 import { PreviewIllustration, type PreviewIllustrationState } from "./PreviewIllustration.js";
 
@@ -71,6 +83,39 @@ const STALE_POLL_MIN_MS = 3000;
 const STALE_POLL_MAX_MS = 15000;
 
 export const ADMIN_HOME_PATH = "/_emdash/admin";
+
+/** The live frame's corner radius in the build view, matched by `.live-build-frame`. */
+const LIVE_FRAME_RADIUS = 14;
+/** The reveal's longest transition (`.live-frame-holder[data-revealing]`), plus a margin. */
+const REVEAL_MS = 900;
+
+/** The first build, for the live build view that stands in for the site while it is made. */
+export interface PreviewBuild {
+	status: InitialGenerationStatus;
+	/** The first build's chat parts, interview and build turns together. */
+	parts: readonly UIMessage["parts"][number][];
+	statusLine?: string;
+	startedAt?: number;
+	brief?: string;
+}
+
+const NO_BUILD_STATUSES: ReadonlySet<InitialGenerationStatus> = new Set(["ready"]);
+const WORKING_STATUSES: ReadonlySet<InitialGenerationStatus> = new Set([
+	"preparing",
+	"building",
+	"checking",
+	"stopping",
+]);
+
+const reducedMotionQuery = "(prefers-reduced-motion: reduce)";
+function subscribeReducedMotion(onChange: () => void) {
+	const media = window.matchMedia?.(reducedMotionQuery);
+	media?.addEventListener("change", onChange);
+	return () => media?.removeEventListener("change", onChange);
+}
+function prefersReducedMotion() {
+	return window.matchMedia?.(reducedMotionQuery).matches ?? false;
+}
 
 const MENU_POPUP =
 	"preview-popover min-w-40 rounded-2xl border border-border bg-surface-raised p-1 text-text-primary shadow-lg outline-none";
@@ -146,6 +191,7 @@ export function PreviewBrowser({
 	onCheckRouteSnapshot,
 	slotWait,
 	paused = false,
+	build,
 }: {
 	kind: "site" | "admin";
 	url?: string;
@@ -161,6 +207,8 @@ export function PreviewBrowser({
 	onCheckRouteSnapshot?: (path: string) => Promise<"current" | "stale" | "missing">;
 	slotWait?: { ahead?: number; gaveUp?: boolean };
 	paused?: boolean;
+	/** While the first build runs, the Site view shows it being made. */
+	build?: PreviewBuild;
 }) {
 	const [target, setTarget] = useState<"draft" | "live">("draft");
 	const [viewport, setViewport] = useState<Viewport>("desktop");
@@ -526,6 +574,78 @@ export function PreviewBrowser({
 		return sortPreviewRoutes(all.values());
 	}, [routes, path, pageTitle]);
 
+	// The first build stands in for the Site view until its site is ready, then
+	// the frame it shows the site in grows to fill the panel.
+	const reducedMotion = useSyncExternalStore(
+		subscribeReducedMotion,
+		prefersReducedMotion,
+		() => false,
+	);
+	const siteBuild = kind === "site" ? build : undefined;
+	const buildStatus = siteBuild?.status;
+	const buildWorking = buildStatus !== undefined && WORKING_STATUSES.has(buildStatus);
+	const [showSiteAnyway, setShowSiteAnyway] = useState(false);
+	useEffect(() => {
+		if (buildWorking) setShowSiteAnyway(false);
+	}, [buildWorking]);
+	const buildWanted =
+		siteBuild !== undefined &&
+		!NO_BUILD_STATUSES.has(siteBuild.status) &&
+		target === "draft" &&
+		!slotWait &&
+		!showSiteAnyway;
+	// Only a build the panel was showing, and that finished, is revealed. The
+	// reveal starts in the render where the build ends, so the build view and
+	// the frame's transform never drop out for a commit in between.
+	const [revealing, setRevealing] = useState(false);
+	const [buildShown, setBuildShown] = useState(buildWanted);
+	if (buildWanted !== buildShown) {
+		setBuildShown(buildWanted);
+		setRevealing(!buildWanted && buildStatus === "ready" && !reducedMotion);
+	}
+	useEffect(() => {
+		if (!revealing) return;
+		const timer = setTimeout(() => setRevealing(false), REVEAL_MS);
+		return () => clearTimeout(timer);
+	}, [revealing]);
+	const buildMode = buildWanted || revealing;
+	const buildParts = siteBuild?.parts;
+	const buildProgress = useMemo(
+		() =>
+			buildMode && buildParts
+				? deriveBuildProgress(buildParts, {
+						building: buildStatus !== "preparing" && buildStatus !== "awaiting_answers",
+					})
+				: undefined,
+		[buildMode, buildParts, buildStatus],
+	);
+	const [frameBox, setFrameBox] = useState<FrameBox>();
+	// The scaffold's placeholder homepage never shows: the frame waits for the real one.
+	const [realPageSeen, setRealPageSeen] = useState(false);
+	useEffect(() => setRealPageSeen(false), [url]);
+	useEffect(() => {
+		if (kind === "site" && frameStatus === "ready" && !isScaffoldPage(pageTitle)) {
+			setRealPageSeen(true);
+		}
+	}, [kind, frameStatus, pageTitle]);
+	const siteVisible = realPageSeen && Boolean(frameBase);
+	const holderStyle: CSSProperties | undefined = !buildMode
+		? undefined
+		: revealing
+			? {
+					transform: "translate(0px, 0px) scale(1)",
+					clipPath: "inset(0px 0px 0px 0px round 0px)",
+					opacity: 1,
+				}
+			: frameBox
+				? {
+						transform: `translate(${frameBox.x}px, ${frameBox.y}px) scale(${frameBox.scale})`,
+						// Corners and the cut-off are in the site's own pixels, before scaling.
+						clipPath: `inset(0px 0px ${frameBox.crop}px 0px round ${LIVE_FRAME_RADIUS / frameBox.scale}px)`,
+						opacity: siteVisible ? 1 : 0,
+					}
+				: { opacity: 0 };
+
 	const activeViewport = VIEWPORTS.find((option) => option.id === viewport) ?? VIEWPORTS[0];
 	const ViewportIcon = activeViewport.Icon;
 	const needsEditor = kind === "admin" || target === "draft";
@@ -779,13 +899,36 @@ export function PreviewBrowser({
 			</div>
 
 			<div
-				className={`relative flex min-h-0 flex-1 justify-center ${frameBase && activeViewport.id !== "desktop" ? "bg-surface-sunken p-3" : ""}`}
+				className={`relative flex min-h-0 flex-1 justify-center ${frameBase && !buildMode && activeViewport.id !== "desktop" ? "bg-surface-sunken p-3" : ""}`}
 			>
+				{buildMode && siteBuild && buildProgress ? (
+					<LiveBuild
+						status={siteBuild.status}
+						progress={buildProgress}
+						statusLine={siteBuild.statusLine}
+						startedAt={siteBuild.startedAt}
+						brief={siteBuild.brief}
+						siteVisible={siteVisible}
+						revealing={revealing}
+						onFrameBox={setFrameBox}
+						onShowSite={frameBase ? () => setShowSiteAnyway(true) : undefined}
+					/>
+				) : null}
 				{frameBase ? (
 					<div
-						className={`relative h-full overflow-hidden bg-surface-raised transition-[width,border-radius] duration-200 ${activeViewport.frame}`}
+						className={
+							buildMode
+								? "live-frame-layer"
+								: `relative h-full overflow-hidden bg-surface-raised transition-[width,border-radius] duration-200 ${activeViewport.frame}`
+						}
 					>
-						<div className="h-full bg-surface-raised" inert={Boolean(fallback || savedPreview)}>
+						<div
+							className={buildMode ? "live-frame-holder" : "h-full bg-surface-raised"}
+							data-revealing={revealing || undefined}
+							data-site={buildMode && siteVisible ? "" : undefined}
+							style={holderStyle}
+							inert={buildMode || Boolean(fallback || savedPreview)}
+						>
 							<iframe
 								ref={iframeRef}
 								title={kind === "site" ? "Site preview" : "Admin"}
@@ -793,7 +936,7 @@ export function PreviewBrowser({
 								className="h-full w-full border-0 bg-surface-raised"
 							/>
 						</div>
-						{savedPreview ? (
+						{savedPreview && !buildMode ? (
 							<span className="pointer-events-none absolute top-5 left-5 rounded-full border border-border bg-surface-raised px-2.5 py-1 text-xs font-medium text-text-secondary shadow-sm">
 								Saved preview
 							</span>
@@ -859,7 +1002,7 @@ export function PreviewBrowser({
 							</div>
 						) : null}
 					</div>
-				) : (
+				) : buildMode ? null : (
 					<div className="min-h-0 flex-1 overflow-y-auto bg-surface-raised [container-type:size]">
 						<div className="flex min-h-full flex-col items-center justify-center gap-4 px-5 py-5">
 							<PreviewIllustration state={illustration} ahead={ahead} />
