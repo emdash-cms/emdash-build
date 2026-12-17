@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { parsePreviewHost, routePreviewRequest } from "../src/worker/preview-router.js";
+import {
+	parsePreviewHost,
+	publicPreviewLocation,
+	routePreviewRequest,
+} from "../src/worker/preview-router.js";
 import { SITE_DEV_ONLY_ROUTES } from "../src/worker/site-dev-routes.js";
 
 const ID = "77777777-7777-4777-8777-777777777777";
@@ -201,6 +205,77 @@ describe("preview routing", () => {
 			expect(response?.status).toBe(500);
 		} finally {
 			error.mockRestore();
+		}
+	});
+});
+
+describe("redirects out of the container", () => {
+	const PUBLIC = `https://4321-${ID}-tok.${HOST}`;
+
+	it("points a redirect at the dev server's own address back at the preview", () => {
+		expect(
+			publicPreviewLocation(
+				"http://localhost:4321/_emdash/admin/login?redirect=%2F_emdash%2Fadmin",
+				4321,
+				PUBLIC,
+			),
+		).toBe(`${PUBLIC}/_emdash/admin/login?redirect=%2F_emdash%2Fadmin`);
+		// Every spelling of the container's loopback, and either scheme.
+		for (const internal of [
+			"https://localhost:4321",
+			"http://LOCALHOST:4321",
+			"http://localhost.:4321",
+			"http://127.0.0.1:4321",
+			"http://127.1:4321",
+			"http://127.8.9.10:4321",
+			"http://0.0.0.0:4321",
+			"http://[::1]:4321",
+			"http://[::]:4321",
+			"http://[::ffff:127.0.0.1]:4321",
+			"http://user:secret@localhost:4321",
+			"//localhost:4321",
+			// A scheme without slashes is absolute when it differs from the preview's.
+			"http:localhost:4321",
+		]) {
+			expect(publicPreviewLocation(`${internal}/work/#menu`, 4321, PUBLIC), internal).toBe(
+				`${PUBLIC}/work/#menu`,
+			);
+		}
+		// Local development previews keep their dev-server port.
+		expect(
+			publicPreviewLocation(
+				"http://localhost:4321/work",
+				4321,
+				`http://4321-${ID}-tok.localhost:5173`,
+			),
+		).toBe(`http://4321-${ID}-tok.localhost:5173/work`);
+		// A path that looks like a host stays a path on the preview, never another site.
+		for (const path of ["//elsewhere.test/x", "/\\elsewhere.test/x"]) {
+			const rewritten = publicPreviewLocation(`http://localhost:4321${path}`, 4321, PUBLIC);
+			expect(new URL(rewritten!).origin, path).toBe(PUBLIC);
+		}
+	});
+
+	it("leaves every other redirect as it is", () => {
+		for (const location of [
+			"/_emdash/admin/login",
+			"work/",
+			"?page=2",
+			`${PUBLIC}/work`,
+			"https://example.test/work",
+			// The local preview host is public, not the container's loopback.
+			`http://4321-${ID}-tok.localhost:5173/work`,
+			// Another port is another service; the preview cannot reach it.
+			"http://localhost:8787/work",
+			"http://localhost/work",
+			"https://localhost/work",
+			"mailto:owner@example.test",
+			// The preview's own scheme without slashes is a relative path on the preview.
+			"https:localhost:4321/work",
+			"http://[",
+			"",
+		]) {
+			expect(publicPreviewLocation(location, 4321, PUBLIC), location).toBeUndefined();
 		}
 	});
 });
