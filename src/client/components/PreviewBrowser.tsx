@@ -801,7 +801,7 @@ export function PreviewBrowser({
 						{fallback ? (
 							<div
 								role={fallback === "failed" || fallback === "error" ? "alert" : "status"}
-								className="absolute inset-0 overflow-y-auto bg-surface-raised"
+								className="absolute inset-0 overflow-y-auto bg-surface-raised [container-type:size]"
 							>
 								<div className="flex min-h-full flex-col items-center justify-center px-5 py-5 text-center">
 									<PreviewIllustration state={illustration} ahead={ahead} />
@@ -860,21 +860,23 @@ export function PreviewBrowser({
 						) : null}
 					</div>
 				) : (
-					<div className="flex flex-1 flex-col items-center justify-center gap-4 bg-surface-raised px-5">
-						<PreviewIllustration state={illustration} ahead={ahead} />
-						<div className="text-center">
-							<p className="text-sm font-medium text-text-secondary">
-								{slotsBusy
-									? "Every build slot is busy"
-									: queueText
-										? "Waiting for a free build slot"
-										: "Preparing your site"}
-							</p>
-							<p className="mt-1 text-xs text-text-tertiary">
-								{slotsBusy
-									? "Send a message to try again in a few minutes."
-									: `${queueText ? `${queueText} ` : ""}The preview will appear here automatically.`}
-							</p>
+					<div className="min-h-0 flex-1 overflow-y-auto bg-surface-raised [container-type:size]">
+						<div className="flex min-h-full flex-col items-center justify-center gap-4 px-5 py-5">
+							<PreviewIllustration state={illustration} ahead={ahead} />
+							<div className="text-center">
+								<p className="text-sm font-medium text-text-secondary">
+									{slotsBusy
+										? "Every build slot is busy"
+										: queueText
+											? "Waiting for a free build slot"
+											: "Preparing your site"}
+								</p>
+								<p className="mt-1 text-xs text-text-tertiary">
+									{slotsBusy
+										? "Send a message to try again in a few minutes."
+										: `${queueText ? `${queueText} ` : ""}The preview will appear here automatically.`}
+								</p>
+							</div>
 						</div>
 					</div>
 				)}

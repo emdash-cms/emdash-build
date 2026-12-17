@@ -1290,7 +1290,8 @@ because these rules sit in the components layer. */
 }
 
 /* Isometric preview illustrations (PreviewIllustration.tsx). One stroke width;
-faces take their tone from their role, and only the accent carries a hue. */
+faces take their tone from their role. Only the accent and the small danger
+light carry a hue. */
 .iso {
 	--iso-surface: var(--color-surface-raised);
 	--iso-ink: var(--color-text-primary);

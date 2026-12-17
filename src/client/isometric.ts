@@ -1,6 +1,7 @@
 /**
  * Geometry for isometric line drawings, as SVG path data. Ported from the
- * isometric-technical-drawing skill's kernel; the function names match it.
+ * isometric-technical-drawing skill's kernel, keeping its function names, with
+ * only the helpers the preview drawings use.
  *
  * World axes: x runs to the lower right on screen, y to the lower left, z
  * straight up. The viewer looks down from the corner with the largest x and y,
@@ -69,21 +70,6 @@ export function rrect(x: number, y: number, w: number, d: number, r = 0, n = 6) 
 		if (arc === 2) split = points.length - 1;
 	});
 	return { points, mid, split };
-}
-
-/**
- * The scale and origin that fit `boxes` into a drawing `width` px wide with
- * `pad` px around it. Pass every box at every place it can reach.
- */
-export function fit(boxes: readonly Box[], { width, pad = 0 }: { width: number; pad?: number }) {
-	const { xs, ys } = extent(boxes);
-	const scale = (width - 2 * pad) / (xs[1] - xs[0]);
-	return {
-		scale,
-		origin: [pad - xs[0] * scale, pad - ys[0] * scale] as Point,
-		width,
-		height: Math.ceil((ys[1] - ys[0]) * scale + 2 * pad),
-	};
 }
 
 /** The screen bounds of `boxes` at scale 1, as [min, max] on each axis. */
@@ -156,10 +142,6 @@ export function createIso({
 			[x, y + d, z],
 		]);
 
-	/** The outline of a rounded rectangle at height z. */
-	const outline = (x: number, y: number, w: number, d: number, r: number, z: number) =>
-		pathOf(rrect(x, y, w, d, r).points.map(([px, py]) => iso(px, py, z)));
-
 	/** A solid box, rounded or not. */
 	function slab({ x, y, z, w, d, h, r = 0 }: Box, { frontEdge = true } = {}): Faces {
 		const { points, mid, split } = rrect(x, y, w, d, r);
@@ -200,39 +182,6 @@ export function createIso({
 			{ x: x - radius, y: y - radius, z, w: 2 * radius, d: 2 * radius, h, r: radius },
 			{ frontEdge: false },
 		);
-
-	/**
-	 * A box open at the top. Paint `outer`, then the inside clipped to `rim`
-	 * (innerRight, innerLeft, floor, innerEdges, then the contents), then `rim`
-	 * as a stroke over everything.
-	 */
-	function openBox({ x, y, z, w, d, h, wall, floor }: Box & { wall: number; floor: number }) {
-		const [ix, iy, iw, id] = [x + wall, y + wall, w - 2 * wall, d - 2 * wall];
-		const [low, high] = [z + floor, z + h];
-		const corner = iso(ix, iy, low);
-		return {
-			outer: slab({ x, y, z, w, d, h }),
-			rim: outline(ix, iy, iw, id, 0, high),
-			innerRight: face([
-				[ix, iy, high],
-				[ix, iy + id, high],
-				[ix, iy + id, low],
-				[ix, iy, low],
-			]),
-			innerLeft: face([
-				[ix, iy, high],
-				[ix + iw, iy, high],
-				[ix + iw, iy, low],
-				[ix, iy, low],
-			]),
-			floor: quad(ix, iy, iw, id, low),
-			innerEdges:
-				seg(corner, iso(ix, iy + id, low)) +
-				seg(corner, iso(ix + iw, iy, low)) +
-				seg(corner, iso(ix, iy, high)),
-			inside: { x: ix, y: iy, z: low, w: iw, d: id, h: high - low },
-		};
-	}
 
 	const bleed = 0.8;
 
@@ -285,7 +234,7 @@ export function createIso({
 		return { x: round(x1 - x0), y: round(y1 - y0) };
 	};
 
-	return { iso, pathOf, seg, face, quad, outline, slab, cylinder, openBox, rising, ring, shift };
+	return { iso, pathOf, seg, face, quad, slab, cylinder, rising, ring, shift };
 }
 
 export type Iso = ReturnType<typeof createIso>;

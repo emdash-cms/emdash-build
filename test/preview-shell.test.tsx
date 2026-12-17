@@ -221,6 +221,9 @@ describe("preview shell", () => {
 		rerender(<Panel slotWait={{ gaveUp: true }} />);
 		expect(drawnScene()).toBe("busy");
 
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		expect(screen.getByRole("status").textContent).toContain("Opening your site");
+		expect(drawnScene()).toBe("opening");
 		rerender(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
 		expect(drawnScene()).toBe("opening");
 		rerender(
@@ -234,6 +237,11 @@ describe("preview shell", () => {
 		expect(screen.getByRole("status").textContent).toContain("Opening your site");
 		expect(drawnScene()).toBe("opening");
 		rerender(<Panel url={url} cmsReady buildComplete reopenState="unknown" />);
+		expect(drawnScene()).toBe("reconnecting");
+		rerender(
+			<Panel url={url} cmsReady buildComplete reopenState="unknown" slotWait={{ gaveUp: true }} />,
+		);
+		expect(screen.getByRole("status").textContent).toContain("Still reconnecting");
 		expect(drawnScene()).toBe("reconnecting");
 		rerender(<Panel url={url} cmsReady buildComplete reopenState="failed" />);
 		expect(drawnScene()).toBe("failed");

@@ -1,10 +1,13 @@
 import {
 	useEffect,
 	useId,
+	useLayoutEffect,
+	useRef,
 	useState,
 	useSyncExternalStore,
 	type CSSProperties,
 	type ReactNode,
+	type RefObject,
 } from "react";
 import { createIso, depthSort, extent, type Box, type Faces, type Iso } from "../isometric.js";
 
@@ -69,7 +72,13 @@ const ARCHIVE_BOX: Box = {
 	d: 2 * ARCHIVE.radius,
 	h: ARCHIVE.h,
 };
-const CABLE = { x: ARCHIVE.x - 2, w: 4, from: BED.y + BED.d, to: ARCHIVE.y - ARCHIVE.radius + 4 };
+/** Runs from under the bed's front face to under the archive, so both cover its ends. */
+const CABLE = {
+	x: ARCHIVE.x - 2,
+	w: 4,
+	from: BED.y + BED.d - 3,
+	to: ARCHIVE.y - ARCHIVE.radius + 4,
+};
 
 /* Queue: a rack of build slots and the lane in front of it. */
 const RACK: Box = { x: 0, y: 0, z: 0, w: 126, d: 46, h: 18, r: 3 };
@@ -85,6 +94,15 @@ const LANE_SPOTS = 4;
 const LANE_PITCH = 36;
 const QUEUED: Box = { x: 8, y: RACK.d + 10, z: 0, w: 30, d: 30, h: 16 };
 const laneBox = (spot: number): Box => ({ ...QUEUED, y: QUEUED.y + spot * LANE_PITCH });
+/** The dashed lane on the ground, 4 units around every spot. */
+const LANE: Box = {
+	x: QUEUED.x - 4,
+	y: QUEUED.y - 4,
+	z: 0,
+	w: QUEUED.w + 8,
+	d: (LANE_SPOTS - 1) * LANE_PITCH + QUEUED.d + 8,
+	h: 0,
+};
 
 const lifted = (box: Box, dz: number): Box => ({ ...box, z: box.z + dz });
 
@@ -92,12 +110,7 @@ const lifted = (box: Box, dz: number): Box => ({ ...box, z: box.z + dz });
 const REACH = {
 	build: [BED, ...PARTS.map((part) => lifted(part.box, DROP))],
 	restore: [BED, ARCHIVE_BOX, ...PARTS.map((part) => part.box)],
-	queue: [
-		RACK,
-		...SLOTS,
-		...Array.from({ length: LANE_SPOTS }, (_, spot) => laneBox(spot)),
-		{ ...laneBox(LANE_SPOTS - 1), y: laneBox(LANE_SPOTS - 1).y + 4 },
-	],
+	queue: [RACK, ...SLOTS, ...Array.from({ length: LANE_SPOTS }, (_, spot) => laneBox(spot)), LANE],
 } satisfies Record<string, Box[]>;
 type SceneId = keyof typeof REACH;
 
@@ -118,7 +131,7 @@ const FRAMES = Object.fromEntries(
 		},
 	]),
 ) as Record<SceneId, { iso: Iso; width: number; height: number }>;
-/** Every scene sits in a box this tall, so the text under it never moves. */
+/** Every scene sits in a box this tall, so the text under it never moves between scenes. */
 const PREVIEW_ILLUSTRATION_HEIGHT = Math.max(...Object.values(FRAMES).map((frame) => frame.height));
 
 const SCENE_OF: Record<PreviewIllustrationState, SceneId> = {
@@ -142,17 +155,23 @@ export function PreviewIllustration({
 	ahead?: number;
 }) {
 	const scene = SCENE_OF[state];
+	const box = useRef<HTMLDivElement>(null);
+	// A panel kept mounted behind another tab, or collapsed, stops its loop.
+	const live = useOnScreen(box);
 	return (
 		<div
+			ref={box}
 			className="flex w-full shrink-0 items-center justify-center"
-			style={{ height: PREVIEW_ILLUSTRATION_HEIGHT }}
+			// Shrinks in a short frame (the scroll area is a size container), so
+			// the heading and its button stay in view.
+			style={{ height: `min(${PREVIEW_ILLUSTRATION_HEIGHT}px, 40cqh)` }}
 			data-illustration={state}
 			aria-hidden="true"
 		>
 			{scene === "build" ? (
-				<BuildScene state={state} />
+				<BuildScene state={state} live={live} />
 			) : scene === "restore" ? (
-				<RestoreScene state={state} />
+				<RestoreScene state={state} live={live} />
 			) : (
 				<QueueScene busy={state === "busy"} ahead={ahead} />
 			)}
@@ -177,19 +196,46 @@ function useReducedMotion() {
 }
 
 /**
- * A step counter for a looping sequence. Step 0 resets the parts; with reduced
- * motion, or when the loop is off, it rests on the last step.
+ * Whether an element is on screen. A display:none ancestor, such as a hidden
+ * tab, reports false. Without IntersectionObserver it stays true.
  */
-function useLoop(steps: number, running: boolean) {
-	const reduced = useReducedMotion();
-	const [tick, setTick] = useState(0);
-	const active = running && !reduced;
+function useOnScreen(ref: RefObject<Element | null>) {
+	const [onScreen, setOnScreen] = useState(true);
 	useEffect(() => {
+		const element = ref.current;
+		if (!element || typeof IntersectionObserver === "undefined") return;
+		const observer = new IntersectionObserver((entries) => {
+			const latest = entries[entries.length - 1];
+			if (latest) setOnScreen(latest.isIntersecting);
+		});
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, [ref]);
+	return onScreen;
+}
+
+/**
+ * A step counter for a looping sequence. Step 0 resets the parts. With reduced
+ * motion, or for a state that doesn't loop, it rests on the last step. A loop
+ * that is off screen waits on step 0, so it never shows the finished drawing
+ * when it comes back, and it starts again from there before the browser paints.
+ */
+function useLoop(steps: number, running: boolean, visible: boolean) {
+	const reduced = useReducedMotion();
+	const looping = running && !reduced;
+	const active = looping && visible;
+	const [tick, setTick] = useState<number | null>(null);
+	useLayoutEffect(() => {
 		if (!active) return;
-		const timer = setInterval(() => setTick((current) => (current + 1) % steps), TICK_MS);
-		return () => clearInterval(timer);
+		setTick(0);
+		const timer = setInterval(() => setTick((current) => ((current ?? 0) + 1) % steps), TICK_MS);
+		return () => {
+			clearInterval(timer);
+			setTick(null);
+		};
 	}, [active, steps]);
-	return active ? tick : steps - 1;
+	if (active && tick !== null) return tick;
+	return looping ? 0 : steps - 1;
 }
 
 function cx(...names: (string | false | undefined)[]) {
@@ -216,10 +262,11 @@ function Svg({ scene, reset, children }: { scene: SceneId; reset?: boolean; chil
 	const { width, height } = FRAMES[scene];
 	return (
 		<svg
-			className="iso max-w-full"
+			className="iso h-full w-auto max-w-full"
 			width={width}
 			height={height}
 			viewBox={`0 0 ${width} ${height}`}
+			data-scene={scene}
 			data-reset={reset || undefined}
 		>
 			{children}
@@ -345,8 +392,8 @@ const BUILD_STEPS = PARTS.length + 12;
 
 type DropAt = "up" | "seat" | "hover" | "gone";
 
-function BuildScene({ state }: { state: PreviewIllustrationState }) {
-	const tick = useLoop(BUILD_STEPS, state === "preparing");
+function BuildScene({ state, live }: { state: PreviewIllustrationState; live: boolean }) {
+	const tick = useLoop(BUILD_STEPS, state === "preparing", live);
 	// Unfinished: the first parts are in, the next one waits above its place,
 	// and the rest are outlines on the page.
 	const atOf = (index: number): DropAt =>
@@ -439,14 +486,34 @@ const RESTORE = (() => {
 })();
 const RESTORE_STEPS = PARTS.length + 12;
 
-function RestoreScene({ state }: { state: PreviewIllustrationState }) {
+function RestoreScene({ state, live }: { state: PreviewIllustrationState; live: boolean }) {
 	const clip = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-	const tick = useLoop(RESTORE_STEPS, state === "opening");
+	const tick = useLoop(RESTORE_STEPS, state === "opening", live);
 	// Sunk flush is stored, half risen is still coming back, risen is restored.
 	const rise = (index: number) =>
 		state === "opening" ? (tick > index ? 1 : 0) : state === "reconnecting" ? 0.5 : 0;
 	return (
 		<Svg scene="restore" reset={state === "opening" && tick === 0}>
+			{/* The cable paints first, so the bed and the archive cover its ends. */}
+			<path
+				className={cx("iso-line", state === "reconnecting" && "is-dashed")}
+				d={state === "failed" ? RESTORE.brokenCable : RESTORE.cable}
+			/>
+			{state === "opening"
+				? [0, 1, 2].map((index) => (
+						<path
+							key={index}
+							className="iso-pulse"
+							d={RESTORE.pulse}
+							style={
+								{
+									"--iso-travel": RESTORE.travel,
+									animationDelay: `${index * 0.5}s`,
+								} as CSSProperties
+							}
+						/>
+					))
+				: null}
 			<Bed
 				paths={RESTORE.bed}
 				light={
@@ -480,25 +547,6 @@ function RestoreScene({ state }: { state: PreviewIllustrationState }) {
 					</g>
 				);
 			})}
-			<path
-				className={cx("iso-line", state === "reconnecting" && "is-dashed")}
-				d={state === "failed" ? RESTORE.brokenCable : RESTORE.cable}
-			/>
-			{state === "opening"
-				? [0, 1, 2].map((index) => (
-						<path
-							key={index}
-							className="iso-pulse"
-							d={RESTORE.pulse}
-							style={
-								{
-									"--iso-travel": RESTORE.travel,
-									animationDelay: `${index * 0.5}s`,
-								} as CSSProperties
-							}
-						/>
-					))
-				: null}
 			<Solid faces={RESTORE.archive} detail={RESTORE.archiveDetail} />
 		</Svg>
 	);
@@ -509,7 +557,6 @@ function RestoreScene({ state }: { state: PreviewIllustrationState }) {
 const QUEUE = (() => {
 	const k = FRAMES.queue.iso;
 	const block = laneBox(0);
-	const end = laneBox(LANE_SPOTS - 1);
 	return {
 		rack: k.slab(RACK),
 		vents: vents(k, RACK.x + RACK.w, 10, 34, 5, 4),
@@ -518,7 +565,7 @@ const QUEUE = (() => {
 			detail: k.quad(slot.x + 5, slot.y + 5, slot.w - 10, 5, slot.z + slot.h),
 			light: k.quad(slot.x + slot.w / 2 - 2, slot.y + slot.d + 2.5, 4, 3, RACK.h),
 		})),
-		lane: k.quad(block.x - 4, block.y - 4, block.w + 8, end.y + end.d - block.y + 8, 0),
+		lane: k.quad(LANE.x, LANE.y, LANE.w, LANE.d, 0),
 		block: k.slab(block),
 		blockDetail: k.quad(block.x + 5, block.y + 5, 20, 5, block.z + block.h),
 		spots: Array.from({ length: LANE_SPOTS }, (_, spot) =>
