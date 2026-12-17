@@ -2,6 +2,9 @@ import {
 	isPageNavigation,
 	hasNegotiatedVary,
 	isCredentialedPreviewRequest,
+	isEditorDownResponse,
+	PREVIEW_CACHE_STATE_HEADER,
+	SANDBOX_STATE_HEADER,
 	isPreviewContentMutation,
 	isShareablePreviewResponse,
 	preventPreviewErrorCaching,
@@ -35,6 +38,9 @@ const UNSAFE_CACHED_HEADERS = new Set([
 	"content-length",
 	"server-timing",
 	"transfer-encoding",
+	// The Sandbox's own signals describe one response, never a page to replay.
+	SANDBOX_STATE_HEADER.toLowerCase(),
+	PREVIEW_CACHE_STATE_HEADER.toLowerCase(),
 ]);
 
 interface CachedPreviewRow extends Record<string, SqlStorageValue> {
@@ -287,7 +293,7 @@ export class PreviewSnapshots {
 		const headers = new Headers(JSON.parse(row.headers_json) as [string, string][]);
 		headers.set("Cache-Control", "no-store");
 		headers.set("Server-Timing", 'preview-cache;dur=0;desc="Last successful preview"');
-		headers.set("X-EmDash-Preview-Cache", state);
+		headers.set(PREVIEW_CACHE_STATE_HEADER, state);
 		return new Response(head ? null : row.body, {
 			status: row.status,
 			statusText: row.status_text,
@@ -452,6 +458,14 @@ export class PreviewSnapshots {
 		return preventPreviewErrorCaching(request, await this.host.forwardLive(request));
 	}
 
+	/** Whether the request names a port the Sandbox exposed, with that port's token. */
+	private async isValidPreviewRequest(request: Request): Promise<boolean> {
+		const port = Number(request.headers.get(PREVIEW_PORT_HEADER));
+		const token = request.headers.get(PREVIEW_TOKEN_HEADER);
+		if (!Number.isInteger(port) || !token) return false;
+		return this.host.validatePortToken(port, token);
+	}
+
 	/** Serve a proxied preview request: snapshots for public HTML, the live dev server otherwise. */
 	async fetch(request: Request): Promise<Response> {
 		const proxied = request.headers.get(PREVIEW_PROXY_HEADER) === "1";
@@ -463,9 +477,7 @@ export class PreviewSnapshots {
 
 		const cachePath = proxied ? previewDocumentKey(request) : undefined;
 		if (cachePath && !isCredentialedPreviewRequest(request)) {
-			const port = Number(request.headers.get(PREVIEW_PORT_HEADER));
-			const token = request.headers.get(PREVIEW_TOKEN_HEADER);
-			if (Number.isInteger(port) && token && (await this.host.validatePortToken(port, token))) {
+			if (await this.isValidPreviewRequest(request)) {
 				const cached = this.readCachedPreview(cachePath);
 				if (cached) {
 					const head = request.method === "HEAD";
@@ -480,6 +492,21 @@ export class PreviewSnapshots {
 
 		const generation = this.currentGeneration();
 		const response = await this.host.forwardLive(request);
+		// While the editor is stopped or starting, a viewer it would have answered live
+		// (one sending the Admin tab's session cookie, say) gets the last good page instead.
+		if (
+			cachePath &&
+			isEditorDownResponse(response) &&
+			(await this.isValidPreviewRequest(request))
+		) {
+			const saved = this.readCachedPreview(cachePath);
+			if (saved) {
+				await response.body?.cancel().catch(() => undefined);
+				// A current page is labelled so: the preview retries a STALE one until it is current.
+				const current = saved.generation >= this.currentGeneration();
+				return this.cachedResponse(saved, request.method === "HEAD", current ? "HIT" : "STALE");
+			}
+		}
 		if (
 			cachePath &&
 			request.method === "GET" &&

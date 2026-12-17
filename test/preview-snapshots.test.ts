@@ -29,9 +29,10 @@ function snapshots(live: (request: Request) => Response) {
 		renderCanonical: async (path) => live(new Request(new URL(path, "http://localhost:4321"))),
 		validatePortToken: async (port, token) => port === 4321 && token === "tok",
 	});
-	const get = (path: string, headers: Record<string, string>) =>
+	const get = (path: string, headers: Record<string, string>, method = "GET") =>
 		previews.fetch(
 			new Request(`https://4321-${ID}-tok.build.emdashcms.com${path}`, {
+				method,
 				headers: {
 					"x-sandbox-preview-proxy": "1",
 					"x-sandbox-preview-port": "4321",
@@ -92,6 +93,131 @@ describe("preview snapshots of partial HTML", () => {
 		const response = await get("/broken", { Accept: "text/html", "Sec-Fetch-Dest": "document" });
 
 		expect(response.status).toBe(503);
+	});
+});
+
+describe("preview snapshots while the editor is down", () => {
+	const PAGE = "<!doctype html><html><body><h1>Saved home</h1></body></html>";
+	const document = { Accept: "text/html", "Sec-Fetch-Dest": "iframe" };
+	const signedIn = { ...document, Cookie: "astro-session=s" };
+	/** The Sandbox's answer while its container is stopped or its dev server is starting. */
+	const stopped = (message: string) =>
+		new Response(message, {
+			status: 503,
+			headers: { "Cache-Control": "no-store", "X-EmDash-Sandbox": "stopped" },
+		});
+
+	it("gives a signed-in viewer the last good page while the editor is stopped or starting", async () => {
+		let live = () => html(PAGE);
+		const { previews, get } = snapshots(() => live());
+		await get("/", document);
+
+		for (const message of [
+			"The preview is paused.",
+			"The preview is starting. Try again shortly.",
+		]) {
+			live = () => stopped(message);
+			const response = await get("/", signedIn);
+			expect(response.status, message).toBe(200);
+			// Nothing changed since it was saved, so it is current and the preview does not retry it.
+			expect(response.headers.get("X-EmDash-Preview-Cache")).toBe("HIT");
+			expect(response.headers.get("Cache-Control")).toBe("no-store");
+			expect(await response.text()).toBe(PAGE);
+			expect((await get("/", signedIn, "HEAD")).status).toBe(200);
+		}
+
+		// After a change it is only the last good page.
+		await previews.refreshPreviews([], { invalidate: true });
+		const older = await get("/", signedIn);
+		expect(older.headers.get("X-EmDash-Preview-Cache")).toBe("STALE");
+		expect(await older.text()).toBe(PAGE);
+		// A cookie-free HEAD, which asks the editor about an older page, gets it too.
+		const head = await get("/", document, "HEAD");
+		expect(head.status).toBe(200);
+		expect(head.headers.get("X-EmDash-Preview-Cache")).toBe("STALE");
+	});
+
+	it("still sends a signed-in viewer the live page once the editor is up", async () => {
+		let live = () => html(PAGE);
+		const { get } = snapshots(() => live());
+		await get("/", document);
+		live = () => html("<!doctype html><html><body><h1>Live home</h1></body></html>");
+
+		const response = await get("/", signedIn);
+
+		expect(response.headers.get("X-EmDash-Preview-Cache")).toBeNull();
+		expect(await response.text()).toContain("Live home");
+	});
+
+	it("passes the editor's absence through when there is no saved page to give", async () => {
+		let live = () => html(PAGE);
+		const { previews, get } = snapshots(() => live());
+		await get("/", document);
+		await get("/about.html", document);
+		expect(previews.hasCachedPreview("/about.html")).toBe(true);
+		live = () => stopped("The preview is starting. Try again shortly.");
+
+		// A page never saved.
+		const unsaved = await get("/about", signedIn);
+		expect(unsaved.status).toBe(503);
+		expect(unsaved.headers.get("X-EmDash-Sandbox")).toBe("stopped");
+		// A saved path asked for as something other than a page.
+		const image = await get("/about.html", {
+			Accept: "image/avif,image/*",
+			"Sec-Fetch-Dest": "image",
+			Cookie: "astro-session=s",
+		});
+		expect(image.status).toBe(503);
+	});
+
+	it("gives the saved page only to a request with the preview's token", async () => {
+		let live = () => html(PAGE);
+		const { previews, get } = snapshots(() => live());
+		await get("/", document);
+		const request = (token: string) =>
+			new Request(`https://4321-${ID}-tok.build.emdashcms.com/`, {
+				headers: {
+					"x-sandbox-preview-proxy": "1",
+					"x-sandbox-preview-port": "4321",
+					"x-sandbox-preview-token": token,
+					...signedIn,
+				},
+			});
+		live = () => stopped("The preview is paused.");
+
+		expect((await previews.fetch(request("wrong"))).status).toBe(503);
+		expect((await previews.fetch(request("tok"))).status).toBe(200);
+	});
+
+	it("never replays the Sandbox's own signals from a saved page", async () => {
+		const { get } = snapshots(
+			() =>
+				new Response(PAGE, {
+					headers: {
+						"Content-Type": "text/html",
+						"X-EmDash-Sandbox": "stopped",
+						"X-EmDash-Preview-Cache": "STALE",
+					},
+				}),
+		);
+		await get("/", document);
+
+		const saved = await get("/", document);
+
+		expect(saved.headers.get("X-EmDash-Preview-Cache")).toBe("HIT");
+		expect(saved.headers.has("X-EmDash-Sandbox")).toBe(false);
+	});
+
+	it("passes the site's own errors through, saved page or not", async () => {
+		let live = () => html(PAGE);
+		const { get } = snapshots(() => live());
+		await get("/", document);
+		live = () => new Response("Maintenance", { status: 503 });
+
+		const response = await get("/", signedIn);
+
+		expect(response.status).toBe(503);
+		expect(await response.text()).toBe("Maintenance");
 	});
 });
 

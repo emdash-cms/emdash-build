@@ -519,7 +519,7 @@ describe("application boot", () => {
 			);
 		});
 		expect(screen.queryByText("Opening your site")).toBeNull();
-		expect(screen.queryByText("Saved preview")).toBeNull();
+		expect(frame.closest("[inert]")).toBeNull();
 		expect(screen.getByRole("tab", { name: "Admin" }).getAttribute("aria-disabled")).toBeNull();
 	});
 
@@ -592,7 +592,7 @@ describe("application boot", () => {
 			);
 		});
 		await act(async () => reject(new Error("Socket closed after recovery")));
-		expect(screen.queryByText("Saved preview")).toBeNull();
+		expect(frame.closest("[inert]")).toBeNull();
 		expect(screen.getByRole("tab", { name: "Admin" }).getAttribute("aria-disabled")).toBeNull();
 	});
 

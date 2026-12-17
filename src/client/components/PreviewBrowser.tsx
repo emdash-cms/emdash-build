@@ -10,7 +10,7 @@ import { DeviceTablet } from "@phosphor-icons/react/DeviceTablet";
 import { DotsThree } from "@phosphor-icons/react/DotsThree";
 import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { Menu } from "@base-ui/react/menu";
-import { useState, useRef, useCallback, useEffect, useMemo } from "react";
+import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import {
 	isAdminPreviewPath,
 	mergePreviewRoutes,
@@ -216,6 +216,12 @@ export function PreviewBrowser({
 		"loading",
 	);
 	const bridgeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	/** A page loaded without reporting through the bridge, and the wait for it is still running. */
+	const bridgePending = useRef(false);
+	const clearBridgeTimer = useCallback(() => {
+		clearTimeout(bridgeTimer.current);
+		bridgePending.current = false;
+	}, []);
 	const [refreshing, setRefreshing] = useState(false);
 	/** The deployed site has no bridge, so its in-page navigation cannot be followed. */
 	const [livePathUnknown, setLivePathUnknown] = useState(false);
@@ -259,6 +265,18 @@ export function PreviewBrowser({
 	/** When Admin last signed in by itself; the user's own reloads and steps clear it. */
 	const lastAutoSignIn = useRef(Number.NEGATIVE_INFINITY);
 	const livePathHidden = kind === "site" && target === "live" && livePathUnknown;
+	const needsEditor = kind === "admin" || target === "draft";
+	const editorWaking =
+		(previewRestarting || reopenState === "waking" || reopenState === "unknown") &&
+		needsEditor &&
+		Boolean(url);
+	const editorWakingRef = useRef(editorWaking);
+	editorWakingRef.current = editorWaking;
+	/** The editor is up again, not stopped in a failed restore. */
+	const editorBackRef = useRef(false);
+	editorBackRef.current = !editorWaking && reopenState !== "failed" && reopenState !== "needsChat";
+	/** The current document was requested while the editor was down, so it may be the "starting" answer. */
+	const sentWhileDown = useRef(false);
 	const currentHrefRef = useRef(currentHref);
 	currentHrefRef.current = currentHref;
 	// The document the frame shows, when the app knows it: a fragment change from it loads nothing.
@@ -286,12 +304,13 @@ export function PreviewBrowser({
 		}
 		bridgeReady.current = false;
 		signingIn.current = false;
-		clearTimeout(bridgeTimer.current);
+		clearBridgeTimer();
 		setFrameStatus("loading");
 		expectingLoad.current = true;
 		setLivePathUnknown(false);
 		setLoading(true);
 		leavingDoc.current = lastDoc.current;
+		sentWhileDown.current = editorWakingRef.current;
 		iframe.src = href;
 	}, []);
 
@@ -308,9 +327,10 @@ export function PreviewBrowser({
 			loadFrame(currentLoadHrefRef.current);
 		} else if (bridgeReady.current && iframe.contentWindow) {
 			bridgeReady.current = false;
-			clearTimeout(bridgeTimer.current);
+			clearBridgeTimer();
 			setFrameStatus("loading");
 			setLoading(true);
+			sentWhileDown.current = editorWakingRef.current;
 			iframe.contentWindow.postMessage(previewCommand("reload"), origin);
 		} else if (currentHrefRef.current) {
 			loadFrame(currentHrefRef.current);
@@ -367,16 +387,41 @@ export function PreviewBrowser({
 		if (href) loadFrame(href);
 	}, [pausedFrame, loadFrame]);
 
+	/** Bumped when the editor comes back to a draft page that did not load. */
+	const [wakeRetries, setWakeRetries] = useState(0);
 	// Agent mutations broadcast a reload; coalesce bursts from consecutive
 	// tools. They change the draft only, so Admin and live-site views are left alone.
+	// The editor's return broadcasts one too, so a retry after waking joins it.
 	useEffect(() => {
-		if (!reloadKey || kind !== "site") return;
+		if ((!reloadKey && !wakeRetries) || kind !== "site") return;
 		const timer = setTimeout(() => {
-			if (targetRef.current !== "draft") return;
+			// A frame unloaded for a pause loads its route again when the editor resumes.
+			if (targetRef.current !== "draft" || pausedFrameRef.current) return;
 			reloadFrameRef.current();
 		}, 250);
 		return () => clearTimeout(timer);
-	}, [reloadKey, kind]);
+	}, [reloadKey, wakeRetries, kind]);
+
+	/** Load the route again now the editor is back: Admin signs in again, the draft joins a reload. */
+	const retryAfterWake = useCallback(() => {
+		if (kind === "admin") {
+			reloadFrame();
+			return;
+		}
+		// Its error screen would otherwise land before the retry does.
+		clearBridgeTimer();
+		setFrameStatus("loading");
+		setWakeRetries((count) => count + 1);
+	}, [kind, reloadFrame]);
+	const retryAfterWakeRef = useRef(retryAfterWake);
+	retryAfterWakeRef.current = retryAfterWake;
+	/** A page requested while the editor was down failed after it came back: try it once more. */
+	const retriedAfterWake = useCallback(() => {
+		if (!sentWhileDown.current || !editorBackRef.current || pausedFrameRef.current) return false;
+		// The retry is requested with the editor up, so it is the only one.
+		retryAfterWakeRef.current();
+		return true;
+	}, []);
 
 	useEffect(() => {
 		if (!loading) return;
@@ -388,13 +433,16 @@ export function PreviewBrowser({
 				// navigation that never replaces its page, and the page still works.
 				kind === "site" &&
 				targetRef.current === "draft" &&
-				(buildComplete || reopenState)
+				(buildComplete || reopenState) &&
+				// Only the app's own load gets another try: a page the user's cancelled
+				// navigation kept still works, and reloading it would lose what they did.
+				!(expectingLoad.current && retriedAfterWake())
 			) {
 				setFrameStatus("error");
 			}
 		}, LOADING_TIMEOUT_MS);
 		return () => clearTimeout(timer);
-	}, [loading, kind, buildComplete, reopenState]);
+	}, [loading, kind, buildComplete, reopenState, retriedAfterWake]);
 	useEffect(() => () => clearTimeout(bridgeTimer.current), []);
 
 	useEffect(() => {
@@ -403,7 +451,11 @@ export function PreviewBrowser({
 			retries.count = 0;
 			return;
 		}
-		if (kind !== "site" || target !== "draft") return;
+		// A reload cannot freshen it while the editor is down (waking, paused, or not restored);
+		// it would only flicker, or put a page back into a frame unloaded for a pause.
+		const editorDown =
+			editorWaking || pausedFrame || reopenState === "failed" || reopenState === "needsChat";
+		if (kind !== "site" || target !== "draft" || editorDown) return;
 		const documentPath = previewDocumentPath(path);
 		if (retries.path !== documentPath) {
 			retries.path = documentPath;
@@ -440,7 +492,17 @@ export function PreviewBrowser({
 			cancelled = true;
 			clearTimeout(timer);
 		};
-	}, [snapshot, path, kind, target, reportCount, onCheckRouteSnapshot]);
+	}, [
+		snapshot,
+		path,
+		kind,
+		target,
+		editorWaking,
+		pausedFrame,
+		reopenState,
+		reportCount,
+		onCheckRouteSnapshot,
+	]);
 
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
@@ -452,7 +514,9 @@ export function PreviewBrowser({
 			if (message.type === "navigating") {
 				bridgeReady.current = false;
 				signingIn.current = false;
-				clearTimeout(bridgeTimer.current);
+				// The page the app is replacing says so late; the app's own load already set this.
+				if (!expectingLoad.current) sentWhileDown.current = editorWakingRef.current;
+				clearBridgeTimer();
 				setFrameStatus("loading");
 				setLoading(true);
 				return;
@@ -490,7 +554,7 @@ export function PreviewBrowser({
 			}
 			bridgeReady.current = true;
 			signingIn.current = false;
-			clearTimeout(bridgeTimer.current);
+			clearBridgeTimer();
 			setLoading(false);
 			if (signInTarget) {
 				// Signing in again did not hold. Say so, rather than show a login the builder
@@ -593,10 +657,12 @@ export function PreviewBrowser({
 		// Admin and the draft always carry the bridge; a page without it is an error page.
 		const watched = () => kind === "admin" || targetRef.current === "draft";
 		if (watched() && !bridgeReady.current) {
-			clearTimeout(bridgeTimer.current);
+			clearBridgeTimer();
+			bridgePending.current = true;
 			bridgeTimer.current = setTimeout(
 				() => {
-					if (!bridgeReady.current && watched()) setFrameStatus("error");
+					bridgePending.current = false;
+					if (!bridgeReady.current && watched() && !retriedAfterWake()) setFrameStatus("error");
 				},
 				// The sign-in page moves on by itself; give the page it opens time to arrive.
 				signingIn.current ? LOADING_TIMEOUT_MS : BRIDGE_GRACE_MS,
@@ -606,7 +672,7 @@ export function PreviewBrowser({
 			setLivePathUnknown(true);
 		}
 		expectingLoad.current = false;
-	}, [kind]);
+	}, [kind, retriedAfterWake]);
 
 	const routeList = useMemo(() => {
 		const all = new Map(routes);
@@ -620,16 +686,11 @@ export function PreviewBrowser({
 
 	const activeViewport = VIEWPORTS.find((option) => option.id === viewport) ?? VIEWPORTS[0];
 	const ViewportIcon = activeViewport.Icon;
-	const needsEditor = kind === "admin" || target === "draft";
 	const draftFallback =
 		kind === "site" &&
 		target === "draft" &&
 		Boolean(frameBase) &&
 		(buildComplete || reopenState !== undefined);
-	const editorWaking =
-		(previewRestarting || reopenState === "waking" || reopenState === "unknown") &&
-		needsEditor &&
-		Boolean(url);
 	// Admin's own trouble once its editor is up: a page without the bridge, or a sign-in that did not hold.
 	const adminFallback =
 		kind !== "admin" || !frameBase
@@ -645,37 +706,51 @@ export function PreviewBrowser({
 							: undefined;
 	// A page that failed while the editor restarted gets another try once it is back,
 	// unless waking failed, or the frame is unloaded for a pause or already loading something else.
+	// A draft page still waiting for its bridge then is the editor's "starting" answer too.
+	// Before paint, so the failed page's error screen never shows between waking and the retry.
 	const wasWaking = useRef(editorWaking);
-	useEffect(() => {
+	useLayoutEffect(() => {
 		const woke = wasWaking.current && !editorWaking;
 		wasWaking.current = editorWaking;
 		if (
-			woke &&
-			kind === "admin" &&
-			(frameStatus === "error" || frameStatus === "signin") &&
-			reopenState !== "failed" &&
-			reopenState !== "needsChat" &&
-			!pausedFrameRef.current &&
-			!expectingLoad.current
+			!woke ||
+			reopenState === "failed" ||
+			reopenState === "needsChat" ||
+			pausedFrameRef.current ||
+			expectingLoad.current
 		) {
-			reloadFrame();
+			return;
 		}
-	}, [editorWaking, kind, frameStatus, reopenState, reloadFrame]);
+		// Failed, or loaded without the bridge and still in its grace period; not still loading,
+		// not a working page a cancelled navigation left, and not a sign-in page on its way.
+		const inGrace = bridgePending.current && !signingIn.current;
+		if (
+			(kind === "admin" || targetRef.current === "draft") &&
+			(frameStatus === "error" || frameStatus === "signin" || inGrace)
+		) {
+			retryAfterWake();
+		}
+	}, [editorWaking, kind, frameStatus, reopenState, retryAfterWake]);
+	// A draft page cannot load while the editor wakes or restarts, so that is no error.
+	const draftWaking =
+		kind === "site" && target === "draft" && editorWaking && frameStatus !== "ready";
 	const fallback =
 		pausedFrame && frameBase
 			? "paused"
 			: !draftFallback
-				? adminFallback
+				? (adminFallback ?? (draftWaking && frameBase ? "waking" : undefined))
 				: reopenState === "failed" || reopenState === "unknown" || reopenState === "needsChat"
 					? reopenState
 					: frameStatus === "ready"
 						? undefined
-						: reopenState === "waking"
+						: draftWaking
 							? "waking"
 							: frameStatus === "error"
 								? "error"
 								: "loading";
-	const savedPreview = draftFallback && reopenState === "waking" && frameStatus === "ready";
+	// The page shown while the editor is down is the saved one: its links and forms would fail
+	// and be lost, so it holds still until the editor is back. The address bar says why.
+	const savedPageOnly = kind === "site" && !fallback && editorWaking && frameStatus === "ready";
 	const previewBlocked =
 		editorWaking ||
 		fallback === "failed" ||
@@ -913,7 +988,7 @@ export function PreviewBrowser({
 					<div
 						className={`relative h-full overflow-hidden bg-surface-raised transition-[width,border-radius] duration-200 ${activeViewport.frame}`}
 					>
-						<div className="h-full bg-surface-raised" inert={Boolean(fallback || savedPreview)}>
+						<div className="h-full bg-surface-raised" inert={Boolean(fallback || savedPageOnly)}>
 							<iframe
 								ref={iframeRef}
 								title={kind === "site" ? "Site preview" : "Admin"}
@@ -921,11 +996,6 @@ export function PreviewBrowser({
 								className="h-full w-full border-0 bg-surface-raised"
 							/>
 						</div>
-						{savedPreview ? (
-							<span className="pointer-events-none absolute top-5 left-5 rounded-full border border-border bg-surface-raised px-2.5 py-1 text-xs font-medium text-text-secondary shadow-sm">
-								Saved preview
-							</span>
-						) : null}
 						{fallback ? (
 							<div
 								role={
@@ -954,7 +1024,9 @@ export function PreviewBrowser({
 																	: "Preview couldn't load"
 																: fallback === "unknown"
 																	? "Still reconnecting"
-																	: kind === "admin" && fallback === "waking" && !queueText
+																	: fallback === "waking" &&
+																		  !queueText &&
+																		  (kind === "admin" || reopenState !== "waking")
 																		? "Waking the editor"
 																		: queueText
 																			? "Waiting for a free build slot"
@@ -977,11 +1049,15 @@ export function PreviewBrowser({
 																	: "The site isn't responding yet. Try reloading this page."
 																: fallback === "unknown"
 																	? "The connection dropped while your site was waking. It may still be restoring."
-																	: kind === "admin" && fallback === "waking" && !queueText
+																	: fallback === "waking" && !queueText && kind === "admin"
 																		? "Admin opens as soon as the editor is ready."
-																		: queueText
-																			? `${queueText} Your saved site opens as soon as a slot is free.`
-																			: "Waking the editor and restoring your saved site. This can take a moment."}
+																		: fallback === "waking" &&
+																			  !queueText &&
+																			  reopenState !== "waking"
+																			? "Your site opens as soon as the editor is ready."
+																			: queueText
+																				? `${queueText} Your saved site opens as soon as a slot is free.`
+																				: "Waking the editor and restoring your saved site. This can take a moment."}
 									</p>
 									{fallback === "needsChat" ? null : fallback === "failed" ||
 									  fallback === "unknown" ||

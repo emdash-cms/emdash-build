@@ -7,7 +7,7 @@ import {
 	PREVIEW_TOKEN_HEADER,
 	publicPreviewLocation,
 } from "./preview-router.js";
-import { settleWithin } from "./preview-cache.js";
+import { PREVIEW_CACHE_STATE_HEADER, SANDBOX_STATE_HEADER, settleWithin } from "./preview-cache.js";
 import { SCHEDULED_PUBLISHES_PATH } from "./site-dev-routes.js";
 import { PreviewSnapshots, type PreviewRefreshResult } from "./preview-snapshots.js";
 import {
@@ -79,7 +79,7 @@ function isScheduledPublishes(value: unknown): value is ScheduledPublishes {
 function paused(message: string): Response {
 	return new Response(message, {
 		status: 503,
-		headers: { "Cache-Control": "no-store", "X-EmDash-Sandbox": "stopped" },
+		headers: { "Cache-Control": "no-store", [SANDBOX_STATE_HEADER]: "stopped" },
 	});
 }
 
@@ -87,13 +87,21 @@ function isNotListening(error: unknown): boolean {
 	return /not listening/i.test(error instanceof Error ? error.message : String(error));
 }
 
-/** The dev server's response, with a Location naming its own address sent to the preview instead. */
-function withPublicLocation(response: Response, port: number, publicOrigin: string): Response {
+/** Headers only the Sandbox sets; the site's own responses cannot speak for it. */
+const SANDBOX_ONLY_HEADERS = [SANDBOX_STATE_HEADER, PREVIEW_CACHE_STATE_HEADER];
+
+/**
+ * The dev server's response as the preview serves it: a Location naming its own address goes to
+ * the preview instead, and the site cannot claim the Sandbox's "stopped" answer or a snapshot state.
+ */
+function fromDevServer(response: Response, port: number, publicOrigin: string): Response {
 	const location = response.headers.get("Location");
 	const rewritten = location ? publicPreviewLocation(location, port, publicOrigin) : undefined;
-	if (!rewritten) return response;
+	const claimsSandbox = SANDBOX_ONLY_HEADERS.some((name) => response.headers.has(name));
+	if (!rewritten && !claimsSandbox) return response;
 	const headers = new Headers(response.headers);
-	headers.set("Location", rewritten);
+	if (rewritten) headers.set("Location", rewritten);
+	for (const name of SANDBOX_ONLY_HEADERS) headers.delete(name);
 	return new Response(response.body, {
 		status: response.status,
 		statusText: response.statusText,
@@ -714,7 +722,7 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 					redirect: "manual",
 				}),
 			);
-			return withPublicLocation(response, port, url.origin);
+			return fromDevServer(response, port, url.origin);
 		} catch (error) {
 			if (isNotListening(error)) return paused("The preview is starting. Try again shortly.");
 			// It stopped during the request.
