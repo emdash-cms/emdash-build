@@ -52,6 +52,48 @@ export function parsePreviewHost(
 	return { port, sandboxId: match[2]!, token: match[3]! };
 }
 
+/** Whether a hostname, as `URL` normalises it, is the container's own loopback. */
+function isLoopbackHostname(hostname: string): boolean {
+	const host = hostname.replace(/\.$/, "");
+	if (host === "localhost" || host === "0.0.0.0" || /^127\./.test(host)) return true;
+	return host === "[::1]" || host === "[::]" || /^\[::ffff:7f[0-9a-f]{2}:/.test(host);
+}
+
+/**
+ * The public preview URL for a redirect that points at the dev server's own
+ * address, or undefined when the Location needs no change.
+ *
+ * The preview reaches the dev server at `http://localhost:<port>`, so anything
+ * the site builds from its request URL or from EMDASH_SITE_URL (EmDash's sign-in
+ * redirect, a trailing-slash redirect) names that address. A browser following
+ * it reaches its own machine instead. Only the proxied port maps back: another
+ * port is another service, which has no preview URL.
+ */
+export function publicPreviewLocation(
+	location: string,
+	port: number,
+	publicOrigin: string,
+): string | undefined {
+	let target: URL;
+	try {
+		// Resolved as the browser will, against the preview; a relative Location stays there.
+		target = new URL(location, publicOrigin);
+	} catch {
+		return undefined;
+	}
+	if (target.origin === new URL(publicOrigin).origin) return undefined;
+	if (target.protocol !== "http:" && target.protocol !== "https:") return undefined;
+	if (!isLoopbackHostname(target.hostname)) return undefined;
+	const targetPort = Number(target.port || (target.protocol === "https:" ? 443 : 80));
+	if (targetPort !== port) return undefined;
+	// Set, not parsed: a path such as `//elsewhere.test/` must stay a path on the preview.
+	const rewritten = new URL(publicOrigin);
+	rewritten.pathname = target.pathname;
+	rewritten.search = target.search;
+	rewritten.hash = target.hash;
+	return rewritten.href;
+}
+
 export async function routePreviewRequest(
 	request: Request,
 	env: Pick<Env, "Sandbox" | "PREVIEW_HOSTNAME">,

@@ -5,6 +5,7 @@ import {
 	PREVIEW_PROXY_HEADER,
 	PREVIEW_SANDBOX_ID_HEADER,
 	PREVIEW_TOKEN_HEADER,
+	publicPreviewLocation,
 } from "./preview-router.js";
 import { settleWithin } from "./preview-cache.js";
 import { SCHEDULED_PUBLISHES_PATH } from "./site-dev-routes.js";
@@ -84,6 +85,20 @@ function paused(message: string): Response {
 
 function isNotListening(error: unknown): boolean {
 	return /not listening/i.test(error instanceof Error ? error.message : String(error));
+}
+
+/** The dev server's response, with a Location naming its own address sent to the preview instead. */
+function withPublicLocation(response: Response, port: number, publicOrigin: string): Response {
+	const location = response.headers.get("Location");
+	const rewritten = location ? publicPreviewLocation(location, port, publicOrigin) : undefined;
+	if (!rewritten) return response;
+	const headers = new Headers(response.headers);
+	headers.set("Location", rewritten);
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers,
+	});
 }
 
 /**
@@ -691,7 +706,7 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 			headers.set("X-Original-URL", request.url);
 			headers.set("X-Forwarded-Host", url.hostname);
 			headers.set("X-Forwarded-Proto", url.protocol.slice(0, -1));
-			return await container.getTcpPort(port).fetch(
+			const response = await container.getTcpPort(port).fetch(
 				new Request(`http://localhost:${port}${url.pathname}${url.search}`, {
 					method: request.method,
 					headers,
@@ -699,6 +714,7 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 					redirect: "manual",
 				}),
 			);
+			return withPublicLocation(response, port, url.origin);
 		} catch (error) {
 			if (isNotListening(error)) return paused("The preview is starting. Try again shortly.");
 			// It stopped during the request.

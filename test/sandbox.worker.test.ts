@@ -126,6 +126,38 @@ describe("Sandbox preview routing", () => {
 		});
 	});
 
+	it("sends redirects to the dev server's own address back through the preview", async () => {
+		await runInDurableObject(stub(), async (instance) => {
+			const container = fakeContainer(async (request) => {
+				const { pathname } = new URL(request.url);
+				const headers = new Headers({
+					Location:
+						pathname === "/_emdash/admin"
+							? "http://localhost:4321/_emdash/admin/login?redirect=%2F_emdash%2Fadmin"
+							: "https://example.test/elsewhere",
+				});
+				headers.append("Set-Cookie", "a=1; Path=/");
+				headers.append("Set-Cookie", "b=2; Path=/");
+				return new Response("Redirecting", { status: 302, statusText: "Found", headers });
+			});
+			container.state.running = true;
+			install(instance, container);
+			await instance.exposePort(4321, { hostname: "build.emdashcms.com", token: "tok" });
+
+			const admin = await instance.fetch(preview("/_emdash/admin"));
+			expect(admin.status).toBe(302);
+			expect(admin.statusText).toBe("Found");
+			expect(admin.headers.get("Location")).toBe(
+				`https://${HOST}/_emdash/admin/login?redirect=%2F_emdash%2Fadmin`,
+			);
+			expect(admin.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+			expect(await admin.text()).toBe("Redirecting");
+
+			const external = await instance.fetch(preview("/out"));
+			expect(external.headers.get("Location")).toBe("https://example.test/elsewhere");
+		});
+	});
+
 	it("says the preview is paused when the container stops during a request", async () => {
 		await runInDurableObject(stub(), async (instance) => {
 			const container = fakeContainer(async () => {
