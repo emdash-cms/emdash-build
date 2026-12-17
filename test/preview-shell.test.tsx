@@ -3,7 +3,7 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type ComponentProps } from "react";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { PreviewPanel, usePreviewTabs } from "../src/client/components/PreviewPanel.js";
 
 type User = ReturnType<typeof userEvent.setup>;
@@ -21,6 +21,42 @@ function Panel(props: Omit<ComponentProps<typeof PreviewPanel>, "tabs">) {
 /** The frame finished loading a document, as the browser reports it. */
 function loaded(frame: HTMLIFrameElement) {
 	act(() => frame.dispatchEvent(new Event("load")));
+}
+
+/**
+ * The `src` each new Site frame carries as it is inserted. A frame inserted without one
+ * loads a blank page first, and its load event would land as the page's.
+ */
+function watchSiteFrameInsertions() {
+	const inserted: (string | null)[] = [];
+	const record = (node: Node) => {
+		if (node instanceof HTMLIFrameElement && node.title === "Site preview") {
+			inserted.push(node.getAttribute("src"));
+		}
+	};
+	const { appendChild, insertBefore } = Node.prototype;
+	const append = vi.spyOn(Node.prototype, "appendChild").mockImplementation(function <
+		T extends Node,
+	>(this: Node, node: T) {
+		record(node);
+		return appendChild.call(this, node) as T;
+	});
+	const insert = vi.spyOn(Node.prototype, "insertBefore").mockImplementation(function <
+		T extends Node,
+	>(this: Node, node: T, child: Node | null) {
+		record(node);
+		return insertBefore.call(this, node, child) as T;
+	});
+	onTestFinished(() => {
+		append.mockRestore();
+		insert.mockRestore();
+	});
+	return inserted;
+}
+
+/** Open the draft preview on `path` next time, as the tab remembers it. */
+function rememberPath(url: string, path: string) {
+	sessionStorage.setItem(`emdash-build:preview-path:${new URL(url).origin}`, path);
 }
 
 /** The URL that signs Admin in and lands on `path`. */
@@ -55,6 +91,10 @@ async function goTo(user: User, path: string) {
 	await user.click(screen.getByRole("combobox", { name: /Choose page/ }));
 	await user.type(await screen.findByPlaceholderText("Search pages or type a path"), path);
 	await user.click(await screen.findByRole("option", { name: `Go to ${path}` }));
+	// The closing popup ignores the pointer until it is gone; the next goTo must not reach it.
+	await waitFor(() =>
+		expect(screen.queryByPlaceholderText("Search pages or type a path")).toBeNull(),
+	);
 }
 
 function isDisabled(element: HTMLElement) {
@@ -443,6 +483,178 @@ describe("preview shell", () => {
 		vi.useRealTimers();
 	});
 
+	it("loads a failed page with a fragment again in a new frame, keeping its route", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		rememberPath(url, "/#contact");
+		const inserted = watchSiteFrameInsertions();
+		render(<Panel url={url} cmsReady buildComplete />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		expect(frame.src).toBe(`${url}#contact`);
+		// The editor answered while it was starting: a plain page, no bridge.
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(screen.getByRole("alert").textContent).toContain("Preview couldn't load");
+
+		// Setting the URL the failed page already has would only scroll it.
+		const setSrc = vi.spyOn(frame, "src", "set");
+		act(() =>
+			within(screen.getByRole("alert")).getByRole("button", { name: "Reload preview" }).click(),
+		);
+		const next = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		expect(next).not.toBe(frame);
+		expect(frame.isConnected).toBe(false);
+		expect(setSrc).not.toHaveBeenCalled();
+		// The first load kept the first frame; the new frame carries the route as it is inserted.
+		expect(inserted).toEqual([null, `${url}#contact`]);
+		expect(screen.getByText("Opening your site")).toBeTruthy();
+
+		loaded(next);
+		report(next, url, "/#contact");
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(screen.queryByRole("alert")).toBeNull();
+		expect(screen.queryByRole("status")).toBeNull();
+		expect(
+			screen.getByRole("combobox", { name: "Choose page, current page /#contact" }),
+		).toBeTruthy();
+		expect(isDisabled(screen.getByRole("button", { name: "Back" }))).toBe(true);
+		vi.useRealTimers();
+	});
+
+	it("loads a failed page with a fragment again when the agent reloads the draft", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		rememberPath(url, "/#contact");
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(screen.getByRole("alert")).toBeTruthy();
+		const setSrc = vi.spyOn(frame, "src", "set");
+
+		rerender(<Panel url={url} cmsReady buildComplete reloadKey={1} />);
+		await act(async () => vi.advanceTimersByTimeAsync(250));
+		const next = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		expect(next).not.toBe(frame);
+		expect(setSrc).not.toHaveBeenCalled();
+		expect(next.getAttribute("src")).toBe(`${url}#contact`);
+		expect(screen.getByText("Opening your site")).toBeTruthy();
+		vi.useRealTimers();
+	});
+
+	it("ignores what the frame being replaced does before the new frame is in", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		rememberPath(url, "/#contact");
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		rerender(<Panel url={url} cmsReady buildComplete reloadKey={1} />);
+
+		// The agent's reload runs from a timer, so React swaps the frame in a later task.
+		const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+		const actEnvironment = environment.IS_REACT_ACT_ENVIRONMENT;
+		environment.IS_REACT_ACT_ENVIRONMENT = false;
+		try {
+			vi.advanceTimersToNextTimer();
+			expect(screen.getByTitle("Site preview")).toBe(frame);
+			frame.dispatchEvent(new Event("load"));
+			report(frame, url, "/#contact");
+		} finally {
+			environment.IS_REACT_ACT_ENVIRONMENT = actEnvironment;
+		}
+		await act(async () => vi.advanceTimersByTimeAsync(0));
+		const next = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		expect(next).not.toBe(frame);
+		// Still waiting for the new frame's page, not ready on the old frame's word or failed on its load.
+		await act(async () => vi.advanceTimersByTimeAsync(5000));
+		expect(screen.getByText("Opening your site")).toBeTruthy();
+		loaded(next);
+		report(next, url, "/#contact");
+		expect(screen.queryByText("Opening your site")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("starts a frame that comes back blank, not on a page a replaced frame opened", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		rememberPath(url, "/#contact");
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+		loaded(screen.getByTitle("Site preview") as HTMLIFrameElement);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		act(() =>
+			within(screen.getByRole("alert")).getByRole("button", { name: "Reload preview" }).click(),
+		);
+		expect(screen.getByTitle("Site preview").getAttribute("src")).toBe(`${url}#contact`);
+
+		rerender(<Panel cmsReady buildComplete />);
+		expect(screen.queryByTitle("Site preview")).toBeNull();
+		// Paused, the frame that comes back must load nothing until the editor resumes.
+		rerender(<Panel url={url} cmsReady buildComplete paused />);
+		expect(screen.getByTitle("Site preview").getAttribute("src")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it.each([
+		["a new fragment", "/#about", "#about"],
+		["a page without one", "/", ""],
+	])(
+		"sends a step back to %s, asked for while a new frame is on its way, to the new frame",
+		async (_, previous, hash) => {
+			vi.useFakeTimers();
+			const url = "https://4321-project-token.example.test/";
+			rememberPath(url, previous);
+			const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+			const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+			loaded(frame);
+			report(frame, url, previous);
+			report(frame, url, "/#contact");
+			// The page is leaving and has not loaded its successor, so the agent's reload loads it again.
+			report(frame, url, "/#contact", { type: "navigating" });
+			rerender(<Panel url={url} cmsReady buildComplete reloadKey={1} />);
+
+			const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+			const actEnvironment = environment.IS_REACT_ACT_ENVIRONMENT;
+			environment.IS_REACT_ACT_ENVIRONMENT = false;
+			try {
+				vi.advanceTimersToNextTimer();
+				expect(screen.getByTitle("Site preview")).toBe(frame);
+				screen.getByRole("button", { name: "Back" }).click();
+			} finally {
+				environment.IS_REACT_ACT_ENVIRONMENT = actEnvironment;
+			}
+			await act(async () => vi.advanceTimersByTimeAsync(0));
+			const next = screen.getByTitle("Site preview") as HTMLIFrameElement;
+			expect(next).not.toBe(frame);
+			expect(next.getAttribute("src")).toBe(`${url}${hash}`);
+			expect(
+				screen.getByRole("combobox", { name: `Choose page, current page ${previous}` }),
+			).toBeTruthy();
+			vi.useRealTimers();
+		},
+	);
+
+	it("opens a remembered route with a fragment in its first frame, and again on resume", async () => {
+		const url = "https://4321-project-token.example.test/";
+		rememberPath(url, "/#contact");
+		const inserted = watchSiteFrameInsertions();
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete paused />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		// A frame unloaded for a pause shows no page of the site, so setting its src loads.
+		expect(screen.getByTitle("Site preview")).toBe(frame);
+		expect(frame.src).toBe(`${url}#contact`);
+		loaded(frame);
+		report(frame, url, "/#contact");
+		rerender(<Panel url={url} cmsReady buildComplete paused />);
+		expect(frame.src).toBe("about:blank");
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		expect(screen.getByTitle("Site preview")).toBe(frame);
+		expect(frame.src).toBe(`${url}#contact`);
+		expect(inserted).toEqual([null]);
+	});
+
 	it("says the editor is waking, not that the preview failed, while it restarts", async () => {
 		vi.useFakeTimers();
 		const url = "https://4321-project-token.example.test/";
@@ -545,6 +757,33 @@ describe("preview shell", () => {
 		await act(async () => vi.advanceTimersByTimeAsync(1000));
 		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
 		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("loads a page with a fragment that failed while the editor restarted once it is back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		rememberPath(url, "/#contact");
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		const setSrc = vi.spyOn(frame, "src", "set");
+
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		const next = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		expect(next).not.toBe(frame);
+		expect(setSrc).not.toHaveBeenCalled();
+		expect(next.getAttribute("src")).toBe(`${url}#contact`);
+		expect(screen.getByRole("status").textContent).toContain("Opening your site");
+
+		loaded(next);
+		report(next, url, "/#contact");
+		expect(screen.queryByRole("alert")).toBeNull();
+		expect(
+			screen.getByRole("combobox", { name: "Choose page, current page /#contact" }),
+		).toBeTruthy();
 		vi.useRealTimers();
 	});
 
@@ -1357,6 +1596,26 @@ describe("preview shell", () => {
 		);
 	});
 
+	it("opens an address with a fragment in a new frame once the live site's page is unknown", async () => {
+		const user = userEvent.setup();
+		render(<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		await chooseTarget(user, "Live");
+		act(() => frame.dispatchEvent(new Event("load")));
+		// A link clicked inside the site: the frame may already show /menu, where #hours only scrolls.
+		act(() => frame.dispatchEvent(new Event("load")));
+		const setSrc = vi.spyOn(frame, "src", "set");
+		await goTo(user, "/menu#hours");
+		const next = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		expect(next).not.toBe(frame);
+		expect(setSrc).not.toHaveBeenCalled();
+		expect(next.getAttribute("src")).toBe("https://site.workers.dev/menu#hours");
+		act(() => next.dispatchEvent(new Event("load")));
+		expect(
+			screen.getByRole("combobox", { name: "Choose page, current page /menu#hours" }),
+		).toBeTruthy();
+	});
+
 	it("leaves a live-site view alone when the agent reloads the draft", async () => {
 		const user = userEvent.setup();
 		const { rerender } = render(
@@ -1510,6 +1769,34 @@ describe("preview shell", () => {
 		// No load follows a fragment change, so the next load is a link clicked inside the site.
 		act(() => frame.dispatchEvent(new Event("load")));
 		expect(address().getAttribute("aria-label")).toBe("Choose page, current page Live site");
+	});
+
+	it("reloads the page it shows when asked for the same address with a fragment", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady buildComplete />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/");
+
+		// A new fragment only scrolls the page it shows.
+		await goTo(user, "/#contact");
+		expect(screen.getByTitle("Site preview")).toBe(frame);
+		expect(frame.src).toBe(`${url}#contact`);
+		report(frame, url, "/#contact");
+
+		// The same address again would only scroll too, so a new frame loads it.
+		await goTo(user, "/#contact");
+		const next = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		expect(next).not.toBe(frame);
+		expect(next.getAttribute("src")).toBe(`${url}#contact`);
+		loaded(next);
+		report(next, url, "/#contact");
+		expect(
+			screen.getByRole("combobox", { name: "Choose page, current page /#contact" }),
+		).toBeTruthy();
+		await user.click(screen.getByRole("button", { name: "Back" }));
+		expect(next.src).toBe(url);
 	});
 
 	it("shows non-ASCII addresses decoded and finds them by their decoded name", async () => {
