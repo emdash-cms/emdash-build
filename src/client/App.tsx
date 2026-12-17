@@ -29,6 +29,7 @@ import {
 	setupAnswerForDetails,
 	withoutEmptyReplies,
 } from "./components/BuildDetails.js";
+import type { PreviewBuild } from "./components/PreviewBrowser.js";
 import { PreviewPanel, usePreviewTabs } from "./components/PreviewPanel.js";
 import { ResizeHandle } from "./components/ResizeHandle.js";
 import { DeployCard, type DeployInfo } from "./components/DeployCard.js";
@@ -60,7 +61,11 @@ import {
 	upsertActiveProject,
 	withoutLiveFlags,
 } from "./recent-projects.js";
-import { initialGenerationForDisplay, isInitialGenerationActive } from "./initial-generation.js";
+import {
+	initialGenerationForDisplay,
+	isInitialGenerationActive,
+	projectInitialGeneration,
+} from "./initial-generation.js";
 import { useProjectListRefresh } from "./use-project-refresh.js";
 import { useSandboxHeartbeat } from "./sandbox-heartbeat.js";
 import { toasts } from "./toasts.js";
@@ -83,6 +88,7 @@ const CLAIM_WINDOW_MS = 60 * 60 * 1000;
 const PENDING_PROJECT_CREATION_KEY = "emdash-build:pending-project-creation";
 const RECENT_PROJECTS_KEY = "emdash-build:recent-projects";
 const SIDEBAR_OPEN_KEY = "emdash-build:sidebar-open";
+const NO_PARTS: PreviewBuild["parts"] = [];
 
 function readSidebarOpen(): boolean {
 	try {
@@ -646,6 +652,7 @@ function AppInner({
 	const [suggestions, setSuggestions] = useState<BuilderState["suggestions"]>();
 	const [initialGeneration, setInitialGeneration] = useState<InitialGeneration>();
 	const [buildDurationMs, setBuildDurationMs] = useState<number>();
+	const [buildStartedAt, setBuildStartedAt] = useState<number>();
 	const [previewRestarting, setPreviewRestarting] = useState(false);
 	const [slotWait, setSlotWait] = useState<BuilderState["sandboxWait"]>();
 	const [sandboxPaused, setSandboxPaused] = useState(false);
@@ -854,6 +861,7 @@ function AppInner({
 			setInitialGeneration(state.initialGeneration);
 			const buildStart = state.milestones?.buildStarting;
 			const buildEnd = state.milestones?.complete;
+			setBuildStartedAt(typeof buildStart === "number" ? buildStart : undefined);
 			setBuildDurationMs(
 				typeof buildStart === "number" && typeof buildEnd === "number" && buildEnd >= buildStart
 					? buildEnd - buildStart
@@ -1479,6 +1487,36 @@ function AppInner({
 			serverTurnActive,
 		],
 	);
+	// The first build's parts and brief, for the live build view in the Site tab.
+	const initialGenerationParts = useMemo(
+		() =>
+			displayedInitialGeneration
+				? projectInitialGeneration(replyMessages, displayedInitialGeneration)?.message.parts
+				: undefined,
+		[replyMessages, displayedInitialGeneration],
+	);
+	const initialBrief = useMemo(() => {
+		if (!displayedInitialGeneration) return undefined;
+		const prompt = replyMessages.find((message) => message.id === displayedInitialGeneration.id);
+		const text = prompt?.parts
+			.flatMap((part) => (part.type === "text" ? [part.text] : []))
+			.join("\n")
+			.trim();
+		return text || undefined;
+	}, [replyMessages, displayedInitialGeneration]);
+	const previewBuild = useMemo<PreviewBuild | undefined>(
+		() =>
+			displayedInitialGeneration
+				? {
+						status: displayedInitialGeneration.status,
+						parts: initialGenerationParts ?? NO_PARTS,
+						statusLine: status || undefined,
+						startedAt: buildStartedAt,
+						brief: initialBrief,
+					}
+				: undefined,
+		[displayedInitialGeneration, initialGenerationParts, status, buildStartedAt, initialBrief],
+	);
 	const { select: selectPreviewTab, close: closePreviewTab } = previewTabs;
 	const activityShown = Boolean(detailsId) && previewTabs.active === "build";
 	const openDetails = useCallback(
@@ -1867,6 +1905,7 @@ function AppInner({
 									onCheckRouteSnapshot={checkPreviewRoute}
 									slotWait={slotWait}
 									paused={sandboxPaused && !resumingPreview && !provisionError}
+									build={previewBuild}
 								/>
 							</div>
 						</div>

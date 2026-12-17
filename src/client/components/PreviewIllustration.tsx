@@ -16,7 +16,9 @@ import { createIso, depthSort, extent, type Box, type Faces, type Iso } from "..
  * scenes share one scale and one set of shading roles:
  *
  * - build: a sandbox bed with a page on it. A part that drops onto the page is
- *   being added; a part hovering high and dashed has not been added yet.
+ *   being added; a part hovering high and dashed has not been added yet. While
+ *   the first build runs, seated parts are milestones it has reached and the
+ *   next one keeps dropping into place.
  * - restore: the same bed with the saved site's archive in front. Parts rise
  *   out of the page as the site comes back; sunk flush means stored.
  * - queue: a rack of build slots, each raised block a site using one. One block
@@ -24,6 +26,7 @@ import { createIso, depthSort, extent, type Box, type Faces, type Iso } from "..
  */
 export type PreviewIllustrationState =
 	| "preparing"
+	| "building"
 	| "needsChat"
 	| "error"
 	| "opening"
@@ -136,6 +139,7 @@ const PREVIEW_ILLUSTRATION_HEIGHT = Math.max(...Object.values(FRAMES).map((frame
 
 const SCENE_OF: Record<PreviewIllustrationState, SceneId> = {
 	preparing: "build",
+	building: "build",
 	needsChat: "build",
 	error: "build",
 	opening: "restore",
@@ -146,13 +150,22 @@ const SCENE_OF: Record<PreviewIllustrationState, SceneId> = {
 	busy: "queue",
 };
 
+/** Parts on the page, which is also the most milestones `built` can count. */
+export const BUILD_PARTS = PARTS.length;
+
 export function PreviewIllustration({
 	state,
 	ahead,
+	built = 0,
+	fill = false,
 }: {
 	state: PreviewIllustrationState;
 	/** Sites ahead of this one in the build-slot queue, when known. */
 	ahead?: number;
+	/** For "building": milestones reached, each a part seated on the page. */
+	built?: number;
+	/** Fill the parent's height instead of the waiting screens' fixed box. */
+	fill?: boolean;
 }) {
 	const scene = SCENE_OF[state];
 	const box = useRef<HTMLDivElement>(null);
@@ -161,15 +174,16 @@ export function PreviewIllustration({
 	return (
 		<div
 			ref={box}
-			className="flex w-full shrink-0 items-center justify-center"
+			className={cx("flex w-full shrink-0 items-center justify-center", fill && "h-full")}
 			// Shrinks in a short frame (the scroll area is a size container), so
 			// the heading and its button stay in view.
-			style={{ height: `min(${PREVIEW_ILLUSTRATION_HEIGHT}px, 40cqh)` }}
+			style={fill ? undefined : { height: `min(${PREVIEW_ILLUSTRATION_HEIGHT}px, 40cqh)` }}
 			data-illustration={state}
+			data-built={state === "building" ? built : undefined}
 			aria-hidden="true"
 		>
 			{scene === "build" ? (
-				<BuildScene state={state} live={live} />
+				<BuildScene state={state} live={live} built={built} />
 			) : scene === "restore" ? (
 				<RestoreScene state={state} live={live} />
 			) : (
@@ -199,7 +213,7 @@ function useReducedMotion() {
  * Whether an element is on screen. A display:none ancestor, such as a hidden
  * tab, reports false. Without IntersectionObserver it stays true.
  */
-function useOnScreen(ref: RefObject<Element | null>) {
+export function useOnScreen(ref: RefObject<Element | null>) {
 	const [onScreen, setOnScreen] = useState(true);
 	useEffect(() => {
 		const element = ref.current;
@@ -337,7 +351,7 @@ function partDetail(k: Iso, { id, box: b }: Part) {
 	}
 }
 
-type Light = "off" | "blink" | "danger";
+type Light = "off" | "on" | "blink" | "danger";
 
 /** The bed's paths in one frame: the slab, its vents, light and port, and the page on it. */
 function bedPaths(k: Iso) {
@@ -359,6 +373,7 @@ function Bed({ paths, light }: { paths: ReturnType<typeof bedPaths>; light: Ligh
 			<path
 				className={cx(
 					"iso-light",
+					light === "on" && "is-on",
 					light === "blink" && "is-on iso-blink",
 					light === "danger" && "is-danger",
 				)}
@@ -389,11 +404,26 @@ const BUILD = (() => {
 	};
 })();
 const BUILD_STEPS = PARTS.length + 12;
+/** The next part drops on step 1 and rests until the loop starts again. */
+const NEXT_PART_STEPS = 10;
 
 type DropAt = "up" | "seat" | "hover" | "gone";
 
-function BuildScene({ state, live }: { state: PreviewIllustrationState; live: boolean }) {
+function BuildScene({
+	state,
+	live,
+	built,
+}: {
+	state: PreviewIllustrationState;
+	live: boolean;
+	built: number;
+}) {
+	const building = state === "building";
+	const reached = Math.max(0, Math.min(PARTS.length, Math.floor(built)));
+	const waiting = building && reached < PARTS.length;
+	const reduced = useReducedMotion();
 	const tick = useLoop(BUILD_STEPS, state === "preparing", live);
+	const nextTick = useLoop(NEXT_PART_STEPS, waiting, live);
 	// Unfinished: the first parts are in, the next one waits above its place,
 	// and the rest are outlines on the page.
 	const atOf = (index: number): DropAt =>
@@ -405,14 +435,36 @@ function BuildScene({ state, live }: { state: PreviewIllustrationState; live: bo
 					: index === 2
 						? "hover"
 						: "gone"
-				: tick > index
-					? "seat"
-					: "up";
+				: building
+					? index < reached
+						? "seat"
+						: index > reached
+							? "gone"
+							: // Without motion the next part waits above its place.
+								reduced
+								? "hover"
+								: nextTick > 0
+									? "seat"
+									: "up"
+					: tick > index
+						? "seat"
+						: "up";
 	return (
-		<Svg scene="build" reset={state === "preparing" && tick === 0}>
+		<Svg
+			scene="build"
+			reset={(state === "preparing" && tick === 0) || (waiting && !reduced && nextTick === 0)}
+		>
 			<Bed
 				paths={BUILD.bed}
-				light={state === "error" ? "danger" : state === "preparing" ? "blink" : "off"}
+				light={
+					state === "error"
+						? "danger"
+						: state === "preparing" || waiting
+							? "blink"
+							: building
+								? "on"
+								: "off"
+				}
 			/>
 			{BUILD.parts.map(({ part, index, outline }) =>
 				atOf(index) === "gone" ? <path key={part.id} className="iso-dash" d={outline} /> : null,
