@@ -442,6 +442,184 @@ describe("preview shell", () => {
 		vi.useRealTimers();
 	});
 
+	it("replaces an Admin page without the bridge with an error screen and a retry", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		// The browser's own error page, or a response that is not an Admin page.
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		const alert = screen.getByRole("alert");
+		expect(alert.textContent).toContain("Admin couldn't load");
+		expect(alert.textContent).toContain("The editor isn't responding.");
+		expect(drawnScene()).toBe("error");
+		expect(screen.getByRole("combobox", { name: /Admin unavailable/ })).toBeTruthy();
+
+		const setSrc = vi.spyOn(admin, "src", "set");
+		act(() => within(alert).getByRole("button", { name: "Try again" }).click());
+		expect(setSrc).toHaveBeenCalledWith(adminSignIn(url, "/_emdash/admin"));
+		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("waits for the page the sign-in page opens before calling Admin unreachable", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		const signInPage = "/_emdash/api/auth/dev-bypass?redirect=/_emdash/admin";
+
+		report(admin, url, signInPage, { doc: "sign-in" });
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(5000));
+		expect(screen.queryByRole("alert")).toBeNull();
+		report(admin, url, "/_emdash/admin", { doc: "home" });
+		await act(async () => vi.advanceTimersByTimeAsync(30_000));
+		expect(screen.queryByRole("alert")).toBeNull();
+
+		// The page it opens is not an Admin page (a 503 while the editor starts, say).
+		await act(async () => screen.getByRole("button", { name: "Reload preview" }).click());
+		report(admin, url, signInPage, { doc: "sign-in-1" });
+		loaded(admin);
+		report(admin, url, signInPage, { type: "navigating", doc: "sign-in-1" });
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(screen.getByRole("alert").textContent).toContain("Admin couldn't load");
+
+		// A sign-in page that never moves on is unreachable too, after the longer wait.
+		act(() => within(screen.getByRole("alert")).getByRole("button", { name: "Try again" }).click());
+		report(admin, url, signInPage, { doc: "sign-in-2" });
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(19_000));
+		expect(screen.queryByRole("alert")).toBeNull();
+		await act(async () => vi.advanceTimersByTimeAsync(2000));
+		expect(screen.getByRole("alert").textContent).toContain("Admin couldn't load");
+		vi.useRealTimers();
+	});
+
+	it("covers a failed Admin page while the editor restarts, then tries again once", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		// Not the browser's error page, and not an error either: the editor is coming back.
+		expect(screen.queryByRole("alert")).toBeNull();
+		expect(screen.getByRole("status").textContent).toContain("Waking the editor");
+		expect(drawnScene()).toBe("opening");
+
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady />);
+		expect(setSrc).toHaveBeenCalledOnce();
+		expect(setSrc).toHaveBeenCalledWith(adminSignIn(url, "/_emdash/admin"));
+		rerender(<Panel url={url} cmsReady previewRestarting={false} />);
+		expect(setSrc).toHaveBeenCalledOnce();
+		vi.useRealTimers();
+	});
+
+	it("retries a failed sign-in once the editor wakes, but not a failed restore", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady reopenState="waking" />);
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/login", { doc: "login" });
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/login", { doc: "login-2" });
+		expect(screen.getByRole("status").textContent).toContain("Waking the editor");
+
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady reopenState="failed" />);
+		expect(setSrc).not.toHaveBeenCalled();
+		rerender(<Panel url={url} cmsReady reopenState="waking" />);
+		rerender(<Panel url={url} cmsReady reopenState="ready" />);
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(url, "/_emdash/admin"));
+		vi.useRealTimers();
+	});
+
+	it("shows a full build queue rather than a waking editor on Admin", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		rerender(<Panel url={url} cmsReady reopenState="waking" slotWait={{ ahead: 2 }} />);
+		const status = screen.getByRole("status");
+		expect(status.textContent).toContain("Waiting for a free build slot");
+		expect(status.textContent).toContain("2 sites ahead of yours.");
+		expect(drawnScene()).toBe("queued");
+		vi.useRealTimers();
+	});
+
+	it("leaves a working Admin alone while and after its editor restarts", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin", { doc: "home" });
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		expect(screen.queryByText("Waking the editor")).toBeNull();
+		rerender(<Panel url={url} cmsReady />);
+		expect(setSrc).not.toHaveBeenCalled();
+	});
+
+	it("does not retry a paused Admin when its editor stops waking", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		rerender(<Panel url={url} cmsReady previewRestarting paused />);
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady paused />);
+		expect(setSrc).not.toHaveBeenCalled();
+		expect(admin.src).toBe("about:blank");
+		vi.useRealTimers();
+	});
+
+	it("leaves a working Admin usable when a navigation keeps its page", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/settings/backups", { doc: "app" });
+		// A download link, or a "Leave site?" prompt the user cancels: the page stays.
+		report(admin, url, "/_emdash/admin/settings/backups", { type: "navigating", doc: "app" });
+		await act(async () => vi.advanceTimersByTimeAsync(30_000));
+		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("offers the restore's retry on an open Admin when the saved site can't be restored", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const retry = vi.fn();
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		rerender(
+			<Panel url={url} cmsReady buildComplete reopenState="failed" onRetryRecovery={retry} />,
+		);
+		const alert = screen.getByRole("alert");
+		expect(alert.textContent).toContain("Couldn't restore this saved site");
+		await user.click(within(alert).getByRole("button", { name: "Retry" }));
+		expect(retry).toHaveBeenCalledOnce();
+	});
+
 	it("keeps Admin disabled until CMS setup, then switches between their frames", async () => {
 		const user = userEvent.setup();
 		const { rerender } = render(<Panel url="https://example.test/" />);
@@ -997,7 +1175,7 @@ describe("preview shell", () => {
 		expect(setSrc).toHaveBeenCalledOnce();
 	});
 
-	it("lets a reload sign Admin in by itself again straight away", async () => {
+	it("says when signing in to Admin does not hold, and signs in again on request", async () => {
 		vi.useFakeTimers({ toFake: ["performance"] });
 		const user = userEvent.setup();
 		const url = "https://4321-p-t.example.test/";
@@ -1005,15 +1183,29 @@ describe("preview shell", () => {
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
 		loaded(admin);
-		report(admin, url, "/_emdash/admin/login", { doc: "login" });
+		report(admin, url, "/_emdash/admin/media", { doc: "media" });
+		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fmedia", {
+			doc: "login",
+		});
 		loaded(admin);
-		report(admin, url, "/_emdash/admin/login", { doc: "login-2" });
-		expect(currentAdminPage()).toBe("/_emdash/admin/login");
+		expect(screen.queryByRole("alert")).toBeNull();
+		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fmedia", {
+			doc: "login-2",
+		});
 
-		await user.click(screen.getByRole("button", { name: "Reload preview" }));
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/login"));
+		// Not EmDash's passkey login, which the builder cannot use.
+		const alert = screen.getByRole("alert");
+		expect(alert.textContent).toContain("Couldn't sign in to Admin");
+		expect(drawnScene()).toBe("error");
+		expect(screen.getByRole("combobox", { name: /Admin unavailable/ })).toBeTruthy();
+		expect(isDisabled(screen.getByRole("button", { name: "Reload preview" }))).toBe(true);
+
+		await user.click(within(alert).getByRole("button", { name: "Sign in again" }));
+		// The page it was meant to reach, not the login page.
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/media"));
+		expect(screen.queryByRole("alert")).toBeNull();
 		loaded(admin);
-		// The reload confirms its entry, even when it is redirected elsewhere.
+		// Signing in again on request may also sign in by itself straight away.
 		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fusers", {
 			doc: "login-3",
 		});
@@ -1021,7 +1213,26 @@ describe("preview shell", () => {
 		loaded(admin);
 		report(admin, url, "/_emdash/admin/users", { doc: "users" });
 		expect(currentAdminPage()).toBe("/_emdash/admin/users");
+		// The retry confirmed its entry instead of adding one.
 		expect(isDisabled(screen.getByRole("button", { name: "Back" }))).toBe(true);
+	});
+
+	it("lets Admin's reload settle on its entry through a redirect", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin", { doc: "home" });
+		report(admin, url, "/_emdash/admin/old-page", { doc: "home" });
+		await user.click(screen.getByRole("button", { name: "Reload preview" }));
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/old-page"));
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/new-page", { doc: "new" });
+		expect(currentAdminPage()).toBe("/_emdash/admin/new-page");
+		await user.click(screen.getByRole("button", { name: "Back" }));
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
 	});
 
 	it("keeps Admin's history when it signs in again after signing out", async () => {

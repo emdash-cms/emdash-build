@@ -211,7 +211,10 @@ export function PreviewBrowser({
 	const staleRetries = useRef({ path: "", count: 0 });
 	const [routes, setRoutes] = useState<Map<string, PreviewLink>>(() => new Map());
 	const [loading, setLoading] = useState(false);
-	const [frameStatus, setFrameStatus] = useState<"loading" | "ready" | "error">("loading");
+	/** `signin`: Admin landed on EmDash's login page again, so signing in is not holding. */
+	const [frameStatus, setFrameStatus] = useState<"loading" | "ready" | "error" | "signin">(
+		"loading",
+	);
 	const bridgeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	const [refreshing, setRefreshing] = useState(false);
 	/** The deployed site has no bridge, so its in-page navigation cannot be followed. */
@@ -219,6 +222,8 @@ export function PreviewBrowser({
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	/** True once the current document's injected bridge has reported in. */
 	const bridgeReady = useRef(false);
+	/** The frame shows the sign-in page, which moves on to the requested page by itself. */
+	const signingIn = useRef(false);
 	const targetRef = useRef(target);
 	targetRef.current = target;
 	const urlRef = useRef(url);
@@ -280,6 +285,7 @@ export function PreviewBrowser({
 			return;
 		}
 		bridgeReady.current = false;
+		signingIn.current = false;
 		clearTimeout(bridgeTimer.current);
 		setFrameStatus("loading");
 		expectingLoad.current = true;
@@ -378,6 +384,8 @@ export function PreviewBrowser({
 			setLoading(false);
 			if (
 				!bridgeReady.current &&
+				// Not Admin: a download link or a cancelled "Leave site?" prompt starts a
+				// navigation that never replaces its page, and the page still works.
 				kind === "site" &&
 				targetRef.current === "draft" &&
 				(buildComplete || reopenState)
@@ -443,12 +451,16 @@ export function PreviewBrowser({
 			if (!message) return;
 			if (message.type === "navigating") {
 				bridgeReady.current = false;
+				signingIn.current = false;
 				clearTimeout(bridgeTimer.current);
 				setFrameStatus("loading");
 				setLoading(true);
 				return;
 			}
-			if (message.path.startsWith("/_emdash/api/auth/dev-bypass")) return;
+			if (message.path.startsWith("/_emdash/api/auth/dev-bypass")) {
+				signingIn.current = true;
+				return;
+			}
 			const signInTarget = kind === "admin" ? adminSignInTarget(message.path) : undefined;
 			// A login page reporting while the app's own load is under way is the page being left.
 			if (signInTarget && expectingLoad.current) {
@@ -477,9 +489,16 @@ export function PreviewBrowser({
 				return;
 			}
 			bridgeReady.current = true;
+			signingIn.current = false;
 			clearTimeout(bridgeTimer.current);
-			setFrameStatus("ready");
 			setLoading(false);
+			if (signInTarget) {
+				// Signing in again did not hold. Say so, rather than show a login the builder
+				// cannot use, and keep the entry it was meant to reach for the next attempt.
+				setFrameStatus("signin");
+				return;
+			}
+			setFrameStatus("ready");
 			setHistory((current) => recordPreviewReport(current, message.path, message.replace));
 			if (kind === "admin") return;
 			setPageTitle(message.title);
@@ -571,13 +590,17 @@ export function PreviewBrowser({
 
 	const onFrameLoad = useCallback(() => {
 		setLoading(false);
-		if (kind === "site" && targetRef.current === "draft" && !bridgeReady.current) {
+		// Admin and the draft always carry the bridge; a page without it is an error page.
+		const watched = () => kind === "admin" || targetRef.current === "draft";
+		if (watched() && !bridgeReady.current) {
 			clearTimeout(bridgeTimer.current);
-			bridgeTimer.current = setTimeout(() => {
-				if (!bridgeReady.current && targetRef.current === "draft") {
-					setFrameStatus("error");
-				}
-			}, BRIDGE_GRACE_MS);
+			bridgeTimer.current = setTimeout(
+				() => {
+					if (!bridgeReady.current && watched()) setFrameStatus("error");
+				},
+				// The sign-in page moves on by itself; give the page it opens time to arrive.
+				signingIn.current ? LOADING_TIMEOUT_MS : BRIDGE_GRACE_MS,
+			);
 		}
 		if (!expectingLoad.current && kind === "site" && targetRef.current === "live") {
 			setLivePathUnknown(true);
@@ -603,11 +626,46 @@ export function PreviewBrowser({
 		target === "draft" &&
 		Boolean(frameBase) &&
 		(buildComplete || reopenState !== undefined);
+	const editorWaking =
+		(previewRestarting || reopenState === "waking" || reopenState === "unknown") &&
+		needsEditor &&
+		Boolean(url);
+	// Admin's own trouble once its editor is up: a page without the bridge, or a sign-in that did not hold.
+	const adminFallback =
+		kind !== "admin" || !frameBase
+			? undefined
+			: reopenState === "failed" || reopenState === "unknown" || reopenState === "needsChat"
+				? reopenState
+				: frameStatus === "ready"
+					? undefined
+					: editorWaking
+						? "waking"
+						: frameStatus === "error" || frameStatus === "signin"
+							? frameStatus
+							: undefined;
+	// A page that failed while the editor restarted gets another try once it is back,
+	// unless waking failed, or the frame is unloaded for a pause or already loading something else.
+	const wasWaking = useRef(editorWaking);
+	useEffect(() => {
+		const woke = wasWaking.current && !editorWaking;
+		wasWaking.current = editorWaking;
+		if (
+			woke &&
+			kind === "admin" &&
+			(frameStatus === "error" || frameStatus === "signin") &&
+			reopenState !== "failed" &&
+			reopenState !== "needsChat" &&
+			!pausedFrameRef.current &&
+			!expectingLoad.current
+		) {
+			reloadFrame();
+		}
+	}, [editorWaking, kind, frameStatus, reopenState, reloadFrame]);
 	const fallback =
 		pausedFrame && frameBase
 			? "paused"
 			: !draftFallback
-				? undefined
+				? adminFallback
 				: reopenState === "failed" || reopenState === "unknown" || reopenState === "needsChat"
 					? reopenState
 					: frameStatus === "ready"
@@ -618,14 +676,11 @@ export function PreviewBrowser({
 								? "error"
 								: "loading";
 	const savedPreview = draftFallback && reopenState === "waking" && frameStatus === "ready";
-	const editorWaking =
-		(previewRestarting || reopenState === "waking" || reopenState === "unknown") &&
-		needsEditor &&
-		Boolean(url);
 	const previewBlocked =
 		editorWaking ||
 		fallback === "failed" ||
 		fallback === "error" ||
+		fallback === "signin" ||
 		fallback === "needsChat" ||
 		fallback === "paused";
 	const addressLabel =
@@ -637,8 +692,10 @@ export function PreviewBrowser({
 					? "Site not ready"
 					: fallback === "paused"
 						? "Preview paused"
-						: fallback === "failed" || fallback === "error"
-							? "Preview unavailable"
+						: fallback === "failed" || fallback === "error" || fallback === "signin"
+							? kind === "admin"
+								? "Admin unavailable"
+								: "Preview unavailable"
 							: !frameBase
 								? "Preparing preview…"
 								: livePathHidden
@@ -658,15 +715,17 @@ export function PreviewBrowser({
 	const illustration: PreviewIllustrationState = fallback
 		? fallback === "needsChat" || fallback === "paused" || fallback === "error"
 			? fallback
-			: fallback === "failed"
-				? slotsBusy
-					? "busy"
-					: "failed"
-				: fallback === "unknown"
-					? "reconnecting"
-					: queueText
-						? "queued"
-						: "opening"
+			: fallback === "signin"
+				? "error"
+				: fallback === "failed"
+					? slotsBusy
+						? "busy"
+						: "failed"
+					: fallback === "unknown"
+						? "reconnecting"
+						: queueText
+							? "queued"
+							: "opening"
 		: slotsBusy
 			? "busy"
 			: queueText
@@ -869,7 +928,11 @@ export function PreviewBrowser({
 						) : null}
 						{fallback ? (
 							<div
-								role={fallback === "failed" || fallback === "error" ? "alert" : "status"}
+								role={
+									fallback === "failed" || fallback === "error" || fallback === "signin"
+										? "alert"
+										: "status"
+								}
 								className="absolute inset-0 overflow-y-auto bg-surface-raised [container-type:size]"
 							>
 								<div className="flex min-h-full flex-col items-center justify-center px-5 py-5 text-center">
@@ -883,13 +946,19 @@ export function PreviewBrowser({
 													? "Every build slot is busy"
 													: fallback === "failed"
 														? "Couldn't restore this saved site"
-														: fallback === "error"
-															? "Preview couldn't load"
-															: fallback === "unknown"
-																? "Still reconnecting"
-																: queueText
-																	? "Waiting for a free build slot"
-																	: "Opening your site"}
+														: fallback === "signin"
+															? "Couldn't sign in to Admin"
+															: fallback === "error"
+																? kind === "admin"
+																	? "Admin couldn't load"
+																	: "Preview couldn't load"
+																: fallback === "unknown"
+																	? "Still reconnecting"
+																	: kind === "admin" && fallback === "waking" && !queueText
+																		? "Waking the editor"
+																		: queueText
+																			? "Waiting for a free build slot"
+																			: "Opening your site"}
 									</h2>
 									<p className="mt-1 max-w-xs text-sm text-text-secondary">
 										{fallback === "needsChat"
@@ -900,28 +969,43 @@ export function PreviewBrowser({
 													? "Your site is safe. Try again in a few minutes."
 													: fallback === "failed"
 														? "The editor couldn't be restored. Try again or check Logs for details."
-														: fallback === "error"
-															? "The site isn't responding yet. Try reloading this page."
-															: fallback === "unknown"
-																? "The connection dropped while your site was waking. It may still be restoring."
-																: queueText
-																	? `${queueText} Your saved site opens as soon as a slot is free.`
-																	: "Waking the editor and restoring your saved site. This can take a moment."}
+														: fallback === "signin"
+															? "The editor didn't keep the sign-in. Try again or check Logs for details."
+															: fallback === "error"
+																? kind === "admin"
+																	? "The editor isn't responding. Try again or check Logs for details."
+																	: "The site isn't responding yet. Try reloading this page."
+																: fallback === "unknown"
+																	? "The connection dropped while your site was waking. It may still be restoring."
+																	: kind === "admin" && fallback === "waking" && !queueText
+																		? "Admin opens as soon as the editor is ready."
+																		: queueText
+																			? `${queueText} Your saved site opens as soon as a slot is free.`
+																			: "Waking the editor and restoring your saved site. This can take a moment."}
 									</p>
 									{fallback === "needsChat" ? null : fallback === "failed" ||
 									  fallback === "unknown" ||
 									  fallback === "error" ||
+									  fallback === "signin" ||
 									  fallback === "paused" ? (
 										<button
 											type="button"
-											onClick={fallback === "error" ? reloadFrame : onRetryRecovery}
+											onClick={
+												fallback === "error" || fallback === "signin"
+													? reloadFrame
+													: onRetryRecovery
+											}
 											className="primary-button mt-5 min-h-9 px-4 text-sm"
 										>
-											{fallback === "error"
-												? "Reload preview"
-												: fallback === "paused"
-													? "Resume"
-													: "Retry"}
+											{fallback === "signin"
+												? "Sign in again"
+												: fallback === "error"
+													? kind === "admin"
+														? "Try again"
+														: "Reload preview"
+													: fallback === "paused"
+														? "Resume"
+														: "Retry"}
 										</button>
 									) : null}
 								</div>
