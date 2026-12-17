@@ -103,9 +103,11 @@ export function isQuickTunnel(url: string | undefined): boolean {
 	}
 }
 
-/** Same document, new fragment: the browser scrolls without a load event. */
-function isFragmentChange(from: string | undefined, to: string): boolean {
-	if (!from || from === to) return false;
+/**
+ * Sending a frame that shows `from` to `to` only scrolls it: `to` has a fragment and is otherwise
+ * the same URL. The document stays, even the same URL with the same fragment.
+ */
+function onlyScrolls(from: string, to: string): boolean {
 	const before = new URL(from);
 	const after = new URL(to);
 	if (!after.hash) return false;
@@ -295,10 +297,37 @@ export function PreviewBrowser({
 		return login.href;
 	}, [kind, path, url]);
 
-	const loadFrame = useCallback((href: string) => {
+	/**
+	 * Bumping `key` swaps in a new frame that opens `src`. React sets `src` before it inserts the
+	 * frame, so the new frame loads no blank page first.
+	 */
+	const [frameMount, setFrameMount] = useState<{ key: number; src?: string }>({ key: 0 });
+	// With no frame shown, the next one starts blank, not on a page a replaced frame opened.
+	if (!frameBase && frameMount.src) setFrameMount({ key: frameMount.key });
+	/** A new frame replaces this one at the next render; until then, loads go to the new frame. */
+	const replacingFrame = useRef(false);
+	useLayoutEffect(() => {
+		replacingFrame.current = false;
+	}, [frameMount.key]);
+
+	/**
+	 * Load `href` in the frame. `elsewhere`: the frame shows no page of this site, because it is
+	 * new, unloaded for a pause, or showing the other site, so setting its src always loads.
+	 */
+	const loadFrame = useCallback((href: string, { elsewhere = false } = {}) => {
 		const iframe = iframeRef.current;
 		if (!iframe) return;
-		if (isFragmentChange(knownHrefRef.current, href)) {
+		const shown = elsewhere ? null : knownHrefRef.current;
+		// Whether setting `href` would only scroll the page. When the app cannot tell which page
+		// of this site the frame shows, any URL with a fragment might.
+		const scrolls =
+			shown === null
+				? false
+				: shown === undefined
+					? Boolean(new URL(href).hash)
+					: onlyScrolls(shown, href);
+		if (scrolls && shown && shown !== href && !replacingFrame.current) {
+			// A new fragment on a page the app knows: the browser scrolls it, with no load to wait for.
 			iframe.src = href;
 			return;
 		}
@@ -311,6 +340,13 @@ export function PreviewBrowser({
 		setLoading(true);
 		leavingDoc.current = lastDoc.current;
 		sentWhileDown.current = editorWakingRef.current;
+		if (scrolls || replacingFrame.current) {
+			// The page must load again, a failed one say, but setting its own URL would only
+			// scroll it. A new frame always loads, and keeps the fragment.
+			replacingFrame.current = true;
+			setFrameMount(({ key }) => ({ key: key + 1, src: href }));
+			return;
+		}
 		iframe.src = href;
 	}, []);
 
@@ -349,6 +385,7 @@ export function PreviewBrowser({
 
 	// The iframe's src is owned imperatively: in-page navigation must never
 	// be overwritten by a React re-render, and reload must keep the route.
+	// React only gives a replacement frame its first page.
 	// The draft site and Admin both need the editor's container; the live site does not.
 	const pausedFrame = paused && (kind === "admin" || target === "draft");
 	const pausedFrameRef = useRef(pausedFrame);
@@ -367,7 +404,7 @@ export function PreviewBrowser({
 			return;
 		}
 		pendingFirstLoad.current = undefined;
-		loadFrame(firstLoad);
+		loadFrame(firstLoad, { elsewhere: true });
 		// Only a frame base change (draft/live, project) reloads here.
 	}, [frameBase]);
 
@@ -384,7 +421,7 @@ export function PreviewBrowser({
 		unloadedForPause.current = false;
 		const href = pendingFirstLoad.current ?? currentLoadHrefRef.current;
 		pendingFirstLoad.current = undefined;
-		if (href) loadFrame(href);
+		if (href) loadFrame(href, { elsewhere: true });
 	}, [pausedFrame, loadFrame]);
 
 	/** Bumped when the editor comes back to a draft page that did not load. */
@@ -507,7 +544,7 @@ export function PreviewBrowser({
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
 			const iframe = iframeRef.current;
-			if (!iframe || event.source !== iframe.contentWindow) return;
+			if (!iframe || event.source !== iframe.contentWindow || replacingFrame.current) return;
 			if (event.origin !== frameOriginRef.current) return;
 			const message = parsePreviewBridgeMessage(event.data);
 			if (!message) return;
@@ -653,6 +690,8 @@ export function PreviewBrowser({
 	}, [kind, target, url, onRefreshRoute, reloadFrame]);
 
 	const onFrameLoad = useCallback(() => {
+		// The frame being replaced finished something late; the new frame's load is the one awaited.
+		if (replacingFrame.current) return;
 		setLoading(false);
 		// Admin and the draft always carry the bridge; a page without it is an error page.
 		const watched = () => kind === "admin" || targetRef.current === "draft";
@@ -990,7 +1029,9 @@ export function PreviewBrowser({
 					>
 						<div className="h-full bg-surface-raised" inert={Boolean(fallback || savedPageOnly)}>
 							<iframe
+								key={frameMount.key}
 								ref={iframeRef}
+								src={frameMount.src}
 								title={kind === "site" ? "Site preview" : "Admin"}
 								onLoad={onFrameLoad}
 								className="h-full w-full border-0 bg-surface-raised"
