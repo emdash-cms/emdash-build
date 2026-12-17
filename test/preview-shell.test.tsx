@@ -526,6 +526,329 @@ describe("preview shell", () => {
 		expect(drawnScene()).toBe("queued");
 	});
 
+	it("loads a draft page that failed while the editor restarted once it is back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		const setSrc = vi.spyOn(frame, "src", "set");
+
+		// The editor is back, but its reload broadcast was lost (a dropped socket, say).
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		// Not the failed page's error screen, even before the retry starts.
+		expect(screen.queryByRole("alert")).toBeNull();
+		expect(screen.getByRole("status").textContent).toContain("Opening your site");
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
+		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("retries a draft page still checking for its bridge when the editor comes back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		const setSrc = vi.spyOn(frame, "src", "set");
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
+		vi.useRealTimers();
+	});
+
+	it("shows no error when the editor comes back late in a draft page's bridge grace", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(400));
+		const setSrc = vi.spyOn(frame, "src", "set");
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		await act(async () => vi.advanceTimersByTimeAsync(220));
+		expect(screen.queryByRole("alert")).toBeNull();
+		await act(async () => vi.advanceTimersByTimeAsync(100));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
+		vi.useRealTimers();
+	});
+
+	it("tries once more when a page asked for while the editor was down fails after it is back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(
+			<Panel url={url} cmsReady buildComplete previewRestarting paused />,
+		);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		const setSrc = vi.spyOn(frame, "src", "set");
+		// Resuming loads the page at once, while the editor is still starting.
+		rerender(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		// Its "starting" answer arrives after the editor is back.
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(700));
+		expect(screen.queryByRole("alert")).toBeNull();
+		await act(async () => vi.advanceTimersByTimeAsync(300));
+		expect(setSrc).toHaveBeenCalledTimes(2);
+
+		// Once only: a page that fails again with the editor up is an error.
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(screen.getByRole("alert").textContent).toContain("Preview couldn't load");
+		expect(setSrc).toHaveBeenCalledTimes(2);
+		vi.useRealTimers();
+	});
+
+	it("retries an Admin page still in its bridge grace when the editor comes back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(400));
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady />);
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(url, "/_emdash/admin"));
+		await act(async () => vi.advanceTimersByTimeAsync(300));
+		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("lets an Admin sign-in page on its way to Admin finish when the editor comes back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady reopenState="waking" />);
+		report(admin, url, "/_emdash/api/auth/dev-bypass?redirect=/_emdash/admin", { doc: "sign-in" });
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(400));
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady reopenState="ready" />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).not.toHaveBeenCalled();
+		vi.useRealTimers();
+	});
+
+	it("retries once a page asked for while the editor was down that never answers before the timeout", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(
+			<Panel url={url} cmsReady buildComplete previewRestarting paused />,
+		);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		const setSrc = vi.spyOn(frame, "src", "set");
+		await act(async () => vi.advanceTimersByTimeAsync(20_000));
+		await act(async () => vi.advanceTimersByTimeAsync(300));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
+		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("does not reload a draft page a navigation started while the editor was down kept", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/", { title: "Home", doc: "home" });
+		// A download link, or a "Leave site?" prompt the user cancels: the page stays.
+		report(frame, url, "/", { type: "navigating", doc: "home" });
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		const setSrc = vi.spyOn(frame, "src", "set");
+		await act(async () => vi.advanceTimersByTimeAsync(20_000));
+		await act(async () => vi.advanceTimersByTimeAsync(300));
+		expect(setSrc).not.toHaveBeenCalled();
+		vi.useRealTimers();
+	});
+
+	it("does not retry a page asked for during a restore that then failed", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(
+			<Panel url={url} cmsReady buildComplete reopenState="waking" paused />,
+		);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="failed" />);
+		const setSrc = vi.spyOn(frame, "src", "set");
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(700));
+		await act(async () => vi.advanceTimersByTimeAsync(300));
+		expect(setSrc).not.toHaveBeenCalled();
+		vi.useRealTimers();
+	});
+
+	it("retries a saved page whose reload went out while the editor was down", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/", { title: "Home" });
+		rerender(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
+		rerender(<Panel url={url} cmsReady buildComplete previewRestarting reloadKey={1} />);
+		await act(async () => vi.advanceTimersByTimeAsync(300));
+		expect(postMessage).toHaveBeenCalledOnce();
+
+		rerender(<Panel url={url} cmsReady buildComplete reloadKey={1} />);
+		const setSrc = vi.spyOn(frame, "src", "set");
+		// The reload's "starting" answer lands after the editor is back.
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(700));
+		await act(async () => vi.advanceTimersByTimeAsync(300));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
+		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("leaves a working Admin page a cancelled navigation kept when the editor restarts", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/settings/backups", { doc: "app" });
+		// A "Leave site?" prompt the user cancels: the page, and its unsaved edits, stay.
+		report(admin, url, "/_emdash/admin/settings/backups", { type: "navigating", doc: "app" });
+		await act(async () => vi.advanceTimersByTimeAsync(30_000));
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		rerender(<Panel url={url} cmsReady />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).not.toHaveBeenCalled();
+		vi.useRealTimers();
+	});
+
+	it("does not sign a paused Admin in again when an answer from before the pause fails", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady previewRestarting paused />);
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		rerender(<Panel url={url} cmsReady />);
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady paused />);
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc.mock.calls).toEqual([["about:blank"]]);
+		vi.useRealTimers();
+	});
+
+	it("retries Admin when the page it replaced reports leaving after the editor is back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin", { doc: "home" });
+		rerender(<Panel url={url} cmsReady previewRestarting paused />);
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		rerender(<Panel url={url} cmsReady />);
+		report(admin, url, "/_emdash/admin", { type: "navigating", doc: "home" });
+		const setSrc = vi.spyOn(admin, "src", "set");
+		loaded(admin);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(url, "/_emdash/admin"));
+		expect(screen.queryByRole("alert")).toBeNull();
+		vi.useRealTimers();
+	});
+
+	it("loads a failed draft page once when the editor's reload broadcast follows its return", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		const setSrc = vi.spyOn(frame, "src", "set");
+
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		await act(async () => vi.advanceTimersByTimeAsync(50));
+		rerender(<Panel url={url} cmsReady buildComplete reloadKey={1} />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(url);
+		vi.useRealTimers();
+	});
+
+	it("does not load a reopened page again that the editor's reload is already refreshing", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/", { title: "Home" });
+		const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
+		const setSrc = vi.spyOn(frame, "src", "set");
+
+		// The restore broadcasts its reload, then finishes connecting the CMS before it returns.
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="waking" reloadKey={1} />);
+		await act(async () => vi.advanceTimersByTimeAsync(400));
+		expect(postMessage).toHaveBeenCalledOnce();
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="ready" reloadKey={1} />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(postMessage).toHaveBeenCalledOnce();
+		expect(setSrc).not.toHaveBeenCalled();
+		vi.useRealTimers();
+	});
+
+	it("does not load a draft page the editor paused just after coming back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		const setSrc = vi.spyOn(frame, "src", "set");
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		rerender(<Panel url={url} cmsReady buildComplete paused />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc.mock.calls).toEqual([["about:blank"]]);
+		vi.useRealTimers();
+	});
+
+	it("leaves a shown draft page alone when the editor comes back", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/", { title: "Home" });
+		const setSrc = vi.spyOn(frame, "src", "set");
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).not.toHaveBeenCalled();
+		vi.useRealTimers();
+	});
+
+	it("does not retry the draft when waking ends in a failed restore", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		const setSrc = vi.spyOn(frame, "src", "set");
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="failed" />);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(setSrc).not.toHaveBeenCalled();
+		expect(screen.getByRole("alert").textContent).toContain("Couldn't restore this saved site");
+		vi.useRealTimers();
+	});
+
 	it("replaces an Admin page without the bridge with an error screen and a retry", async () => {
 		vi.useFakeTimers();
 		const url = "https://4321-p-t.example.test/";
