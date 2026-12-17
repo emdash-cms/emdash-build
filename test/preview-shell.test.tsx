@@ -360,7 +360,7 @@ describe("preview shell", () => {
 				}),
 			);
 		});
-		expect(screen.getByText("Saved preview")).toBeTruthy();
+		expect(screen.queryByText("Opening your site")).toBeNull();
 		expect(screen.getByRole("status").textContent).toBe("Waking editor");
 		const admin = screen.getByRole("tab", { name: "Admin" });
 		expect(admin.getAttribute("aria-disabled")).toBe("true");
@@ -391,7 +391,8 @@ describe("preview shell", () => {
 			);
 		});
 		expect(screen.queryByText("Opening your site")).toBeNull();
-		expect(screen.getByText("Saved preview")).toBeTruthy();
+		expect(screen.queryByText("Saved preview")).toBeNull();
+		// Its links and forms would fail while the editor is down.
 		expect(frame.closest("[inert]")).toBeTruthy();
 	});
 
@@ -474,7 +475,7 @@ describe("preview shell", () => {
 		vi.useRealTimers();
 	});
 
-	it("keeps a shown page as a saved preview while the editor restarts", () => {
+	it("keeps a shown page on screen, holding still, while the editor restarts", () => {
 		const url = "https://4321-project-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -482,23 +483,25 @@ describe("preview shell", () => {
 		report(frame, url, "/work", { title: "Work" });
 
 		rerender(<Panel url={url} cmsReady buildComplete previewRestarting />);
-		expect(screen.getByText("Saved preview")).toBeTruthy();
+		// The address bar says the editor is waking; nothing covers the site itself.
+		expect(screen.getByText("Waking editor…")).toBeTruthy();
+		expect(screen.queryByText("Waking the editor")).toBeNull();
+		expect(screen.queryByText("Saved preview")).toBeNull();
 		expect(frame.closest("[inert]")).toBeTruthy();
 		expect(screen.queryByRole("alert")).toBeNull();
 
 		rerender(<Panel url={url} cmsReady buildComplete />);
-		expect(screen.queryByText("Saved preview")).toBeNull();
 		expect(frame.closest("[inert]")).toBeNull();
 	});
 
-	it("keeps a page shown during the first build as a saved preview while the editor restarts", () => {
+	it("keeps a page shown during the first build on screen while the editor restarts", () => {
 		const url = "https://4321-project-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
 		report(frame, url, "/", { title: "Home" });
 		rerender(<Panel url={url} cmsReady previewRestarting />);
-		expect(screen.getByText("Saved preview")).toBeTruthy();
+		expect(screen.queryByText("Waking the editor")).toBeNull();
 		expect(frame.closest("[inert]")).toBeTruthy();
 	});
 
@@ -512,7 +515,6 @@ describe("preview shell", () => {
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
 		expect(screen.queryByText("Waking the editor")).toBeNull();
-		expect(screen.queryByText("Saved preview")).toBeNull();
 		expect(screen.queryByText("Waking editor…")).toBeNull();
 		expect(frame.closest("[inert]")).toBeNull();
 	});
@@ -1282,7 +1284,7 @@ describe("preview shell", () => {
 			await act(() => vi.advanceTimersByTimeAsync(60_000));
 			expect(postMessage).not.toHaveBeenCalled();
 			expect(onCheckRouteSnapshot).not.toHaveBeenCalled();
-			expect(screen.getByText("Saved preview")).toBeTruthy();
+			expect(screen.queryByText("Waking the editor")).toBeNull();
 
 			rerender(<Panel {...props} />);
 			await act(() => vi.advanceTimersByTimeAsync(2500));

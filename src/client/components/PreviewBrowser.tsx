@@ -748,8 +748,9 @@ export function PreviewBrowser({
 							: frameStatus === "error"
 								? "error"
 								: "loading";
-	// What the frame shows while the editor is down is the page as it was, not the live site.
-	const savedPreview = kind === "site" && !fallback && editorWaking && frameStatus === "ready";
+	// The page shown while the editor is down is the saved one: its links and forms would fail
+	// and be lost, so it holds still until the editor is back. The address bar says why.
+	const savedPageOnly = kind === "site" && !fallback && editorWaking && frameStatus === "ready";
 	const previewBlocked =
 		editorWaking ||
 		fallback === "failed" ||
@@ -987,7 +988,7 @@ export function PreviewBrowser({
 					<div
 						className={`relative h-full overflow-hidden bg-surface-raised transition-[width,border-radius] duration-200 ${activeViewport.frame}`}
 					>
-						<div className="h-full bg-surface-raised" inert={Boolean(fallback || savedPreview)}>
+						<div className="h-full bg-surface-raised" inert={Boolean(fallback || savedPageOnly)}>
 							<iframe
 								ref={iframeRef}
 								title={kind === "site" ? "Site preview" : "Admin"}
@@ -995,11 +996,6 @@ export function PreviewBrowser({
 								className="h-full w-full border-0 bg-surface-raised"
 							/>
 						</div>
-						{savedPreview ? (
-							<span className="pointer-events-none absolute top-5 left-5 rounded-full border border-border bg-surface-raised px-2.5 py-1 text-xs font-medium text-text-secondary shadow-sm">
-								Saved preview
-							</span>
-						) : null}
 						{fallback ? (
 							<div
 								role={
