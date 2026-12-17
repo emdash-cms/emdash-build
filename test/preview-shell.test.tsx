@@ -18,6 +18,22 @@ function Panel(props: Omit<ComponentProps<typeof PreviewPanel>, "tabs">) {
 	return <PreviewPanel {...props} tabs={tabs} />;
 }
 
+/** The frame finished loading a document, as the browser reports it. */
+function loaded(frame: HTMLIFrameElement) {
+	act(() => frame.dispatchEvent(new Event("load")));
+}
+
+/** The URL that signs Admin in and lands on `path`. */
+function adminSignIn(url: string, path: string) {
+	return `${url}_emdash/api/auth/dev-bypass?redirect=${encodeURIComponent(path).replaceAll("%2F", "/")}`;
+}
+
+/** The Admin page its address bar names. */
+function currentAdminPage() {
+	const name = screen.getByRole("combobox", { name: /^Choose page/ }).getAttribute("aria-label");
+	return name?.replace(/^Choose page, current page /, "");
+}
+
 function report(frame: HTMLIFrameElement, url: string, path: string, data: object = {}) {
 	act(() => {
 		window.dispatchEvent(
@@ -915,8 +931,189 @@ describe("preview shell", () => {
 			}),
 		).toBeTruthy();
 
+		// Stepping back signs in again, so a lapsed session cannot strand it on a login.
 		await user.click(screen.getByRole("button", { name: "Back" }));
-		expect(admin.src).toBe(`${url}_emdash/admin`);
+		expect(admin.src).toBe(`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`);
+	});
+
+	it("signs Admin in again on every reload, including after the editor resumes", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		report(admin, url, "/_emdash/admin");
+		report(admin, url, "/_emdash/admin/content/posts?status=draft");
+		const postMessage = vi.spyOn(admin.contentWindow!, "postMessage");
+		const signedIn = `${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin/content/posts%3Fstatus%3Ddraft`;
+
+		await user.click(screen.getByRole("button", { name: "Reload preview" }));
+		// Not an in-page reload, which would keep a lapsed session.
+		expect(postMessage).not.toHaveBeenCalled();
+		expect(admin.src).toBe(signedIn);
+
+		report(admin, url, "/_emdash/admin/content/posts?status=draft");
+		rerender(<Panel url={url} cmsReady paused />);
+		expect(admin.src).toBe("about:blank");
+		rerender(<Panel url={url} cmsReady />);
+		expect(admin.src).toBe(signedIn);
+	});
+
+	it("signs in again by itself when Admin lands on EmDash's login page", async () => {
+		vi.useFakeTimers({ toFake: ["performance"] });
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/media", { doc: "media" });
+
+		// The session lapsed: EmDash sent the frame to its login page.
+		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fmedia", {
+			doc: "login",
+		});
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/media"));
+		const setSrc = vi.spyOn(admin, "src", "set");
+		// The same login page reports again before it is replaced; that is not a second failure.
+		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fmedia", {
+			doc: "login",
+		});
+		expect(setSrc).not.toHaveBeenCalled();
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/media", { doc: "media-2" });
+		expect(currentAdminPage()).toBe("/_emdash/admin/media");
+
+		// Back on the login page straight after: signing in did not hold, and another try would loop.
+		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fmedia", {
+			doc: "login-2",
+		});
+		expect(setSrc).not.toHaveBeenCalled();
+
+		// After a while it tries again.
+		vi.advanceTimersByTime(15_000);
+		report(admin, url, "/_emdash/admin/login/", { doc: "login-3" });
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		expect(setSrc).toHaveBeenCalledOnce();
+	});
+
+	it("lets a reload sign Admin in by itself again straight away", async () => {
+		vi.useFakeTimers({ toFake: ["performance"] });
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/login", { doc: "login" });
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/login", { doc: "login-2" });
+		expect(currentAdminPage()).toBe("/_emdash/admin/login");
+
+		await user.click(screen.getByRole("button", { name: "Reload preview" }));
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/login"));
+		loaded(admin);
+		// The reload confirms its entry, even when it is redirected elsewhere.
+		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fusers", {
+			doc: "login-3",
+		});
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/users"));
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/users", { doc: "users" });
+		expect(currentAdminPage()).toBe("/_emdash/admin/users");
+		expect(isDisabled(screen.getByRole("button", { name: "Back" }))).toBe(true);
+	});
+
+	it("keeps Admin's history when it signs in again after signing out", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin", { doc: "app" });
+		report(admin, url, "/_emdash/admin/settings", { doc: "app" });
+
+		// Signing out loads the login page, which reports as it parses and again
+		// once loaded; its own load can land before the sign-in page's.
+		report(admin, url, "/_emdash/admin/login", { doc: "login" });
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/login", { doc: "login", replace: true });
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		loaded(admin);
+		report(admin, url, "/_emdash/admin", { doc: "home" });
+		expect(currentAdminPage()).toBe("/_emdash/admin");
+
+		await user.click(screen.getByRole("button", { name: "Back" }));
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/settings"));
+		// The user's own step may sign in by itself again, however recent the last time.
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/login", { doc: "login-2" });
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+	});
+
+	it("follows the user's Back over a login page that was still reporting", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		report(admin, url, "/_emdash/admin", { doc: "app" });
+		report(admin, url, "/_emdash/admin/media", { doc: "app" });
+		report(admin, url, "/_emdash/admin/settings", { doc: "app" });
+
+		await user.click(screen.getByRole("button", { name: "Back" }));
+		const back = adminSignIn(url, "/_emdash/admin/media");
+		expect(admin.src).toBe(back);
+		// A sign-out's login page reports late, after the user's Back began, and
+		// finishes loading (and reports again) before the Back's page arrives.
+		report(admin, url, "/_emdash/admin/login", { doc: "login" });
+		expect(admin.src).toBe(back);
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/login", { doc: "login", replace: true });
+		expect(admin.src).toBe(back);
+		loaded(admin);
+		report(admin, url, "/_emdash/admin/media", { doc: "media" });
+		expect(currentAdminPage()).toBe("/_emdash/admin/media");
+		await user.click(screen.getByRole("button", { name: "Forward" }));
+		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/settings"));
+	});
+
+	it("returns to the Admin only from the login page's redirect", async () => {
+		vi.useFakeTimers({ toFake: ["performance"] });
+		const user = userEvent.setup();
+		const url = "https://4321-p-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		loaded(admin);
+		const home = adminSignIn(url, "/_emdash/admin");
+		let doc = 0;
+		for (const redirect of [
+			"https://elsewhere.test/_emdash/admin",
+			"//elsewhere.test/_emdash/admin",
+			"/work",
+			"/_emdash/api/content",
+			"/_emdash/admin/../api/content",
+			"/_emdash/administrator",
+			"/_emdash/admin/login",
+			"/_emdash/admin/login/?redirect=/_emdash/admin/media",
+		]) {
+			vi.advanceTimersByTime(15_000);
+			report(admin, url, `/_emdash/admin/login?redirect=${encodeURIComponent(redirect)}`, {
+				doc: `login-${doc++}`,
+			});
+			expect(admin.src, redirect).toBe(home);
+			loaded(admin);
+		}
+		// Admin pages that only start like the login page are not it.
+		vi.advanceTimersByTime(15_000);
+		const setSrc = vi.spyOn(admin, "src", "set");
+		report(admin, url, "/_emdash/admin/login-settings", { doc: "settings" });
+		report(admin, url, "/_emdash/admin/content/login", { doc: "settings" });
+		expect(setSrc).not.toHaveBeenCalled();
 	});
 
 	it("keeps Admin in front while the editor restarts, and falls back to Site without the CMS", async () => {
@@ -950,7 +1147,8 @@ describe("preview shell", () => {
 
 		rerender(<Panel url={url} cmsReady buildComplete />);
 		expect(site.src).toBe(url);
-		expect(admin.src).toBe(`${url}_emdash/admin`);
+		// The editor restarted, so Admin signs in again on its way back.
+		expect(admin.src).toBe(`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`);
 	});
 
 	it("reloads the draft for the agent without touching a mounted Admin", async () => {
