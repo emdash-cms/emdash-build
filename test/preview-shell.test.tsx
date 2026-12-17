@@ -8,6 +8,11 @@ import { PreviewPanel, usePreviewTabs } from "../src/client/components/PreviewPa
 
 type User = ReturnType<typeof userEvent.setup>;
 
+/** The scene the preview's placeholder or overlay is drawing. */
+function drawnScene() {
+	return document.querySelector("[data-illustration]")?.getAttribute("data-illustration");
+}
+
 function Panel(props: Omit<ComponentProps<typeof PreviewPanel>, "tabs">) {
 	const tabs = usePreviewTabs();
 	return <PreviewPanel {...props} tabs={tabs} />;
@@ -207,6 +212,49 @@ describe("preview shell", () => {
 		expect(screen.getByRole("alert").textContent).not.toContain("Couldn't restore");
 	});
 
+	it("draws the scene that matches each waiting or error heading", () => {
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel />);
+		expect(drawnScene()).toBe("preparing");
+		rerender(<Panel slotWait={{ ahead: 2 }} />);
+		expect(drawnScene()).toBe("queued");
+		rerender(<Panel slotWait={{ gaveUp: true }} />);
+		expect(drawnScene()).toBe("busy");
+
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		expect(screen.getByRole("status").textContent).toContain("Opening your site");
+		expect(drawnScene()).toBe("opening");
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
+		expect(drawnScene()).toBe("opening");
+		rerender(
+			<Panel url={url} cmsReady buildComplete reopenState="waking" slotWait={{ ahead: 1 }} />,
+		);
+		expect(drawnScene()).toBe("queued");
+		// A waking site whose slot wait gave up is still headed "Opening your site".
+		rerender(
+			<Panel url={url} cmsReady buildComplete reopenState="waking" slotWait={{ gaveUp: true }} />,
+		);
+		expect(screen.getByRole("status").textContent).toContain("Opening your site");
+		expect(drawnScene()).toBe("opening");
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="unknown" />);
+		expect(drawnScene()).toBe("reconnecting");
+		rerender(
+			<Panel url={url} cmsReady buildComplete reopenState="unknown" slotWait={{ gaveUp: true }} />,
+		);
+		expect(screen.getByRole("status").textContent).toContain("Still reconnecting");
+		expect(drawnScene()).toBe("reconnecting");
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="failed" />);
+		expect(drawnScene()).toBe("failed");
+		rerender(
+			<Panel url={url} cmsReady buildComplete reopenState="failed" slotWait={{ gaveUp: true }} />,
+		);
+		expect(drawnScene()).toBe("busy");
+		rerender(<Panel url={url} cmsReady buildComplete reopenState="needsChat" />);
+		expect(drawnScene()).toBe("needsChat");
+		rerender(<Panel url={url} cmsReady buildComplete paused />);
+		expect(drawnScene()).toBe("paused");
+	});
+
 	it("unloads a paused preview and offers to resume it", async () => {
 		const user = userEvent.setup();
 		const url = "https://4321-project-token.example.test/";
@@ -370,6 +418,7 @@ describe("preview shell", () => {
 		act(() => frame.dispatchEvent(new Event("load")));
 		await act(async () => vi.advanceTimersByTimeAsync(1000));
 		expect(screen.getByRole("alert").textContent).toContain("Preview couldn't load");
+		expect(drawnScene()).toBe("error");
 		act(() =>
 			within(screen.getByRole("alert")).getByRole("button", { name: "Reload preview" }).click(),
 		);

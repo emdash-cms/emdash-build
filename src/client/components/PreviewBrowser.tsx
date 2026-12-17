@@ -1,6 +1,5 @@
 import { ArrowClockwise } from "@phosphor-icons/react/ArrowClockwise";
 import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
-import { Browser } from "@phosphor-icons/react/Browser";
 import { CaretDown } from "@phosphor-icons/react/CaretDown";
 import { CaretLeft } from "@phosphor-icons/react/CaretLeft";
 import { CaretRight } from "@phosphor-icons/react/CaretRight";
@@ -36,6 +35,7 @@ import {
 	type PreviewHistory,
 } from "../preview-history.js";
 import { PreviewAddressBar } from "./PreviewAddressBar.js";
+import { PreviewIllustration, type PreviewIllustrationState } from "./PreviewIllustration.js";
 
 type Viewport = "desktop" | "tablet" | "mobile";
 
@@ -585,6 +585,24 @@ export function PreviewBrowser({
 				: ahead === 0
 					? "Yours is next."
 					: `${ahead} ${ahead === 1 ? "site" : "sites"} ahead of yours.`;
+	// Follows the headings below: the overlay's when there is a fallback, else the placeholder's.
+	const illustration: PreviewIllustrationState = fallback
+		? fallback === "needsChat" || fallback === "paused" || fallback === "error"
+			? fallback
+			: fallback === "failed"
+				? slotsBusy
+					? "busy"
+					: "failed"
+				: fallback === "unknown"
+					? "reconnecting"
+					: queueText
+						? "queued"
+						: "opening"
+		: slotsBusy
+			? "busy"
+			: queueText
+				? "queued"
+				: "preparing";
 	const navBlocked = !frameBase || previewBlocked;
 	const showEdit = kind === "site" && target === "draft" && cmsReady && buildComplete && editHref;
 	const editDisabled = loading || previewBlocked || Boolean(fallback) || !bridgeReady.current;
@@ -783,15 +801,10 @@ export function PreviewBrowser({
 						{fallback ? (
 							<div
 								role={fallback === "failed" || fallback === "error" ? "alert" : "status"}
-								className="absolute inset-0 overflow-y-auto bg-surface-raised"
+								className="absolute inset-0 overflow-y-auto bg-surface-raised [container-type:size]"
 							>
 								<div className="flex min-h-full flex-col items-center justify-center px-5 py-5 text-center">
-									<div
-										className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-border bg-surface-sunken text-text-secondary shadow-sm"
-										aria-hidden="true"
-									>
-										<Browser size={24} />
-									</div>
+									<PreviewIllustration state={illustration} ahead={ahead} />
 									<h2 className="mt-4 text-base font-semibold text-text-primary">
 										{fallback === "needsChat"
 											? "Continue in chat"
@@ -841,41 +854,29 @@ export function PreviewBrowser({
 													? "Resume"
 													: "Retry"}
 										</button>
-									) : (
-										<div className="mt-5 flex gap-1.5" aria-hidden="true">
-											{[0, 1, 2].map((index) => (
-												<span
-													key={index}
-													className="size-1.5 animate-[status-pulse_1.4s_ease-in-out_infinite] rounded-full bg-accent motion-reduce:animate-none"
-													style={{ animationDelay: `${index * 0.2}s` }}
-												/>
-											))}
-										</div>
-									)}
+									) : null}
 								</div>
 							</div>
 						) : null}
 					</div>
 				) : (
-					<div className="flex flex-1 flex-col items-center justify-center gap-4 bg-surface-raised">
-						<div className="flex gap-1.5" aria-hidden="true">
-							<span className="h-1.5 w-1.5 animate-[status-pulse_1.4s_ease-in-out_infinite] rounded-full bg-text-tertiary" />
-							<span className="h-1.5 w-1.5 animate-[status-pulse_1.4s_ease-in-out_infinite] rounded-full bg-text-tertiary [animation-delay:0.2s]" />
-							<span className="h-1.5 w-1.5 animate-[status-pulse_1.4s_ease-in-out_infinite] rounded-full bg-text-tertiary [animation-delay:0.4s]" />
-						</div>
-						<div className="text-center">
-							<p className="text-sm font-medium text-text-secondary">
-								{slotsBusy
-									? "Every build slot is busy"
-									: queueText
-										? "Waiting for a free build slot"
-										: "Preparing your site"}
-							</p>
-							<p className="mt-1 text-xs text-text-tertiary">
-								{slotsBusy
-									? "Send a message to try again in a few minutes."
-									: `${queueText ? `${queueText} ` : ""}The preview will appear here automatically.`}
-							</p>
+					<div className="min-h-0 flex-1 overflow-y-auto bg-surface-raised [container-type:size]">
+						<div className="flex min-h-full flex-col items-center justify-center gap-4 px-5 py-5">
+							<PreviewIllustration state={illustration} ahead={ahead} />
+							<div className="text-center">
+								<p className="text-sm font-medium text-text-secondary">
+									{slotsBusy
+										? "Every build slot is busy"
+										: queueText
+											? "Waiting for a free build slot"
+											: "Preparing your site"}
+								</p>
+								<p className="mt-1 text-xs text-text-tertiary">
+									{slotsBusy
+										? "Send a message to try again in a few minutes."
+										: `${queueText ? `${queueText} ` : ""}The preview will appear here automatically.`}
+								</p>
+							</div>
 						</div>
 					</div>
 				)}

@@ -1289,6 +1289,175 @@ because these rules sit in the components layer. */
 	animation: preview-reveal 0.55s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+/* Isometric preview illustrations (PreviewIllustration.tsx). One stroke width;
+faces take their tone from their role. Only the accent and the small danger
+light carry a hue. */
+.iso {
+	--iso-surface: var(--color-surface-raised);
+	--iso-ink: var(--color-text-primary);
+	--iso-accent: var(--color-accent);
+	--iso-danger: var(--color-danger);
+	--iso-top: var(--iso-surface);
+	--iso-left: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 3%);
+	--iso-right: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 7%);
+	--iso-edge: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 32%);
+	--iso-etch: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 16%);
+	fill: none;
+	stroke-width: 1;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+/* In the dark the tops stay lightest, so the light still comes from above. */
+:root[data-mode="dark"] .iso {
+	--iso-top: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 9%);
+	--iso-left: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 4%);
+	--iso-right: color-mix(in oklab, var(--iso-surface), black 8%);
+	--iso-edge: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 40%);
+	--iso-etch: color-mix(in oklab, var(--iso-surface), var(--iso-ink) 22%);
+}
+
+.iso path {
+	vector-effect: non-scaling-stroke;
+	transition:
+		fill 0.3s ease,
+		stroke 0.3s ease;
+}
+
+.iso .is-accent {
+	--iso-top: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 8%);
+	--iso-left: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 16%);
+	--iso-right: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 26%);
+	--iso-edge: var(--iso-accent);
+	--iso-etch: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 45%);
+}
+
+:root[data-mode="dark"] .iso .is-accent {
+	--iso-top: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 34%);
+	--iso-left: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 24%);
+	--iso-right: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 15%);
+	--iso-edge: color-mix(in oklab, var(--iso-accent), white 20%);
+	--iso-etch: color-mix(in oklab, var(--iso-surface), var(--iso-accent) 70%);
+}
+
+/* Not there yet: outlines only, dashed. */
+.iso .is-ghost {
+	--iso-left: var(--iso-top);
+	--iso-right: var(--iso-top);
+}
+
+.iso .is-ghost :is(.iso-edges, .iso-top),
+.iso .is-dashed {
+	stroke-dasharray: 2.5 2;
+}
+
+.iso-left {
+	fill: var(--iso-left);
+}
+
+.iso-right {
+	fill: var(--iso-right);
+}
+
+.iso-top {
+	fill: var(--iso-top);
+	stroke: var(--iso-edge);
+}
+
+.iso-edges,
+.iso-line {
+	stroke: var(--iso-edge);
+}
+
+.iso-etch {
+	stroke: var(--iso-etch);
+}
+
+.iso-dash {
+	stroke: var(--iso-etch);
+	stroke-dasharray: 2.5 2;
+}
+
+.iso-light {
+	fill: var(--iso-etch);
+}
+
+.iso-light.is-on {
+	fill: var(--iso-accent);
+}
+
+.iso-light.is-busy {
+	fill: var(--iso-edge);
+}
+
+.iso-light.is-danger {
+	fill: var(--iso-danger);
+}
+
+.iso-move {
+	transition:
+		transform 0.45s cubic-bezier(0.2, 0.8, 0.2, 1),
+		opacity 0.12s linear;
+}
+
+/* A part keeps the accent while it falls and settles to neutral as it lands. */
+.iso-move[data-at="seat"] path {
+	transition-delay: 0.35s;
+}
+
+/* A loop's first step puts every part back at once, without motion. */
+.iso[data-reset] :is(.iso-move, .iso-move path) {
+	transition: none;
+}
+
+.iso-pulse {
+	fill: var(--iso-accent);
+	opacity: 0;
+	animation: iso-pulse 1.5s linear infinite;
+}
+
+.iso-blink {
+	animation: iso-blink 1.4s ease-in-out infinite;
+}
+
+.iso-bob {
+	animation: iso-bob 3.2s ease-in-out infinite;
+}
+
+@keyframes iso-pulse {
+	12%,
+	80% {
+		opacity: 1;
+	}
+	to {
+		opacity: 0;
+		transform: var(--iso-travel);
+	}
+}
+
+@keyframes iso-blink {
+	50% {
+		opacity: 0.3;
+	}
+}
+
+@keyframes iso-bob {
+	50% {
+		transform: translateY(var(--iso-bob));
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.iso-move {
+		transition: none;
+	}
+	.iso-pulse,
+	.iso-blink,
+	.iso-bob {
+		animation: none;
+	}
+}
+
 /* Respect reduced motion */
 @media (prefers-reduced-motion: reduce) {
 	.landing-title,
