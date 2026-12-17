@@ -442,6 +442,90 @@ describe("preview shell", () => {
 		vi.useRealTimers();
 	});
 
+	it("says the editor is waking, not that the preview failed, while it restarts", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		render(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		// The preview's "starting" answer carries no bridge, and a load can hang past its timeout.
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(25_000));
+
+		expect(screen.queryByRole("alert")).toBeNull();
+		const status = screen.getByRole("status");
+		expect(status.textContent).toContain("Waking the editor");
+		expect(status.textContent).toContain("Your site opens as soon as the editor is ready.");
+		// Reloading cannot help until the editor is back.
+		expect(within(status).queryByRole("button")).toBeNull();
+		expect(drawnScene()).toBe("opening");
+		expect(screen.getByText("Waking editor…")).toBeTruthy();
+		vi.useRealTimers();
+	});
+
+	it("covers a draft page that fails while the editor restarts during the first build", async () => {
+		vi.useFakeTimers();
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		loaded(frame);
+		await act(async () => vi.advanceTimersByTimeAsync(1000));
+		expect(screen.getByRole("status").textContent).toContain("Waking the editor");
+		vi.useRealTimers();
+	});
+
+	it("keeps a shown page as a saved preview while the editor restarts", () => {
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/work", { title: "Work" });
+
+		rerender(<Panel url={url} cmsReady buildComplete previewRestarting />);
+		expect(screen.getByText("Saved preview")).toBeTruthy();
+		expect(frame.closest("[inert]")).toBeTruthy();
+		expect(screen.queryByRole("alert")).toBeNull();
+
+		rerender(<Panel url={url} cmsReady buildComplete />);
+		expect(screen.queryByText("Saved preview")).toBeNull();
+		expect(frame.closest("[inert]")).toBeNull();
+	});
+
+	it("keeps a page shown during the first build as a saved preview while the editor restarts", () => {
+		const url = "https://4321-project-token.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/", { title: "Home" });
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		expect(screen.getByText("Saved preview")).toBeTruthy();
+		expect(frame.closest("[inert]")).toBeTruthy();
+	});
+
+	it("leaves the live site alone while the editor restarts", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-project-token.example.test/";
+		const liveUrl = "https://site.workers.dev/";
+		const { rerender } = render(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
+		await chooseTarget(user, "Live");
+		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete previewRestarting />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		expect(screen.queryByText("Waking the editor")).toBeNull();
+		expect(screen.queryByText("Saved preview")).toBeNull();
+		expect(screen.queryByText("Waking editor…")).toBeNull();
+		expect(frame.closest("[inert]")).toBeNull();
+	});
+
+	it("shows a full build queue rather than a waking editor on the Site", () => {
+		const url = "https://4321-project-token.example.test/";
+		render(<Panel url={url} cmsReady buildComplete previewRestarting slotWait={{ ahead: 1 }} />);
+		const status = screen.getByRole("status");
+		expect(status.textContent).toContain("Waiting for a free build slot");
+		expect(status.textContent).toContain("1 site ahead of yours.");
+		expect(drawnScene()).toBe("queued");
+	});
+
 	it("replaces an Admin page without the bridge with an error screen and a retry", async () => {
 		vi.useFakeTimers();
 		const url = "https://4321-p-t.example.test/";
@@ -568,7 +652,8 @@ describe("preview shell", () => {
 		report(admin, url, "/_emdash/admin", { doc: "home" });
 		const setSrc = vi.spyOn(admin, "src", "set");
 		rerender(<Panel url={url} cmsReady previewRestarting />);
-		expect(screen.queryByText("Waking the editor")).toBeNull();
+		const adminPanel = admin.closest<HTMLElement>('[role="tabpanel"]')!;
+		expect(within(adminPanel).queryByText("Waking the editor")).toBeNull();
 		rerender(<Panel url={url} cmsReady />);
 		expect(setSrc).not.toHaveBeenCalled();
 	});

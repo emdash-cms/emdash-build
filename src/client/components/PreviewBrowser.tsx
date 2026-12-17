@@ -661,21 +661,25 @@ export function PreviewBrowser({
 			reloadFrame();
 		}
 	}, [editorWaking, kind, frameStatus, reopenState, reloadFrame]);
+	// A draft page cannot load while the editor wakes or restarts, so that is no error.
+	const draftWaking =
+		kind === "site" && target === "draft" && editorWaking && frameStatus !== "ready";
 	const fallback =
 		pausedFrame && frameBase
 			? "paused"
 			: !draftFallback
-				? adminFallback
+				? (adminFallback ?? (draftWaking && frameBase ? "waking" : undefined))
 				: reopenState === "failed" || reopenState === "unknown" || reopenState === "needsChat"
 					? reopenState
 					: frameStatus === "ready"
 						? undefined
-						: reopenState === "waking"
+						: draftWaking
 							? "waking"
 							: frameStatus === "error"
 								? "error"
 								: "loading";
-	const savedPreview = draftFallback && reopenState === "waking" && frameStatus === "ready";
+	// What the frame shows while the editor is down is the page as it was, not the live site.
+	const savedPreview = kind === "site" && !fallback && editorWaking && frameStatus === "ready";
 	const previewBlocked =
 		editorWaking ||
 		fallback === "failed" ||
@@ -954,7 +958,9 @@ export function PreviewBrowser({
 																	: "Preview couldn't load"
 																: fallback === "unknown"
 																	? "Still reconnecting"
-																	: kind === "admin" && fallback === "waking" && !queueText
+																	: fallback === "waking" &&
+																		  !queueText &&
+																		  (kind === "admin" || reopenState !== "waking")
 																		? "Waking the editor"
 																		: queueText
 																			? "Waiting for a free build slot"
@@ -977,11 +983,15 @@ export function PreviewBrowser({
 																	: "The site isn't responding yet. Try reloading this page."
 																: fallback === "unknown"
 																	? "The connection dropped while your site was waking. It may still be restoring."
-																	: kind === "admin" && fallback === "waking" && !queueText
+																	: fallback === "waking" && !queueText && kind === "admin"
 																		? "Admin opens as soon as the editor is ready."
-																		: queueText
-																			? `${queueText} Your saved site opens as soon as a slot is free.`
-																			: "Waking the editor and restoring your saved site. This can take a moment."}
+																		: fallback === "waking" &&
+																			  !queueText &&
+																			  reopenState !== "waking"
+																			? "Your site opens as soon as the editor is ready."
+																			: queueText
+																				? `${queueText} Your saved site opens as soon as a slot is free.`
+																				: "Waking the editor and restoring your saved site. This can take a moment."}
 									</p>
 									{fallback === "needsChat" ? null : fallback === "failed" ||
 									  fallback === "unknown" ||
