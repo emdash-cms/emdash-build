@@ -84,6 +84,16 @@ export function isPageNavigation(request: Request): boolean {
 	return (request.headers.get("Accept") ?? "").includes("text/html");
 }
 
+/** Set by the Sandbox on its 503 while the container is stopped or its dev server is not listening. */
+export const SANDBOX_STATE_HEADER = "X-EmDash-Sandbox";
+/** Set on a snapshot the preview serves: HIT when current, STALE when content changed since. */
+export const PREVIEW_CACHE_STATE_HEADER = "X-EmDash-Preview-Cache";
+
+/** The editor could not answer: its container is stopped, or its dev server is still starting. */
+export function isEditorDownResponse(response: Response): boolean {
+	return response.status === 503 && response.headers.get(SANDBOX_STATE_HEADER) === "stopped";
+}
+
 export function isCredentialedPreviewRequest(request: Request): boolean {
 	return request.headers.has("Cookie") || request.headers.has("Authorization");
 }

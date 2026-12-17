@@ -224,6 +224,87 @@ describe("Sandbox preview routing", () => {
 		});
 	});
 
+	it("gives a signed-in viewer the last good page while the editor is starting or stopped", async () => {
+		await runInDurableObject(stub(), async (instance) => {
+			const page = "<!doctype html><html><body><h1>Saved home</h1></body></html>";
+			let listening = true;
+			const container = fakeContainer(async () => {
+				if (!listening) {
+					throw new Error("The container is not listening in the TCP address 10.0.0.1:4321");
+				}
+				return new Response(page, { headers: { "Content-Type": "text/html" } });
+			});
+			container.state.running = true;
+			install(instance, container);
+			await instance.exposePort(4321, { hostname: "build.emdashcms.com", token: "tok" });
+			await (await instance.fetch(preview("/", { Accept: "text/html" }))).text();
+			// The Admin tab's sign-in cookie rides along with every Site load on the preview host.
+			const signedIn = { Accept: "text/html", Cookie: "astro-session=s" };
+
+			listening = false;
+			const starting = await instance.fetch(preview("/", signedIn));
+			expect(starting.status).toBe(200);
+			expect(starting.headers.get("X-EmDash-Preview-Cache")).toBe("HIT");
+			expect(await starting.text()).toBe(page);
+
+			container.state.running = false;
+			const stopped = await instance.fetch(preview("/", signedIn));
+			expect(stopped.status).toBe(200);
+			expect(stopped.headers.get("X-EmDash-Preview-Cache")).toBe("HIT");
+			expect(await stopped.text()).toBe(page);
+			expect(container.state.starts).toEqual([]);
+		});
+	});
+
+	it("does not let the site pass its own errors off as the editor being down", async () => {
+		await runInDurableObject(stub(), async (instance) => {
+			const page = "<!doctype html><html><body><h1>Saved home</h1></body></html>";
+			let broken = false;
+			const container = fakeContainer(async () =>
+				broken
+					? new Response("Site error", { status: 503, headers: { "X-EmDash-Sandbox": "stopped" } })
+					: new Response(page, { headers: { "Content-Type": "text/html" } }),
+			);
+			container.state.running = true;
+			install(instance, container);
+			await instance.exposePort(4321, { hostname: "build.emdashcms.com", token: "tok" });
+			await (await instance.fetch(preview("/", { Accept: "text/html" }))).text();
+
+			broken = true;
+			const response = await instance.fetch(
+				preview("/", { Accept: "text/html", Cookie: "astro-session=s" }),
+			);
+			expect(response.status).toBe(503);
+			expect(response.headers.has("X-EmDash-Sandbox")).toBe(false);
+			expect(await response.text()).toBe("Site error");
+		});
+	});
+
+	it("strips the Sandbox's own headers from the site's responses, Location rewrite included", async () => {
+		await runInDurableObject(stub(), async (instance) => {
+			const container = fakeContainer(
+				async () =>
+					new Response(null, {
+						status: 302,
+						headers: {
+							Location: "http://localhost:4321/_emdash/admin/login",
+							"X-EmDash-Sandbox": "stopped",
+							"X-EmDash-Preview-Cache": "STALE",
+						},
+					}),
+			);
+			container.state.running = true;
+			install(instance, container);
+			await instance.exposePort(4321, { hostname: "build.emdashcms.com", token: "tok" });
+
+			const response = await instance.fetch(preview("/_emdash/admin"));
+
+			expect(response.headers.get("Location")).toBe(`https://${HOST}/_emdash/admin/login`);
+			expect(response.headers.has("X-EmDash-Sandbox")).toBe(false);
+			expect(response.headers.has("X-EmDash-Preview-Cache")).toBe(false);
+		});
+	});
+
 	it("relays HMR WebSockets with the upstream handshake", async () => {
 		await runInDurableObject(stub(), async (instance) => {
 			let upstreamServer: WebSocket | undefined;

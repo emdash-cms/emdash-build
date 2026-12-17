@@ -1266,6 +1266,75 @@ describe("preview shell", () => {
 		}
 	});
 
+	it("leaves a saved page still while the editor wakes, then retries it once it is back", async () => {
+		vi.useFakeTimers();
+		try {
+			const url = "https://4321-p-t.example.test/";
+			const onCheckRouteSnapshot = vi.fn(async () => "stale" as const);
+			const props = { url, cmsReady: true, buildComplete: true, onCheckRouteSnapshot };
+			const { rerender } = render(<Panel {...props} previewRestarting />);
+			const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+			loaded(frame);
+			report(frame, url, "/work", { snapshot: "stale" });
+			const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
+
+			// Reloading cannot freshen it while the editor is down; it would only flicker.
+			await act(() => vi.advanceTimersByTimeAsync(60_000));
+			expect(postMessage).not.toHaveBeenCalled();
+			expect(onCheckRouteSnapshot).not.toHaveBeenCalled();
+			expect(screen.getByText("Saved preview")).toBeTruthy();
+
+			rerender(<Panel {...props} />);
+			await act(() => vi.advanceTimersByTimeAsync(2500));
+			expect(postMessage).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not retry a saved page into a frame unloaded for a pause", async () => {
+		vi.useFakeTimers();
+		try {
+			const url = "https://4321-p-t.example.test/";
+			const onCheckRouteSnapshot = vi.fn(async () => "current" as const);
+			const props = { url, cmsReady: true, buildComplete: true, onCheckRouteSnapshot };
+			const { rerender } = render(<Panel {...props} />);
+			const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+			loaded(frame);
+			report(frame, url, "/work", { snapshot: "stale" });
+			const setSrc = vi.spyOn(frame, "src", "set");
+			rerender(<Panel {...props} paused />);
+			// The blank document the pause loaded.
+			const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
+			await act(() => vi.advanceTimersByTimeAsync(60_000));
+			expect(setSrc.mock.calls).toEqual([["about:blank"]]);
+			expect(postMessage).not.toHaveBeenCalled();
+			expect(onCheckRouteSnapshot).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not retry a saved page while its restore has failed", async () => {
+		vi.useFakeTimers();
+		try {
+			const url = "https://4321-p-t.example.test/";
+			const onCheckRouteSnapshot = vi.fn(async () => "stale" as const);
+			const props = { url, cmsReady: true, buildComplete: true, onCheckRouteSnapshot };
+			const { rerender } = render(<Panel {...props} reopenState="waking" />);
+			const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+			loaded(frame);
+			report(frame, url, "/work", { snapshot: "stale" });
+			const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
+			rerender(<Panel {...props} reopenState="failed" />);
+			await act(() => vi.advanceTimersByTimeAsync(60_000));
+			expect(postMessage).not.toHaveBeenCalled();
+			expect(onCheckRouteSnapshot).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("does not claim a route after unfollowable navigation on the live site", async () => {
 		const user = userEvent.setup();
 		render(<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />);

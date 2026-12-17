@@ -451,7 +451,11 @@ export function PreviewBrowser({
 			retries.count = 0;
 			return;
 		}
-		if (kind !== "site" || target !== "draft") return;
+		// A reload cannot freshen it while the editor is down (waking, paused, or not restored);
+		// it would only flicker, or put a page back into a frame unloaded for a pause.
+		const editorDown =
+			editorWaking || pausedFrame || reopenState === "failed" || reopenState === "needsChat";
+		if (kind !== "site" || target !== "draft" || editorDown) return;
 		const documentPath = previewDocumentPath(path);
 		if (retries.path !== documentPath) {
 			retries.path = documentPath;
@@ -488,7 +492,17 @@ export function PreviewBrowser({
 			cancelled = true;
 			clearTimeout(timer);
 		};
-	}, [snapshot, path, kind, target, reportCount, onCheckRouteSnapshot]);
+	}, [
+		snapshot,
+		path,
+		kind,
+		target,
+		editorWaking,
+		pausedFrame,
+		reopenState,
+		reportCount,
+		onCheckRouteSnapshot,
+	]);
 
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
