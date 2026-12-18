@@ -114,7 +114,7 @@ describe("snapshot publishing", () => {
 		}
 	});
 
-	it("publishes through the authenticated HTTP endpoint", async () => {
+	it("publishes once when the owner submits again during snapshot preparation", async () => {
 		const auth = new AccountAuthStore(testEnv.AUTH_DB);
 		const now = Date.now();
 		const attempt = await auth.createLoginAttempt({ returnPath: `/s/${SITE_ID}`, now });
@@ -131,6 +131,8 @@ describe("snapshot publishing", () => {
 			status: "draft",
 			updatedAt: 1,
 		});
+		let duplicate: PublishResult | undefined;
+		const prepare = vi.fn(async () => snapshot());
 		await runInDurableObject(agent, async (instance) => {
 			instance.setState({
 				...instance.state,
@@ -140,9 +142,11 @@ describe("snapshot publishing", () => {
 				persistenceError: "previous checkpoint failed",
 				initialGeneration: { id: "generation", status: "ready" },
 			});
-			(
-				instance as unknown as { prepareStaticSiteSnapshot(): Promise<StaticSiteSnapshot> }
-			).prepareStaticSiteSnapshot = async () => snapshot();
+			prepare.mockImplementationOnce(async () => {
+				duplicate = await instance.publishSiteForOwner(session.ownerKey, "sites.test");
+				return snapshot();
+			});
+			Reflect.set(instance, "prepareStaticSiteSnapshot", prepare);
 		});
 
 		publicationEnv.ENABLE_PUBLIC_PUBLISHING = "true";
@@ -152,7 +156,8 @@ describe("snapshot publishing", () => {
 				headers: { Cookie: `emdash_session=${token}`, Origin: "http://localhost" },
 			}),
 		);
-
+		expect(duplicate).toMatchObject({ ok: false, code: "SITE_BUSY" });
+		expect(prepare).toHaveBeenCalledOnce();
 		expect(response.status).toBe(200);
 		expect(await response.json()).toMatchObject({
 			status: "live",
