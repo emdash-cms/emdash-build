@@ -34,6 +34,11 @@ function toolCallbacks(capturePreview = vi.fn()) {
 	};
 }
 
+/** `pnpm validate` runs; validation also reads the design check's source with another `exec`. */
+const validateRuns = (exec: ReturnType<typeof vi.fn>) =>
+	exec.mock.calls.filter(([command]) => command === "pnpm validate").length;
+const NO_DESIGN_SKILL = { success: true, exitCode: 0, stdout: '{"skill":false}', stderr: "" };
+
 function validatingSandbox(
 	exec: ReturnType<typeof vi.fn>,
 	body = "<!doctype html><html><body><h1>Finished site</h1></body></html>",
@@ -411,8 +416,6 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			};
 		}
 		const passing = () => ({ success: true, exitCode: 0, stdout: "typed", stderr: "" });
-		const validateCalls = (exec: ReturnType<typeof vi.fn>) =>
-			exec.mock.calls.filter(([command]) => command === "pnpm validate").length;
 
 		it("skips the typecheck in a later turn when the source is unchanged", async () => {
 			const typecheckCache = cache();
@@ -428,7 +431,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 			expect(second).toMatchObject({ success: true, typecheckSkipped: true });
 			expect(String(second.stdout)).toContain("unchanged");
-			expect(validateCalls(exec)).toBe(1);
+			expect(validateRuns(exec)).toBe(1);
 			// The rendered crawl still runs: content may have changed.
 			expect(sandbox.fetchPort).toHaveBeenCalledTimes(2);
 		});
@@ -442,7 +445,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			).validate_site.execute as unknown as () => Promise<Record<string, unknown>>;
 
 			await expect(validate()).resolves.toMatchObject({ success: true });
-			expect(validateCalls(exec)).toBe(1);
+			expect(validateRuns(exec)).toBe(1);
 			expect(typecheckCache.recordPassed).toHaveBeenCalledWith(digest("b"));
 		});
 
@@ -529,7 +532,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 				{ ...toolCallbacks(), typecheckCache: cache(digest("c")) } as never,
 			).validate_site.execute as () => Promise<unknown>;
 			await expect(again()).resolves.toMatchObject({ success: true });
-			expect(validateCalls(unreadable.exec)).toBe(1);
+			expect(validateRuns(unreadable.exec)).toBe(1);
 		});
 	});
 
@@ -547,7 +550,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 		expect(first).toMatchObject({ success: true });
 		expect(second).toMatchObject({ success: true, cached: true });
-		expect(exec).toHaveBeenCalledTimes(1);
+		expect(validateRuns(exec)).toBe(1);
 	});
 
 	it("records live block renderer evidence with successful validation", async () => {
@@ -711,12 +714,11 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 	});
 
 	it("reuses unchanged validation errors until the site mutates", async () => {
-		const exec = vi.fn(async () => ({
-			success: false,
-			exitCode: 1,
-			stdout: "type error",
-			stderr: "",
-		}));
+		const exec = vi.fn(async (command: string) =>
+			command === "pnpm validate"
+				? { success: false, exitCode: 1, stdout: "type error", stderr: "" }
+				: NO_DESIGN_SKILL,
+		);
 		const tools = createTools({ exec } as never, toolCallbacks() as never);
 		const validate = tools.validate_site.execute as () => Promise<unknown>;
 
@@ -725,7 +727,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 		expect(first).toMatchObject({ success: false, stdout: "type error" });
 		expect(second).toMatchObject({ success: false, cached: true });
-		expect(exec).toHaveBeenCalledTimes(1);
+		expect(validateRuns(exec)).toBe(1);
 	});
 
 	it("coalesces overlapping preview captures for one revision", async () => {
@@ -851,11 +853,12 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			stdout: string;
 			stderr: string;
 		}) => void;
-		const exec = vi.fn(
-			() =>
-				new Promise((resolve) => {
-					resolveValidation = resolve;
-				}),
+		const exec = vi.fn((command: string) =>
+			command === "pnpm validate"
+				? new Promise((resolve) => {
+						resolveValidation = resolve;
+					})
+				: Promise.resolve(NO_DESIGN_SKILL),
 		);
 		const convergence = new BuildConvergence();
 		const tools = createTools(validatingSandbox(exec) as never, toolCallbacks() as never, {
@@ -864,7 +867,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		const validate = tools.validate_site.execute as () => Promise<unknown>;
 
 		const pending = validate();
-		await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() => expect(validateRuns(exec)).toBe(1));
 		const finishMutation = convergence.beginMutation();
 		resolveValidation({ success: true, exitCode: 0, stdout: "validated", stderr: "" });
 
@@ -880,15 +883,16 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			stdout: string;
 			stderr: string;
 		}) => void;
-		const exec = vi
-			.fn()
-			.mockImplementationOnce(
-				() =>
-					new Promise((resolve) => {
-						resolveValidation = resolve;
-					}),
-			)
-			.mockResolvedValueOnce({ success: false, exitCode: 1, stdout: "current", stderr: "" });
+		const runs = [
+			() =>
+				new Promise((resolve) => {
+					resolveValidation = resolve;
+				}),
+			() => Promise.resolve({ success: false, exitCode: 1, stdout: "current", stderr: "" }),
+		];
+		const exec = vi.fn((command: string) =>
+			command === "pnpm validate" ? runs.shift()!() : Promise.resolve(NO_DESIGN_SKILL),
+		);
 		const convergence = new BuildConvergence();
 		const tools = createTools({ exec } as never, toolCallbacks() as never, {
 			convergence,
@@ -896,14 +900,14 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		const validate = tools.validate_site.execute as () => Promise<unknown>;
 
 		const pending = validate();
-		await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() => expect(validateRuns(exec)).toBe(1));
 		const finishMutation = convergence.beginMutation();
 		resolveValidation({ success: false, exitCode: 1, stdout: "stale", stderr: "" });
 
 		await expect(pending).resolves.toMatchObject({ success: false, retryable: true });
 		finishMutation();
 		await expect(validate()).resolves.toMatchObject({ success: false, stdout: "current" });
-		expect(exec).toHaveBeenCalledTimes(2);
+		expect(validateRuns(exec)).toBe(2);
 	});
 
 	it("hands the model a screenshot once, then releases its bytes", async () => {

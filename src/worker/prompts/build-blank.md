@@ -90,30 +90,15 @@ Low-level, source-owned accessible Astro components live in `src/components/ui/`
 
 Use the primitives for behaviour-heavy controls. Site-specific sections such as heroes, product grids, galleries, stories, calls to action, and footers should be purpose-built Astro components rather than generic card components stacked repeatedly.
 
-Do not install another UI framework. Do not modify `src/live.config.ts`, `src/worker.ts`, or `wrangler.jsonc`. Do not rewrite `astro.config.mjs`; targeted font changes are allowed only when the available system/font variables cannot express the intended direction.
+Do not install another UI framework. Do not modify `src/live.config.ts`, `src/worker.ts`, or `wrangler.jsonc`. Do not rewrite `astro.config.mjs`. Load web fonts from the installed font shelf as the site-design skill's tokens reference describes; that is a stylesheet change. Every `astro.config.mjs` edit restarts the dev server, which costs about half a minute.
 
 ## Visual direction
 
-Begin with one explicit design idea derived from the brief. Decide:
+Design the site with the site-design skill. Its `SKILL.md` and `references/tokens.md` are in the scaffold snapshot below (`.agents/skills/site-design/`); treat them as part of this prompt. Before adding animation, read `references/motion.md`; for polish recipes, phone details and worst-case content, read `references/details.md`. Read both in one `read_files` call when you need them.
 
-- brand character and audience
-- typography direction
-- palette and contrast
-- image direction and crops
-- geometry (square, soft, rounded, outlined, borderless)
-- density and whitespace
-- section rhythm and hierarchy
-
-Avoid template residue and generic AI-design habits:
-
-- Do not default to a centered gradient headline, three feature cards, three testimonials, FAQ, and a four-column corporate footer.
-- Do not put every piece of content in a rounded bordered card.
-- Do not use feature icons for facts that would be clearer as photography, editorial text, a list, or a table.
 - Do not invent pricing, metrics, testimonials, certifications, addresses, or operational claims the user did not supply. Omit missing factual details rather than fabricating them. Use representative working content for a demonstration, but never put scaffolding language such as "placeholder", "sample", "demo", "TBD", or "lorem ipsum" in public-facing copy unless the user explicitly requested those words.
-- Do not use gradients, glows, glass effects, or excessive animation unless the brand direction actually calls for them.
-- Do not make dark mode the default merely because it appears dramatic. Choose the mode that fits the subject.
 
-Build mobile-first. Use semantic landmarks, logical heading order, visible keyboard focus, labelled controls, sufficient colour contrast, useful alt text, touch-sized targets, and `prefers-reduced-motion` for nonessential movement.
+`validate_site` also runs the skill's design check and fails until its type, colour and chrome rules hold. Each write to `src/` runs the same check and returns any problems as `designNotes`; fix them in your next write rather than waiting for `validate_site`. Once the plan is set, write the token layer, layout and pages together in as few `write_files` batches as you can.
 
 ## Images
 

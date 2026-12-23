@@ -18,6 +18,14 @@ import {
 } from "./build-convergence.js";
 import { ImageSources, searchedPhotoUrls } from "./image-sources.js";
 import { auditPublicSite } from "./public-site-audit.js";
+import {
+	checkSiteDesign,
+	DESIGN_CHECK_PASSED,
+	DESIGN_SKILL_PATH,
+	formatDesignProblems,
+	isDesignSource,
+	type DesignCheckInput,
+} from "./design-check.js";
 import { SerialTaskQueue } from "./serial-task-queue.js";
 
 import type { BlockRendererValidationResult } from "./block-renderer-validation.js";
@@ -304,6 +312,8 @@ const PROTECTED_SITE_FILES = [
 	"wrangler.jsonc",
 	".dev.vars",
 	"AGENTS.md",
+	// Its presence turns on the design check, so the model must not remove it.
+	DESIGN_SKILL_PATH,
 ] as const;
 
 /** `path` must already be canonical (see canonicalizeSiteReadPath). */
@@ -1121,6 +1131,87 @@ async function typecheckInputsFingerprint(sandbox: SandboxOps): Promise<string |
 	}
 }
 
+/**
+ * Print the source the design check reads as one JSON document: `{"skill":false}`
+ * for a site without the site-design skill, so sites created before it are not
+ * checked. Files over 256 KiB, and any past 768 KiB in total (the sandbox keeps
+ * 1 MiB of output), are left out and listed as skipped.
+ */
+export function designSourcesCommand(): string {
+	const script = `import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+// Mirrors isDesignSource in design-check.ts.
+const isSource = (path) => /\.(astro|css|js|mjs|ts)$/.test(path) && !path.endsWith(".d.ts") && path !== "src/worker.ts" && path !== "src/live.config.ts";
+const files = [];
+const skipped = [];
+let total = 0;
+const walk = (dir) => {
+	let entries;
+	try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+	for (const entry of entries) {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) walk(path);
+		else if (entry.isFile() && isSource(path)) {
+			try {
+				const size = statSync(path).size;
+				if (size > 262144 || total + size > 786432) { skipped.push(path); continue; }
+				files.push({ path, text: readFileSync(path, "utf8") });
+				total += size;
+			} catch {}
+		}
+	}
+};
+walk("src");
+let config = "";
+try { config = readFileSync("astro.config.mjs", "utf8"); } catch {}
+process.stdout.write(JSON.stringify({ skill: true, files, skipped, config }));`;
+	return `if [ ! -f ${DESIGN_SKILL_PATH} ]; then echo '{"skill":false}'; exit 0; fi\nnode --input-type=module <<'DESIGN_SOURCES'\n${script}\nDESIGN_SOURCES`;
+}
+
+type DesignSourcesRead =
+	| { skill: false }
+	| { skill: true; input: DesignCheckInput; skipped: string[] }
+	| { error: string };
+
+/** The site's design source, or why it could not be read. */
+async function readDesignSources(
+	sandbox: SandboxOps,
+	signal?: AbortSignal,
+): Promise<DesignSourcesRead> {
+	const result = await sandbox.exec(designSourcesCommand(), {
+		cwd: SITE_PATH,
+		timeout: 15_000,
+		signal,
+	});
+	if (!result.success) {
+		return {
+			error: (result.stderr || result.stdout).trim().slice(0, 300) || `exit ${result.exitCode}`,
+		};
+	}
+	let parsed: { skill?: unknown; files?: unknown; skipped?: unknown; config?: unknown };
+	try {
+		parsed = JSON.parse(result.stdout) as typeof parsed;
+	} catch {
+		return { error: "the site's source list could not be read" };
+	}
+	if (parsed.skill === false) return { skill: false };
+	if (parsed.skill !== true || !Array.isArray(parsed.files)) {
+		return { error: "the site's source list could not be read" };
+	}
+	const files = parsed.files.filter(
+		(file): file is { path: string; text: string } =>
+			typeof file?.path === "string" && typeof file?.text === "string",
+	);
+	const skipped = Array.isArray(parsed.skipped)
+		? parsed.skipped.filter((path): path is string => typeof path === "string")
+		: [];
+	return {
+		skill: true,
+		input: { files, config: typeof parsed.config === "string" ? parsed.config : "" },
+		skipped,
+	};
+}
+
 async function auditSandboxPublicSite(sandbox: SandboxOps): Promise<PublicSiteAuditResult> {
 	const fetchPage = (path: string) => {
 		const url = new URL(path, "http://localhost:4321");
@@ -1550,6 +1641,54 @@ export function createTools(
 		key?: string,
 		cacheResult: (result: T) => boolean = () => true,
 	): Promise<T> => convergence.runMutation(operation, { key, cacheResult });
+	/** The design check's result, or undefined for a site without the skill. */
+	const designProblems = async (
+		requireTypeface: boolean,
+	): Promise<{ problems: string[]; skipped: string[] } | { error: string } | undefined> => {
+		let read: DesignSourcesRead;
+		try {
+			read = await runSandboxRead((sandbox) => readDesignSources(sandbox, options.abortSignal));
+		} catch (error) {
+			if (isSandboxInterruption(error)) throw error;
+			options.abortSignal?.throwIfAborted();
+			return { error: error instanceof Error ? error.message : String(error) };
+		}
+		if ("error" in read) return read;
+		if (!read.skill) return undefined;
+		return { problems: checkSiteDesign(read.input, { requireTypeface }), skipped: read.skipped };
+	};
+	/**
+	 * After a write to the public source, report the design check's findings
+	 * at once, like an editor's lint, so they are fixed before validate_site.
+	 * A finding never fails the write.
+	 */
+	const withDesignNotes = async <T extends FileMutationResult | BatchFileMutationResult>(
+		result: T,
+	): Promise<T | (T & { designNotes: string })> => {
+		if (!result.success || !result.changed) return result;
+		const paths =
+			"files" in result
+				? result.files.filter((file) => file.changed).map((file) => file.path)
+				: [result.path];
+		const written = paths.filter(isDesignSource);
+		if (written.length === 0) return result;
+		let design: Awaited<ReturnType<typeof designProblems>>;
+		try {
+			design = await designProblems(false);
+		} catch {
+			return result;
+		}
+		if (!design || "error" in design) return result;
+		// Notes cover what this write touched; validate_site reports the rest.
+		const problems = design.problems.filter((problem) =>
+			written.some((path) => problem.includes(`${path}:`)),
+		);
+		if (problems.length === 0) return result;
+		return {
+			...result,
+			designNotes: `${formatDesignProblems(problems, 2400)}\nvalidate_site fails until these are fixed. Fix them in your next write.`,
+		};
+	};
 	return {
 		read_file: tool({
 			description:
@@ -1653,7 +1792,7 @@ export function createTools(
 							"Whole-file writes to astro.config.mjs are blocked because they can remove builder runtime settings. Read it, then use edit_file for targeted font/config changes; config edits restart and validate automatically.",
 					};
 				}
-				return convergence.runConditionalMutation<FileMutationResult>(
+				const result = await convergence.runConditionalMutation<FileMutationResult>(
 					async () => {
 						try {
 							const existing = await currentSandbox().readFile(fullPath, { encoding: "utf-8" });
@@ -1699,6 +1838,7 @@ export function createTools(
 					},
 					{ key: mutationKey("write_file", { path, content }) },
 				);
+				return withDesignNotes(result);
 			},
 		}),
 
@@ -1745,7 +1885,7 @@ export function createTools(
 					};
 				}
 
-				return convergence.runConditionalMutation<BatchFileMutationResult>(
+				const result = await convergence.runConditionalMutation<BatchFileMutationResult>(
 					async () => {
 						const originals: Array<{
 							path: string;
@@ -1866,6 +2006,7 @@ export function createTools(
 					},
 					{ key: mutationKey("write_files", { files }) },
 				);
+				return withDesignNotes(result);
 			},
 		}),
 
@@ -1909,7 +2050,7 @@ export function createTools(
 							"oldText must not be empty. Include the exact text to replace, or use write_file for a whole file.",
 					};
 				}
-				return convergence.runConditionalMutation<FileMutationResult>(
+				const result = await convergence.runConditionalMutation<FileMutationResult>(
 					async () => {
 						let file: Awaited<ReturnType<SandboxOps["readFile"]>>;
 						try {
@@ -1995,6 +2136,7 @@ export function createTools(
 					},
 					{ key: mutationKey("edit_file", { path, oldText, newText }) },
 				);
+				return withDesignNotes(result);
 			},
 		}),
 
@@ -2050,7 +2192,7 @@ export function createTools(
 					};
 				}
 
-				return convergence.runConditionalMutation<BatchFileMutationResult>(
+				const result = await convergence.runConditionalMutation<BatchFileMutationResult>(
 					async () => {
 						const prepared = new Map<
 							string,
@@ -2192,6 +2334,7 @@ export function createTools(
 					},
 					{ key: mutationKey("edit_files", { edits }) },
 				);
+				return withDesignNotes(result);
 			},
 		}),
 
@@ -2263,9 +2406,10 @@ export function createTools(
 		validate_site: tool({
 			description:
 				"Validate the generated public site before completion. Runs the template's frontend boundary " +
-				"check (no React/JSX/client hydration on public routes), Astro typecheck, and a rendered crawl " +
-				"that rejects the blank scaffold and broken internal links. Fix every reported source or route " +
-				"error, then call this again until it succeeds. A passing result includes the final preview " +
+				"check (no React/JSX/client hydration on public routes), Astro typecheck, the site-design skill's " +
+				"design check when the site has the skill, and a rendered crawl that rejects the blank scaffold and " +
+				"broken internal links, and reports every failure together. Fix every reported problem, then call " +
+				"this again until it succeeds. A passing result includes the final preview " +
 				"screenshot of the validated revision; review it instead of calling view_preview.",
 			inputSchema: z.object({}),
 			execute: async () =>
@@ -2320,6 +2464,9 @@ export function createTools(
 									signal: options.abortSignal,
 								}),
 							);
+					const design = await designProblems(true);
+					const designFailed =
+						design !== undefined && "problems" in design && design.problems.length > 0;
 					const blockRendererValidation =
 						result.success && callbacks.validateBlockContracts
 							? await runSandboxRead((sandbox) => callbacks.validateBlockContracts!(sandbox))
@@ -2330,6 +2477,7 @@ export function createTools(
 							: undefined;
 					const success =
 						result.success &&
+						!designFailed &&
 						blockRendererValidation?.success !== false &&
 						publicSiteAudit?.success === true;
 					const renderErrors =
@@ -2341,6 +2489,11 @@ export function createTools(
 						exitCode: success ? 0 : result.exitCode || 1,
 						stdout: [
 							result.stdout.slice(0, 6000),
+							design && "problems" in design && !designFailed ? DESIGN_CHECK_PASSED : "",
+							design && "error" in design ? `Design check could not run: ${design.error}` : "",
+							design && "skipped" in design && design.skipped.length > 0
+								? `Design check left out ${design.skipped.length} large file(s): ${design.skipped.slice(0, 5).join(", ")}.`
+								: "",
 							publicSiteAudit?.success
 								? `Rendered public-site audit passed for ${publicSiteAudit.checkedPaths.length} route(s).`
 								: "",
@@ -2348,6 +2501,7 @@ export function createTools(
 							.filter(Boolean)
 							.join("\n"),
 						stderr: [
+							designFailed && "problems" in design ? formatDesignProblems(design.problems) : "",
 							result.stderr.slice(0, 4000),
 							blockRendererValidation && !blockRendererValidation.success
 								? `Block renderer validation failed:\n${blockRendererValidation.issues.map((issue) => `- ${issue}`).join("\n")}`
