@@ -213,6 +213,7 @@ export class BuilderHarness {
 					const scope = await this.scope();
 					return {
 						...scope,
+						firstBuild: scope.phase === "initial-build",
 						observe: (name, output, shot, stamp) => {
 							scope.observe(name, output);
 							if (scope.phase !== "interview") this.checkpoint(scope);
@@ -366,6 +367,7 @@ export class BuilderHarness {
 			};
 		} finally {
 			await watch.stop();
+			await this.actions.settled();
 		}
 	}
 }

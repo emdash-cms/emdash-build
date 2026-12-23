@@ -32,16 +32,30 @@ const DOWNLOAD_PATH = /\/download(?:\/|$)|^\/get\//;
 
 /** Photos on those hosts a turn may upload: ones a photo search returned or the user wrote. */
 export class ImageSources {
+	/** Whether the last photo search failed, so a page can't be asked for photos it could not find. */
+	searchFailed = false;
 	private readonly searched = new Set<string>();
+	private readonly byId = new Map<string, string>();
 	private readonly userTexts: string[];
 
 	constructor(userTexts: readonly string[] = []) {
 		this.userTexts = userTexts.map((text) => text.toLowerCase());
 	}
 
-	recordSearchResult(url: string): void {
-		const photo = stockPhoto(url);
-		if (photo) this.searched.add(photo);
+	recordSearch(output: unknown): void {
+		const photos = (output as { photos?: unknown } | null)?.photos;
+		if (!Array.isArray(photos)) return;
+		for (const { url, id } of photos.filter(Boolean)) {
+			if (typeof url !== "string") continue;
+			const photo = stockPhoto(url);
+			if (photo) this.searched.add(photo);
+			if (typeof id === "string") this.byId.set(id, url);
+		}
+	}
+
+	/** The address of a photo a search returned, by the id its result gave. */
+	photoUrl(id: string): string | undefined {
+		return this.byId.get(id);
 	}
 
 	/** A stock site's web page the user linked, which uploads as HTML: only they can give its image. */
@@ -101,17 +115,10 @@ interface MessageLike {
 	parts?: readonly { type: string; toolName?: string; text?: string; output?: unknown }[];
 }
 
-/** Photos returned by `search_unsplash`, as its result lists them. */
-export function searchedPhotoUrls(output: unknown): string[] {
-	const photos = (output as { photos?: unknown } | null)?.photos;
-	if (!Array.isArray(photos)) return [];
-	return photos.flatMap((photo) => (typeof photo?.url === "string" ? [photo.url] : []));
-}
-
 /** Sources from earlier turns: the user's messages and past photo searches, not the builder's own words. */
 export function imageSourcesFrom(messages: readonly MessageLike[]): ImageSources {
 	const userTexts: string[] = [];
-	const searched: string[] = [];
+	const searches: unknown[] = [];
 	for (const message of messages) {
 		for (const part of message.parts ?? []) {
 			if (message.role === "user" && part.type === "text" && typeof part.text === "string") {
@@ -120,11 +127,11 @@ export function imageSourcesFrom(messages: readonly MessageLike[]): ImageSources
 				part.type === "tool-search_unsplash" ||
 				(part.type === "dynamic-tool" && part.toolName === "search_unsplash")
 			) {
-				searched.push(...searchedPhotoUrls(part.output));
+				searches.push(part.output);
 			}
 		}
 	}
 	const sources = new ImageSources(userTexts);
-	for (const url of searched) sources.recordSearchResult(url);
+	for (const output of searches) sources.recordSearch(output);
 	return sources;
 }

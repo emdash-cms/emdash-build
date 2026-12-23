@@ -4,7 +4,9 @@ import { ImageSources, imageSourcesFrom } from "../src/worker/image-sources.js";
 describe("image sources", () => {
 	it("allows a searched stock photo at any size or crop", () => {
 		const sources = new ImageSources();
-		sources.recordSearchResult("https://images.unsplash.com/photo-abc?ixid=1&w=1200");
+		sources.recordSearch({
+			photos: [{ id: "abc", url: "https://images.unsplash.com/photo-abc?ixid=1&w=1200" }],
+		});
 
 		expect(sources.allows("https://images.unsplash.com/photo-abc?auto=format&w=2200")).toBe(true);
 		expect(sources.allows("https://images.unsplash.com/photo-abd?w=1200")).toBe(false);
@@ -19,7 +21,7 @@ describe("image sources", () => {
 
 	it("checks a stock photo written without its scheme as the address it would be retried as", () => {
 		const sources = new ImageSources();
-		sources.recordSearchResult("https://images.unsplash.com/photo-found?w=1200");
+		sources.recordSearch({ photos: [{ url: "https://images.unsplash.com/photo-found?w=1200" }] });
 
 		// Not a failed fetch to repair: the repair would only be refused as a guess.
 		expect(sources.allows("//images.unsplash.com/photo-guessed")).toBe(false);

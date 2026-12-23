@@ -240,6 +240,7 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 		onYield: async (answer, api) => {
 			if (api.conversationId !== ROOT_CONVERSATION_ID) return;
 			const scope = await host.scope();
+			await host.actions.settled();
 			if (scope.phase === "interview" || host.actions.pending() || scope.interrupted()) return;
 			if (scope.previewUnavailable) return;
 			const { convergence } = scope;

@@ -21,6 +21,7 @@ import {
 	MODEL_COMMAND_TIMEOUT_MS,
 	modelCommand,
 	previewScreenshotCommand,
+	shapedPhotoUrl,
 	typecheckInputsFingerprintCommand,
 } from "../src/worker/tools.js";
 
@@ -1196,6 +1197,87 @@ describe("image uploads", () => {
 		vi.stubGlobal("fetch", fetchMock);
 		return fetchMock;
 	}
+
+	it("searches with an orientation and returns each photo's shape and colour", async () => {
+		const fetchMock = vi.fn(async (_url: string | URL) =>
+			Response.json({
+				results: [
+					{
+						id: "a",
+						width: 3000,
+						height: 4000,
+						color: "#a86b3c",
+						description: "Loaves",
+						alt_description: null,
+						urls: { raw: "https://images.unsplash.com/photo-a?ixid=1", regular: "", small: "" },
+						user: { name: "A", username: "a" },
+						links: { html: "" },
+					},
+				],
+			}),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+		const tools = createTools({} as never, {} as never, { unsplashAccessKey: "key" });
+		const search = (tools as Record<string, { execute?: unknown }>).search_unsplash!.execute as (
+			input: object,
+		) => Promise<{ photos: Array<Record<string, unknown>> }>;
+		const { photos } = await search({ query: "loaves", count: 1, orientation: "portrait" });
+		expect(String(fetchMock.mock.calls[0]![0])).toContain("orientation=portrait");
+		expect(photos[0]).toMatchObject({ shape: "portrait", colour: "#a86b3c" });
+		// The whole photo: upload_media crops it for its frame.
+		expect(String(photos[0]!.url)).toContain("w=2400&fit=max");
+	});
+
+	it("shows the model ids, not addresses, and uploads a photo by its id", async () => {
+		const raw = "https://images.unsplash.com/photo-basalt?ixid=1";
+		const fetchMock = serveImages([raw]);
+		const tools = createTools({} as never, toolCallbacks() as never, {
+			apiToken: "test-token",
+			cmsBaseUrl: () => "https://site.example/",
+			unsplashAccessKey: "key",
+		}) as unknown as Record<
+			string,
+			{
+				execute(input: object): Promise<Record<string, unknown>>;
+				toModelOutput?(result: { output: unknown }): unknown;
+			}
+		>;
+		const output = await tools.search_unsplash!.execute({ query: "basalt", count: 1 });
+		const shown = JSON.stringify(tools.search_unsplash!.toModelOutput!({ output }));
+		expect(shown).toContain('"id":"photo-0"');
+		expect(shown).not.toContain("https://");
+
+		await expect(
+			tools.upload_media!.execute({
+				images: [
+					{ photo: "photo-0", shape: "wide", alt: "Basalt" },
+					{ photo: "from-memory", alt: "Guessed" },
+				],
+			}),
+		).resolves.toMatchObject({
+			uploaded: 1,
+			results: [
+				{ success: true, fieldValue: { id: "media-1", alt: "Basalt" } },
+				{ success: false, error: expect.stringContaining("No photo search") },
+			],
+		});
+		const fetched = fetchMock.mock.calls.map(([url]) => String(url));
+		expect(fetched.some((url) => url.startsWith(raw) && url.includes("h=1200"))).toBe(true);
+		expect(fetched.some((url) => url.includes("from-memory"))).toBe(false);
+	});
+
+	it("crops an Unsplash photo to the shape asked for, and leaves other images alone", () => {
+		const found = "https://images.unsplash.com/photo-a?ixid=1&w=2400&fit=max&auto=format&q=75";
+		const wide = new URL(shapedPhotoUrl(found, "wide"));
+		expect(Object.fromEntries(wide.searchParams)).toMatchObject({
+			ixid: "1",
+			w: "2400",
+			h: "1200",
+			fit: "crop",
+		});
+		expect(shapedPhotoUrl(found, undefined)).toBe(found);
+		expect(shapedPhotoUrl("https://example.com/me.jpg", "wide")).toBe("https://example.com/me.jpg");
+	});
 
 	it("sends each image's alt text with its upload", async () => {
 		const fetchMock = serveImages();

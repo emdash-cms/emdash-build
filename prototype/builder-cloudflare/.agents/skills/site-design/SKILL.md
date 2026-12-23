@@ -22,23 +22,25 @@ The reference files beside this one hold exact recipes:
 ## Work in this order
 
 1. **Start from the subject.** Distinctive choices come from the subject's world: its materials, places, tools, words and the people it serves. A sourdough bakery has flour, crust, early mornings and a chalkboard. An architecture practice has drawings, concrete and daylight.
-2. **Make five decisions** (below), then check them against your defaults.
-3. **Set the system first.** `src/styles/global.css` already holds the token layer: replace every value marked `plan`, import the font from the shelf, and keep its `@layer base`. Restyle the scaffold's primitives (`Button`, `Input`, `Dialog`) with the same tokens so controls match the site. Components use only those tokens. A value that is off the scale means the system is missing a step or the component is wrong. Write the tokens, layout and pages together in one `write_files` batch when they fit.
-4. **Build mobile first** with real content from the CMS.
-5. **Finish the frame.** The header, footer and the scaffold's `404.astro` page follow the design. The favicon and social image come from site settings.
-6. **Break it on purpose.** Long names, a missing image, zero items, one item, many items.
-7. **Delete before you validate.** Go through every page once and cut: eyebrows and section names, text that repeats a heading or explains a picture that already shows it, symbols used as words, and decoration that serves nothing. If a block still works without a line, the line goes.
-8. **Run the self-check, then look before you finish.** Fix the biggest problem first, and prefer the cheaper fix.
+2. **Look for pictures before you choose colours.** Search for the place, the work, the people's hands, a material and a close-up. The photos you find set the palette and the layouts, so they come before both.
+3. **Make six decisions** (below), then check them against your defaults and against "What the home page needs".
+4. **Set the system first.** `src/styles/global.css` already holds the token layer: replace every value marked `plan`, import the font from the shelf, and keep its `@layer base`. Restyle the scaffold's primitives (`Button`, `Input`, `Dialog`) with the same tokens so controls match the site. Components use only those tokens. A value that is off the scale means the system is missing a step or the component is wrong. Write the tokens, layout and pages together in one `write_files` batch when they fit.
+5. **Build mobile first** with real content from the CMS.
+6. **Finish the frame.** The header, footer and the scaffold's `404.astro` page follow the design. The favicon and social image come from site settings.
+7. **Break it on purpose.** Long names, a missing image, zero items, one item, many items.
+8. **Delete before you validate.** Go through every page once and cut: eyebrows and section names, text that repeats a heading or explains a picture that already shows it, symbols used as words, and decoration that serves nothing. If a block still works without a line, the line goes. Pictures, the site's own section and its colour are not decoration: they stay.
+9. **Run the self-check, then look before you finish.** Fix the biggest problem first, and prefer the cheaper fix.
 
-## Make five decisions
+## Make six decisions
 
 Decide these before writing page code. The design line of your build plan sums them up.
 
 1. **Subject and audience.** Who visits, and what they came to do.
 2. **The idea and the mood.** The one thing a visitor will remember, and the mood everything serves (calm, confident, playful, precise…). Type, colour, spacing and motion all follow the mood.
 3. **Type.** One family for the whole site, in two or three weights. Add a second family only when the idea needs one bold place, such as a poster face for a festival's h1, and keep it to that place.
-4. **Colour.** One neutral ramp and one accent, named, taken from the subject's photographs or materials.
-5. **Layout and geometry.** Alignment (edge or centred), density, corner shape (square, soft or round), and how the opening relates to the sections after it.
+4. **Colour.** One neutral ramp and one accent, named, taken from the photographs you found or the subject's materials. Each search result lists its photo's `colour`. Decide which section is painted in it.
+5. **Layout and geometry.** Alignment (edge or centred), density, corner shape (square, soft or round), and a different shape for each section. Write the list of sections with the shape of each beside it.
+6. **The site's own section.** The one section you could not reuse for another client.
 
 Then read the plan against the defaults below. If a decision is what you would make for any similar site, change it.
 
@@ -46,15 +48,32 @@ Then read the plan against the defaults below. If a decision is what you would m
 
 You fall back to these looks whenever the brief doesn't stop you. Each suits some brief. When the brief leaves a choice open, don't spend it on one of them.
 
-- **Palettes:** purple or blue-violet gradients; beige, cream, sand or tan; dark blue or slate; brown, orange or espresso; one hue in every shade; dark mode only because it looks dramatic.
+- **Palettes:** a pale ground with dark green, whatever the subject; purple or blue-violet gradients; beige, cream, sand or tan; dark blue or slate; brown, orange or espresso; one hue in every shade; dark mode only because it looks dramatic.
 - **Pairings:** a serif display over a sans body; warm cream with a serif display and a terracotta accent; near-black with one acid-green or vermilion accent.
 - **Cards:** content chopped into identical rounded cards with the same soft shadow; cards inside cards; the hero in a card; a thin border under a wide soft shadow; one large radius on everything.
 - **Template chrome:** an eyebrow above headings, in any case or style (an uppercase label, a dash and a phrase, a coloured category); a section name above the real heading ("Our story", "01 / Menu"); separators between sections (rules, marquee bands, ornament dividers); uppercase monospace labels; one word of a heading in italic or colour; symbols as words ("A · B · C", "→" after every link, "↗").
-- **The page:** a centred headline, three feature cards with icon tiles, a stats strip, testimonials, an FAQ and a four-column footer.
+- **The page:** every section with its heading on the left and text on the right; a centred headline, three feature cards with icon tiles, a stats strip, testimonials, an FAQ and a four-column footer.
 - **Decoration:** ornament glyphs (✳, a lone asterisk) and arrows sprinkled through the copy; emoji; pulsing dots and badges; glowing text; gradient text, glows, glass cards, orbs, blurred blobs, grid or stripe backgrounds; scroll reveals and the same fade-up on every section.
 - **Icons:** Lucide; an icon beside every heading or list item; icons in tinted tiles or in every colour; hand-drawn SVGs mixed with an icon set.
 
 The brief's own words always win, including when it asks for one of these.
+
+## What the home page needs
+
+Leaving the defaults out makes a page clean. These make it worth looking at. `validate_site` measures them in a browser on the first build:
+
+- **Pictures.** At least three different photographs in two or more sections, one of them large: half the page wide and 480px tall, or edge to edge. None appears twice. For software, show the product instead: at least two different moments of using it, drawn in HTML inside a `<figure>`, with believable content.
+- **Changing layouts.** No layout is used more than twice. A heading beside a block of text is one layout, whatever the block holds. Others: a photo edge to edge with its caption below; a tall photo beside two short blocks; one list set large across the full width; a table; a single sentence at display size; a photo offset against a painted panel.
+- **The site's own section.** One wide section, at least 320px tall, that only this subject could have, in a layout no other section uses. Mark it `data-signature="what it is"`. Scale or a drawing carries it, not a coloured background: set its names, times or prices at 40px or more across the full width (`clamp(1.5rem, 0.9rem + 2.6vw, 3.5rem)`, with rows that stack on a phone), or draw it in SVG or HTML at least 300px wide. Build it from the subject's real content, not from ornament:
+  - a climbing gym's wall drawn in section, with this week's routes placed by height and grade;
+  - a potter's kiln log, each firing a row with its temperature, glaze and result;
+  - a bookshop's front table as a shelf of spines, each with a line from the person who chose it;
+  - a ferry company's crossing as one long line across the page, with stops, times and tides.
+- **Colour at full strength.** One whole section painted in a real colour from the photographs, not a tint, with its text at 4.5:1. A page that photographs already fill doesn't need it.
+
+It also measures the craft that shows when it is missing: at most one small label above a heading on the whole page, 12 to 24px between a heading and its text, every section starting on the same left edge, no grid row with a hole at its end, and no sideways scrolling at 1440px or 390px. A photo that runs to the page edge gets there with a grid column that ends at the edge, not a negative margin or a width past 100%.
+
+Plan these before you write the page: they are hard to add to a finished one.
 
 ## Type
 
@@ -72,9 +91,9 @@ The brief's own words always win, including when it asks for one of these.
 
 ## Colour
 
-- **A system is ramps, not colours.** One neutral ramp carries 80 to 90% of the page: backgrounds, borders, body text. One accent marks action and selection. Add a second accent only when two things must be told apart at a glance.
+- **A system is ramps, not colours.** One neutral ramp carries most of the page: backgrounds, borders, body text. One accent marks action and selection, and paints one whole section. Add a second accent only when two things must be told apart at a glance.
 - **Every token has a role.** The scaffold's roles are `canvas`, `surface`, `line`, `ink`, `muted`, `brand` and `on-brand`; `references/tokens.md` adds `brand-strong` for hover and press. Use each token only in its role, and add a role when you need one rather than borrowing a value that happens to match.
-- **One colour, one meaning.** If the accent means "you can click this", headings and decoration don't use it. Fill exactly one action per view with the accent; other actions stay neutral. An accent stands out only because it is rare.
+- **One colour, one meaning.** If the accent means "you can click this", headings and decoration don't use it. Fill exactly one action per view with the accent; other actions stay neutral. On the painted section, the action takes the canvas colour instead.
 - **Neutrals have steps.** Ink, muted, line, surface and canvas are the steps hierarchy is made of. When something shouts, move it one neutral step down; when it disappears, move it one step up.
 - **Neutrals pick a temperature.** Warm reads approachable and editorial, cool reads technical and precise, pure grey sits under anything. Hold the choice across the whole ramp.
 - **Contrast, measured on what is really behind the text, photographs included:**
@@ -91,7 +110,7 @@ The brief's own words always win, including when it asks for one of these.
 - **Use one page inset.** One container (`max-width` plus inline padding) is shared by the header, every section and the footer. The logo starts on the content's left edge, and the last nav item ends on its right edge.
 - **Use shared edges.** Every section's heading, text and grid start on the same line. Each row is either edge-aligned or centred, never in between. Fix an outlier in the container's padding, never with a one-off margin such as `ml-[3px]`.
 - **Use one centre line in bars.** Header items share one horizontal centre.
-- **Section rhythm.** Choose two section spacings, standard and tight, and use only those. Change scale or density at least once down the page, and don't repeat a text-beside-picture section more than twice in a row.
+- **Section rhythm.** Choose two section spacings, standard and tight, and use only those. Change scale or density at least once down the page, and use no layout more than twice.
 - **Proximity means relationship.** Put a control next to what it affects. Give each view one primary action.
 - **Controls look like controls.** A link or button has a shape, an underline or a known place. Text that looks like a button but does nothing collects dead clicks.
 - **Structure holds until it breaks.** Breakpoints come from the content, not device sizes. Read your source for how it behaves at 320px, 390px, 1440px and very wide screens, where lines get long and content strands; the preview only shows one width.
@@ -115,12 +134,16 @@ The brief's own words always win, including when it asks for one of these.
   ```
 
   The scaffold makes every `svg` a block, so an icon beside text sits in an `inline-flex items-center gap-1.5` row, never loose in a sentence. Use the regular weight everywhere, and the fill weight only for a selected or active state. Weights other than regular carry a suffix: `fill/heart-fill.svg`, `bold/heart-bold.svg`. Find a name with `ls node_modules/@phosphor-icons/core/assets/regular | grep heart`; a wrong name fails the page render. Social links use Phosphor's logos (`instagram-logo`, `facebook-logo`, `x-logo`).
+
 - **One set only.** No other icon library, no icon fonts, no emoji, and no SVG icons drawn or pasted by hand.
 - **Icon size.** Next to text, an icon is no bigger than the text, about 1em to 1.25em. In an icon-only button the icon is 20–24px, the target is 44px, and the button carries the `aria-label`. Use an icon where it helps someone find or recognise something, not beside every heading.
 
 ## Images
 
 - **Photography shapes the composition.** Crop with purpose and keep the subject in frame on a phone. Use one picture language per site, photographs or drawings, not both.
+- **Pick photographs only this subject could have.** Prefer work in progress, materials, the real kind of place, and close-ups. Skip anything that could sit on any site: smiling people at laptops, handshakes, posed teams, a lone coffee cup, a city skyline. Read each result's description before you choose, and keep the set to one light and mood.
+- **Give photographs different sizes and shapes.** One leads; the others are smaller, taller or cropped tighter. Upload each with the `shape` its frame needs (`wide`, `landscape`, `square`, `portrait`), so it stays sharp. A row of matching photo cards is for things a visitor opens, such as projects or products.
+- **Keep text off photographs.** Set it beside or below, or on a solid panel.
 - **Every image sits in a frame of known size.** Give the wrapper the size and the image `size-full object-cover`, so a panorama or a tall upload fills its frame instead of stretching it: `<div class="aspect-[4/3] overflow-hidden"><Image image={entry.data.photo} class="size-full object-cover" /></div>`.
 - **A missing optional image** leaves a deliberate layout, not an empty box.
 - **Embeds and video** get an `aspect-ratio` too. Inline SVGs get `width` and `height`.
@@ -197,7 +220,7 @@ When several fixes work, take the earliest that does:
 
 ## Self-check
 
-`validate_site` runs the design check and fails until it passes. It fails when no chosen typeface is loaded, when font stacks or colour literals sit outside the tokens, when a small tracked label sits above every heading, when ornament glyphs or an arrow after every link appear, and on common slips (`transition-all`, `h-screen`, `100vw`, gradient text, font CDNs, `href="#"`, `ease-in`, `scale-0`, blocked zoom, `break-all`). Each message names the lines and what to change.
+`validate_site` runs the design check and fails until it passes. It fails when no chosen typeface is loaded, when font stacks or colour literals sit outside the tokens, when a small tracked label sits above every heading, when ornament glyphs or an arrow after every link appear, and on common slips (`transition-all`, `h-screen`, `100vw`, gradient text, font CDNs, `href="#"`, `ease-in`, `scale-0`, blocked zoom, `break-all`). Each message names the lines and what to change. On the first build it also measures "What the home page needs" on the rendered page.
 
 Every write to `src/` runs the same check and returns what it finds as `designNotes`. Fix those in your next write, so `validate_site` passes the first time.
 

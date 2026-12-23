@@ -16,7 +16,7 @@ import {
 	type BuildObservation,
 	type MutationScope,
 } from "./build-convergence.js";
-import { ImageSources, searchedPhotoUrls } from "./image-sources.js";
+import { ImageSources } from "./image-sources.js";
 import { auditPublicSite } from "./public-site-audit.js";
 import {
 	checkSiteDesign,
@@ -26,6 +26,7 @@ import {
 	isDesignSource,
 	type DesignCheckInput,
 } from "./design-check.js";
+import { checkPageLook, pageLookCommand, parsePageLook } from "./page-look.js";
 import { SerialTaskQueue } from "./serial-task-queue.js";
 
 import type { BlockRendererValidationResult } from "./block-renderer-validation.js";
@@ -34,6 +35,10 @@ import { isSandboxInterruption, RESTORED, type SandboxOps } from "./sandbox-ops.
 
 /** Base path for the scaffolded site inside the sandbox */
 export const SITE_PATH = "/home/user/site";
+
+/** Validations a build may fail on its page's look before the look is only reported: taste must not cost a user their site. */
+const MAX_LOOK_FAILURES = 3;
+const VALIDATION_PROBLEMS_LIMIT = 6000;
 
 const READ_FILES_MAX_PATHS = 12;
 const READ_FILE_MAX_BYTES = 48 * 1024;
@@ -829,6 +834,8 @@ export function stripWorkerEntry(src: string): string {
 interface ToolCallbacks {
 	/** Refresh the durable HTML snapshot, then reload the preview iframe. */
 	reloadPreview: () => Promise<void>;
+	/** Wait for the preview render under way, if any: the dev server holds a page asked for meanwhile. */
+	waitForRender?: (signal?: AbortSignal) => Promise<void>;
 	/** Persist the site after a successful mutation, before another tool runs. */
 	checkpointSite: () => Promise<void>;
 	getRecentRenderErrors?: () => string[];
@@ -862,6 +869,8 @@ interface ToolOptions {
 	apiToken?: string;
 	/** Public preview URL of the site (ends with `/`), used to reach the CMS API. Read at call time: a restore can move a quick-tunnel preview. */
 	cmsBaseUrl?: () => string | undefined;
+	/** Set on a site's first build: what the user asked for, which the page-look rules defer to. */
+	firstBuild?: { brief: string };
 	/** Deliver screenshot image bytes to the model for visual QA. */
 	previewImagesEnabled?: boolean;
 	/** Maximum exploratory screenshot images delivered before final validation. */
@@ -870,6 +879,10 @@ interface ToolOptions {
 
 interface UnsplashPhoto {
 	id: string;
+	width?: number;
+	height?: number;
+	/** The photo's average colour, as a hex value. */
+	color?: string | null;
 	description: string | null;
 	alt_description: string | null;
 	urls: { raw: string; regular: string; small: string };
@@ -879,6 +892,44 @@ interface UnsplashPhoto {
 
 interface UnsplashSearchResponse {
 	results: UnsplashPhoto[];
+}
+
+/** Crops `upload_media` can take from an Unsplash photo, in pixels wide enough for a sharp full-width frame. */
+const PHOTO_SHAPES = {
+	wide: [2400, 1200],
+	landscape: [1800, 1200],
+	square: [1400, 1400],
+	portrait: [1200, 1600],
+} as const;
+type PhotoShape = keyof typeof PHOTO_SHAPES;
+
+/** The photo's URL with its size and crop set. Images on other hosts are left as they are. */
+export function shapedPhotoUrl(url: string, shape: PhotoShape | undefined): string {
+	if (!shape) return url;
+	try {
+		const shaped = new URL(url);
+		if (shaped.hostname !== "images.unsplash.com") return url;
+		const [width, height] = PHOTO_SHAPES[shape];
+		for (const [name, value] of Object.entries({
+			w: String(width),
+			h: String(height),
+			fit: "crop",
+			crop: "entropy",
+			auto: "format",
+			q: "75",
+		})) {
+			shaped.searchParams.set(name, value);
+		}
+		return shaped.href;
+	} catch {
+		return url;
+	}
+}
+
+function photoOrientation({ width, height }: UnsplashPhoto): PhotoShape | undefined {
+	if (!width || !height) return undefined;
+	const ratio = width / height;
+	return ratio > 1.8 ? "wide" : ratio > 1.15 ? "landscape" : ratio < 0.87 ? "portrait" : "square";
 }
 
 type PreviewModelOutput =
@@ -1272,6 +1323,7 @@ type UploadResult =
  */
 async function uploadOneMedia(
 	url: string,
+	shape: PhotoShape | undefined,
 	filename: string | undefined,
 	alt: string | undefined,
 	token: string,
@@ -1281,7 +1333,7 @@ async function uploadOneMedia(
 	let bytes: ArrayBuffer;
 	let contentType: string;
 	try {
-		const imgRes = await fetch(url, {
+		const imgRes = await fetch(shapedPhotoUrl(url, shape), {
 			signal: abortSignal
 				? AbortSignal.any([abortSignal, AbortSignal.timeout(15_000)])
 				: AbortSignal.timeout(15_000),
@@ -1375,18 +1427,29 @@ export function createMediaTools(options: {
 	const stockPage =
 		"This is a stock photo's web page, not the image, and cannot be uploaded. The user chose this photo: ask them for the image itself rather than using another.";
 	const refusal = (url: string) =>
-		options.imageSources.isLinkedStockPage(url) ? stockPage : unsourcedImage;
+		!URL.canParse(url) && !url.includes(".")
+			? "No photo search in this session returned that id. Search again, and pass an `id` from the results."
+			: options.imageSources.isLinkedStockPage(url)
+				? stockPage
+				: unsourcedImage;
+	const allowed = (url: string) =>
+		(URL.canParse(url) || url.includes(".")) && options.imageSources.allows(url);
 	const tools = {
 		search_unsplash: tool({
 			description:
-				"Search Unsplash for photos by keyword. Returns real photo URLs, descriptions, " +
-				"and photographer credits. Use these URLs in content for image references. " +
-				"Always search rather than guessing photo IDs.",
+				"Search Unsplash for photos by keyword. Returns each photo's `id`, description, " +
+				"photographer, own shape and average `colour` (use it to choose the " +
+				"palette). Search one subject per query: the place, the work, a material, a close-up. " +
+				"Pass an `id` to upload_media as `photo`. Always search rather than guessing ids.",
 			inputSchema: z.object({
 				query: z.string().describe("Search query (e.g. 'iceland landscape')"),
 				count: z.number().optional().default(5).describe("Number of results (1-10, default 5)"),
+				orientation: z
+					.enum(["landscape", "portrait", "squarish"])
+					.optional()
+					.describe("Only photos of this shape, when the layout already fixes it"),
 			}),
-			execute: async ({ query, count }) => {
+			execute: async ({ query, count, orientation }) => {
 				options.abortSignal?.throwIfAborted();
 				const n = Math.min(Math.max(count, 1), 10);
 				const key = options.unsplashAccessKey;
@@ -1399,10 +1462,12 @@ export function createMediaTools(options: {
 				const url = new URL("https://api.unsplash.com/search/photos");
 				url.searchParams.set("query", query);
 				url.searchParams.set("per_page", String(n));
+				if (orientation) url.searchParams.set("orientation", orientation);
 				const res = await fetch(url, {
 					headers: { Authorization: `Client-ID ${key}` },
 					signal: options.abortSignal,
 				});
+				options.imageSources.searchFailed = !res.ok;
 				if (!res.ok) {
 					return {
 						success: false as const,
@@ -1413,20 +1478,33 @@ export function createMediaTools(options: {
 				const photos = data.results.map((p) => ({
 					id: p.id,
 					description: p.description ?? p.alt_description ?? "",
-					url: `${p.urls.raw}&w=1200&h=800&fit=crop&auto=format`,
+					url: `${p.urls.raw}&w=2400&fit=max&auto=format&q=75`,
 					thumb: `${p.urls.raw}&w=400&h=300&fit=crop&auto=format`,
+					shape: photoOrientation(p),
+					colour: p.color ?? undefined,
 					photographer: p.user.name,
 					photographerUrl: `https://unsplash.com/@${p.user.username}`,
 				}));
-				for (const url of searchedPhotoUrls({ photos }))
-					options.imageSources.recordSearchResult(url);
+				options.imageSources.recordSearch({ photos });
 				return { success: true as const, query, count: photos.length, photos };
 			},
+			// The model names a photo by its id; the long addresses would only be retyped.
+			toModelOutput: ({ output }) => ({
+				type: "json" as const,
+				value: (output.success
+					? {
+							...output,
+							photos: output.photos.map(
+								({ url: _, thumb: __, photographerUrl: ___, ...photo }) => photo,
+							),
+						}
+					: output) as JSONValue,
+			}),
 		}),
 
 		upload_media: tool({
 			description:
-				"Download one or more images from URLs (e.g. those returned by search_unsplash) and " +
+				"Download one or more images, each a `photo` id search_unsplash returned or a `url`, and " +
 				"register them as CMS media items. Pass ALL the images you need in a single call via the " +
 				"`images` array -- do NOT call this once per image. Image/file fields do NOT accept raw " +
 				"URLs: each result includes a `fieldValue` " +
@@ -1439,20 +1517,35 @@ export function createMediaTools(options: {
 				images: z
 					.array(
 						z.object({
-							url: z.string().describe("Direct image URL to download"),
+							photo: z.string().optional().describe("The `id` of a photo search_unsplash returned"),
+							url: z
+								.string()
+								.optional()
+								.describe("Direct image URL to download, for any other image"),
 							filename: z
 								.string()
 								.optional()
 								.describe("Filename to store it as, e.g. 'hero.jpg' (default 'image')"),
 							alt: z.string().optional().describe("Alt text describing the image"),
+							shape: z
+								.enum(["wide", "landscape", "square", "portrait"])
+								.optional()
+								.describe(
+									"Crop an Unsplash photo for the frame it fills: wide 2:1 for a full-width band, " +
+										"landscape 3:2, square, or portrait 3:4. Leave out to keep the photo's own shape.",
+								),
 						}),
 					)
 					.min(1)
 					.describe("All images to upload in this call"),
 			}),
-			execute: async ({ images }) => {
+			execute: async ({ images: requested }) => {
 				const token = options.apiToken;
 				const base = options.cmsBaseUrl?.();
+				const images = requested.map(({ photo, ...image }) => ({
+					...image,
+					url: image.url ?? (photo && options.imageSources.photoUrl(photo)) ?? photo ?? "",
+				}));
 				if (!token || !base) {
 					return {
 						success: false as const,
@@ -1461,7 +1554,7 @@ export function createMediaTools(options: {
 					};
 				}
 				// Nothing to upload: leave the site's validation and preview evidence standing.
-				if (!images.some((img) => options.imageSources.allows(img.url))) {
+				if (!images.some((img) => allowed(img.url))) {
 					return {
 						success: false as const,
 						changed: false as const,
@@ -1487,11 +1580,12 @@ export function createMediaTools(options: {
 								if (options.abortSignal?.aborted) {
 									return { url: img.url, success: false as const, error: "Upload stopped." };
 								}
-								if (!options.imageSources.allows(img.url)) {
+								if (!allowed(img.url)) {
 									return { url: img.url, success: false as const, error: refusal(img.url) };
 								}
 								const result = await uploadOneMedia(
 									img.url,
+									img.shape,
 									img.filename,
 									img.alt,
 									token,
@@ -1508,7 +1602,7 @@ export function createMediaTools(options: {
 								const failureKey = `media\0${identity}`;
 								if (result.success) {
 									options.mutations.resolveUnresolvedFailure(failureKey);
-								} else if (options.imageSources.allows(image.url)) {
+								} else if (allowed(image.url)) {
 									// A refused URL is not an upload to retry: the model must find a real image first.
 									options.mutations.recordUnresolvedFailure({
 										key: failureKey,
@@ -1657,10 +1751,121 @@ export function createTools(
 		if (!read.skill) return undefined;
 		return { problems: checkSiteDesign(read.input, { requireTypeface }), skipped: read.skipped };
 	};
+	const imageSources = options.imageSources ?? new ImageSources();
+	/** Revisions whose look was reported as failing; past the limit it no longer fails the build. */
+	const lookFailures = new Set<number>();
+	const lookFails = (revision: number) => {
+		if (lookFailures.size < MAX_LOOK_FAILURES) lookFailures.add(revision);
+		return lookFailures.has(revision);
+	};
+	/** How the built home page looks, on the first build of a site with the skill. */
+	const pageLookProblems = async (): Promise<
+		{ problems: string[] } | { error: string } | undefined
+	> => {
+		if (!options.firstBuild) return undefined;
+		try {
+			await callbacks.waitForRender?.(options.abortSignal);
+			const result = await runSandboxRead((sandbox) =>
+				sandbox.exec(pageLookCommand(`look-${crypto.randomUUID().slice(0, 8)}`), {
+					timeout: 90_000,
+					signal: options.abortSignal,
+				}),
+			);
+			if (!result.success) return { error: (result.stderr || result.stdout).slice(-300) };
+			const look = parsePageLook(result.stdout);
+			if ("error" in look) return look;
+			return {
+				problems: checkPageLook(look, {
+					brief: options.firstBuild.brief,
+					photosAvailable:
+						look.photos.length > 0 ||
+						(Boolean(options.unsplashAccessKey) && !imageSources.searchFailed),
+				}),
+			};
+		} catch (error) {
+			if (isSandboxInterruption(error)) throw error;
+			options.abortSignal?.throwIfAborted();
+			return { error: error instanceof Error ? error.message : String(error) };
+		}
+	};
+	/** The look of the revision last measured, so validate_site can use what a write measured. */
+	let measured: { revision: number; look: ReturnType<typeof pageLookProblems> } | undefined;
+	const measureLook = () => {
+		const revision = convergence.currentRevision();
+		if (measured?.revision === revision) return measured.look;
+		const look = pageLookProblems();
+		const current = { revision, look };
+		measured = current;
+		const forget = () => {
+			if (measured === current) measured = undefined;
+		};
+		// Only a measurement is worth keeping: a page that failed to load is tried again.
+		look.then((result) => {
+			if (!result || "error" in result) forget();
+		}, forget);
+		return look;
+	};
+	const runTypecheck = (signal = options.abortSignal) =>
+		runSandboxRead((sandbox) =>
+			sandbox.exec("pnpm validate", { cwd: SITE_PATH, timeout: 120_000, signal }),
+		);
+	/** The typecheck a first build's last write started, for validate_site to join. */
+	let earlyTypecheck:
+		| {
+				fingerprint: Promise<string | undefined>;
+				result: ReturnType<typeof runTypecheck>;
+				stop: AbortController;
+		  }
+		| undefined;
+	let homeWritten = false;
+	/**
+	 * On a first build, check each source write while it is being saved: measure
+	 * the home page, and start the typecheck validate_site will need. A later
+	 * write replaces a typecheck still running.
+	 */
+	const checkEarly = (paths: string[]) => {
+		if (!options.firstBuild || !paths.some(isDesignSource)) return;
+		homeWritten ||= paths.includes("src/pages/index.astro");
+		if (!homeWritten) return;
+		void measureLook().catch(() => undefined);
+		earlyTypecheck?.stop.abort();
+		const stop = new AbortController();
+		const fingerprint = runSandboxRead((sandbox) => typecheckInputsFingerprint(sandbox));
+		const signal = options.abortSignal
+			? AbortSignal.any([options.abortSignal, stop.signal])
+			: stop.signal;
+		const result = fingerprint.then(async () => {
+			await callbacks.waitForRender?.(signal);
+			signal.throwIfAborted();
+			return runTypecheck(signal);
+		});
+		result.catch(() => undefined);
+		earlyTypecheck = { fingerprint, result, stop };
+	};
+	const saveSource = async (paths: string[]) => {
+		checkEarly(paths);
+		await callbacks.checkpointSite();
+	};
+	/** The early typecheck, when it covers exactly the source as it is now. */
+	const joinTypecheck = async (fingerprint: string | undefined) => {
+		const early = earlyTypecheck;
+		earlyTypecheck = undefined;
+		if (!early) return undefined;
+		try {
+			if (fingerprint !== undefined && (await early.fingerprint) === fingerprint)
+				return await early.result;
+		} catch (error) {
+			if (isSandboxInterruption(error)) throw error;
+			options.abortSignal?.throwIfAborted();
+		}
+		early.stop.abort();
+		return undefined;
+	};
 	/**
 	 * After a write to the public source, report the design check's findings
 	 * at once, like an editor's lint, so they are fixed before validate_site.
-	 * A finding never fails the write.
+	 * A first build's writes also report how the home page now looks. A finding
+	 * never fails the write.
 	 */
 	const withDesignNotes = async <T extends FileMutationResult | BatchFileMutationResult>(
 		result: T,
@@ -1672,9 +1877,14 @@ export function createTools(
 				: [result.path];
 		const written = paths.filter(isDesignSource);
 		if (written.length === 0) return result;
+		const revision = convergence.currentRevision();
 		let design: Awaited<ReturnType<typeof designProblems>>;
+		let look: Awaited<ReturnType<typeof pageLookProblems>>;
 		try {
-			design = await designProblems(false);
+			[design, look] = await Promise.all([
+				designProblems(false),
+				homeWritten ? measureLook() : undefined,
+			]);
 		} catch {
 			return result;
 		}
@@ -1683,10 +1893,21 @@ export function createTools(
 		const problems = design.problems.filter((problem) =>
 			written.some((path) => problem.includes(`${path}:`)),
 		);
-		if (problems.length === 0) return result;
+		const looks =
+			look && "problems" in look && look.problems.length > 0 && lookFails(revision)
+				? look.problems
+				: [];
+		if (problems.length === 0 && looks.length === 0) {
+			return look && "problems" in look && look.problems.length === 0
+				? {
+						...result,
+						designNotes: "The home page passes the look check. Call validate_site next.",
+					}
+				: result;
+		}
 		return {
 			...result,
-			designNotes: `${formatDesignProblems(problems, 2400)}\nvalidate_site fails until these are fixed. Fix them in your next write.`,
+			designNotes: `${formatDesignProblems([...problems, ...looks], looks.length > 0 ? VALIDATION_PROBLEMS_LIMIT : 2400)}\nvalidate_site fails until these are fixed. Fix them all in your next write${looks.length > 0 ? "; it measures the home page again, so don't call validate_site before that" : ""}.`,
 		};
 	};
 	return {
@@ -1819,7 +2040,7 @@ export function createTools(
 									if (isHotReloadFile(path)) await settleHotReload();
 									else await waitForDevServer(currentSandbox());
 									await callbacks.reloadPreview();
-									await callbacks.checkpointSite();
+									await saveSource([path]);
 									return {
 										success: true as const,
 										changed: true as const,
@@ -1984,7 +2205,7 @@ export function createTools(
 									if (changed.every((file) => isHotReloadFile(file.path))) await settleHotReload();
 									else await waitForDevServer(currentSandbox());
 									await callbacks.reloadPreview();
-									await callbacks.checkpointSite();
+									await saveSource(changed.map((file) => file.path));
 									return {
 										success: true as const,
 										changed: true as const,
@@ -2117,7 +2338,7 @@ export function createTools(
 										else await waitForDevServer(currentSandbox());
 									}
 									if (path !== "astro.config.mjs") await callbacks.reloadPreview();
-									await callbacks.checkpointSite();
+									await saveSource([path]);
 									return {
 										success: true as const,
 										changed: true as const,
@@ -2312,7 +2533,7 @@ export function createTools(
 									if (changed.every((file) => isHotReloadFile(file.path))) await settleHotReload();
 									else await waitForDevServer(currentSandbox());
 									await callbacks.reloadPreview();
-									await callbacks.checkpointSite();
+									await saveSource(changed.map((file) => file.path));
 									return {
 										success: true as const,
 										changed: true as const,
@@ -2407,7 +2628,8 @@ export function createTools(
 			description:
 				"Validate the generated public site before completion. Runs the template's frontend boundary " +
 				"check (no React/JSX/client hydration on public routes), Astro typecheck, the site-design skill's " +
-				"design check when the site has the skill, and a rendered crawl that rejects the blank scaffold and " +
+				"design check when the site has the skill (on a first build it also measures the home page's pictures, " +
+				"layouts and colour in a browser), and a rendered crawl that rejects the blank scaffold and " +
 				"broken internal links, and reports every failure together. Fix every reported problem, then call " +
 				"this again until it succeeds. A passing result includes the final preview " +
 				"screenshot of the validated revision; review it instead of calling view_preview.",
@@ -2442,6 +2664,25 @@ export function createTools(
 						};
 					}
 
+					// A write already reported this revision's look: say so at once, rather
+					// than after a typecheck and a crawl that the fix will need again.
+					const known =
+						measured?.revision === observation.revision
+							? await measured.look.catch(() => undefined)
+							: undefined;
+					if (known && "problems" in known && known.problems.length > 0) {
+						if (lookFails(observation.revision)) {
+							const output = {
+								success: false as const,
+								exitCode: 1,
+								stdout: "",
+								stderr: `${formatDesignProblems(known.problems, VALIDATION_PROBLEMS_LIMIT)}\nThe last write reported these and nothing has changed since. Fix them, then validate: the typecheck and the crawl have not run yet.`,
+							};
+							convergence.recordValidationResult(observation, output, false);
+							return output;
+						}
+					}
+
 					// A content-only change leaves the typecheck's inputs as they were
 					// when it last passed; skip it and keep the content-dependent checks.
 					const fingerprint = callbacks.typecheckCache
@@ -2449,31 +2690,43 @@ export function createTools(
 						: undefined;
 					const typecheckSkipped =
 						fingerprint !== undefined && fingerprint === callbacks.typecheckCache?.lastPassed();
-					const result = typecheckSkipped
-						? {
-								success: true,
-								exitCode: 0,
-								stdout:
-									"Source, generated types and config are unchanged since they last passed the frontend check and Astro typecheck, so those were skipped.",
-								stderr: "",
-							}
-						: await runSandboxRead((sandbox) =>
-								sandbox.exec("pnpm validate", {
-									cwd: SITE_PATH,
-									timeout: 120_000,
-									signal: options.abortSignal,
-								}),
-							);
-					const design = await designProblems(true);
-					const designFailed =
-						design !== undefined && "problems" in design && design.problems.length > 0;
-					const blockRendererValidation =
-						result.success && callbacks.validateBlockContracts
-							? await runSandboxRead((sandbox) => callbacks.validateBlockContracts!(sandbox))
+					if (typecheckSkipped) earlyTypecheck?.stop.abort();
+					// A first build's page is new, so its crawl runs beside the typecheck
+					// rather than after it. The result counts only if the typecheck passes.
+					const checkContracts = async () =>
+						callbacks.validateBlockContracts
+							? runSandboxRead((sandbox) => callbacks.validateBlockContracts!(sandbox))
 							: undefined;
+					const audit = () => runSandboxRead((sandbox) => auditSandboxPublicSite(sandbox));
+					const beside = options.firstBuild
+						? { contracts: checkContracts(), audit: audit() }
+						: undefined;
+					beside?.contracts.catch(() => undefined);
+					beside?.audit.catch(() => undefined);
+					const [result, design, pageLook] = await Promise.all([
+						typecheckSkipped
+							? {
+									success: true,
+									exitCode: 0,
+									stdout:
+										"Source, generated types and config are unchanged since they last passed the frontend check and Astro typecheck, so those were skipped.",
+									stderr: "",
+								}
+							: joinTypecheck(fingerprint).then((early) => early ?? runTypecheck()),
+						designProblems(true),
+						measureLook(),
+					]);
+					const lookProblems =
+						design && pageLook && "problems" in pageLook ? pageLook.problems : [];
+					const lookFailed = lookProblems.length > 0 && lookFails(observation.revision);
+					const sourceProblems = design && "problems" in design ? design.problems : [];
+					const designFailed = sourceProblems.length > 0 || lookFailed;
+					const blockRendererValidation = result.success
+						? await (beside?.contracts ?? checkContracts())
+						: undefined;
 					const publicSiteAudit =
 						result.success && blockRendererValidation?.success !== false
-							? await runSandboxRead((sandbox) => auditSandboxPublicSite(sandbox))
+							? await (beside?.audit ?? audit())
 							: undefined;
 					const success =
 						result.success &&
@@ -2491,6 +2744,12 @@ export function createTools(
 							result.stdout.slice(0, 6000),
 							design && "problems" in design && !designFailed ? DESIGN_CHECK_PASSED : "",
 							design && "error" in design ? `Design check could not run: ${design.error}` : "",
+							design && pageLook && "error" in pageLook
+								? `The home page's look could not be measured: ${pageLook.error}`
+								: "",
+							lookProblems.length > 0 && !lookFailed
+								? `The home page's look still has these problems. They no longer fail validation:\n${lookProblems.map((problem) => `- ${problem}`).join("\n")}`
+								: "",
 							design && "skipped" in design && design.skipped.length > 0
 								? `Design check left out ${design.skipped.length} large file(s): ${design.skipped.slice(0, 5).join(", ")}.`
 								: "",
@@ -2501,7 +2760,12 @@ export function createTools(
 							.filter(Boolean)
 							.join("\n"),
 						stderr: [
-							designFailed && "problems" in design ? formatDesignProblems(design.problems) : "",
+							designFailed
+								? formatDesignProblems(
+										[...sourceProblems, ...(lookFailed ? lookProblems : [])],
+										VALIDATION_PROBLEMS_LIMIT,
+									)
+								: "",
 							result.stderr.slice(0, 4000),
 							blockRendererValidation && !blockRendererValidation.success
 								? `Block renderer validation failed:\n${blockRendererValidation.issues.map((issue) => `- ${issue}`).join("\n")}`
@@ -2563,7 +2827,7 @@ export function createTools(
 			checkpoint: callbacks.checkpointSite,
 			abortSignal: options.abortSignal,
 			unsplashAccessKey: options.unsplashAccessKey,
-			imageSources: options.imageSources ?? new ImageSources(),
+			imageSources,
 			apiToken: options.apiToken,
 			cmsBaseUrl: options.cmsBaseUrl,
 		}),

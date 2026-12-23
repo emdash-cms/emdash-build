@@ -4,7 +4,7 @@ Set the whole system before writing components. Components then use only these t
 
 ## The token layer
 
-`src/styles/global.css` holds the token layer: two `@theme` blocks for type, radius, shadow and motion, the colour roles in `:root`, and the `page-inset` utility. Every value marked `plan` comes from your five decisions. Replace those values and keep the structure. The blank scaffold's greys are a placeholder: a site that keeps them has skipped its colour decision.
+`src/styles/global.css` holds the token layer: two `@theme` blocks for type, radius, shadow and motion, the colour roles in `:root`, and the `page-inset` utility. Every value marked `plan` comes from your six decisions. Replace those values and keep the structure. The blank scaffold's greys are a placeholder: a site that keeps them has skipped its colour decision.
 
 **Edit or rewrite `global.css` with its structure intact.** Keep its `@layer base` block, which holds the focus ring, body colours and reduced-motion handling. Keep the colour role names, because `RichText` and the primitives read them.
 
