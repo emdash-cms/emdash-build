@@ -21,6 +21,7 @@ import {
 	MODEL_COMMAND_TIMEOUT_MS,
 	modelCommand,
 	previewScreenshotCommand,
+	shapedPhotoUrl,
 	typecheckInputsFingerprintCommand,
 } from "../src/worker/tools.js";
 
@@ -33,6 +34,11 @@ function toolCallbacks(capturePreview = vi.fn()) {
 		capturePreview,
 	};
 }
+
+/** `pnpm validate` runs; validation also reads the design check's source with another `exec`. */
+const validateRuns = (exec: ReturnType<typeof vi.fn>) =>
+	exec.mock.calls.filter(([command]) => command === "pnpm validate").length;
+const NO_DESIGN_SKILL = { success: true, exitCode: 0, stdout: '{"skill":false}', stderr: "" };
 
 function validatingSandbox(
 	exec: ReturnType<typeof vi.fn>,
@@ -411,8 +417,6 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			};
 		}
 		const passing = () => ({ success: true, exitCode: 0, stdout: "typed", stderr: "" });
-		const validateCalls = (exec: ReturnType<typeof vi.fn>) =>
-			exec.mock.calls.filter(([command]) => command === "pnpm validate").length;
 
 		it("skips the typecheck in a later turn when the source is unchanged", async () => {
 			const typecheckCache = cache();
@@ -428,7 +432,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 			expect(second).toMatchObject({ success: true, typecheckSkipped: true });
 			expect(String(second.stdout)).toContain("unchanged");
-			expect(validateCalls(exec)).toBe(1);
+			expect(validateRuns(exec)).toBe(1);
 			// The rendered crawl still runs: content may have changed.
 			expect(sandbox.fetchPort).toHaveBeenCalledTimes(2);
 		});
@@ -442,7 +446,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			).validate_site.execute as unknown as () => Promise<Record<string, unknown>>;
 
 			await expect(validate()).resolves.toMatchObject({ success: true });
-			expect(validateCalls(exec)).toBe(1);
+			expect(validateRuns(exec)).toBe(1);
 			expect(typecheckCache.recordPassed).toHaveBeenCalledWith(digest("b"));
 		});
 
@@ -529,7 +533,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 				{ ...toolCallbacks(), typecheckCache: cache(digest("c")) } as never,
 			).validate_site.execute as () => Promise<unknown>;
 			await expect(again()).resolves.toMatchObject({ success: true });
-			expect(validateCalls(unreadable.exec)).toBe(1);
+			expect(validateRuns(unreadable.exec)).toBe(1);
 		});
 	});
 
@@ -547,7 +551,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 		expect(first).toMatchObject({ success: true });
 		expect(second).toMatchObject({ success: true, cached: true });
-		expect(exec).toHaveBeenCalledTimes(1);
+		expect(validateRuns(exec)).toBe(1);
 	});
 
 	it("records live block renderer evidence with successful validation", async () => {
@@ -711,12 +715,11 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 	});
 
 	it("reuses unchanged validation errors until the site mutates", async () => {
-		const exec = vi.fn(async () => ({
-			success: false,
-			exitCode: 1,
-			stdout: "type error",
-			stderr: "",
-		}));
+		const exec = vi.fn(async (command: string) =>
+			command === "pnpm validate"
+				? { success: false, exitCode: 1, stdout: "type error", stderr: "" }
+				: NO_DESIGN_SKILL,
+		);
 		const tools = createTools({ exec } as never, toolCallbacks() as never);
 		const validate = tools.validate_site.execute as () => Promise<unknown>;
 
@@ -725,7 +728,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 		expect(first).toMatchObject({ success: false, stdout: "type error" });
 		expect(second).toMatchObject({ success: false, cached: true });
-		expect(exec).toHaveBeenCalledTimes(1);
+		expect(validateRuns(exec)).toBe(1);
 	});
 
 	it("coalesces overlapping preview captures for one revision", async () => {
@@ -851,11 +854,12 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			stdout: string;
 			stderr: string;
 		}) => void;
-		const exec = vi.fn(
-			() =>
-				new Promise((resolve) => {
-					resolveValidation = resolve;
-				}),
+		const exec = vi.fn((command: string) =>
+			command === "pnpm validate"
+				? new Promise((resolve) => {
+						resolveValidation = resolve;
+					})
+				: Promise.resolve(NO_DESIGN_SKILL),
 		);
 		const convergence = new BuildConvergence();
 		const tools = createTools(validatingSandbox(exec) as never, toolCallbacks() as never, {
@@ -864,7 +868,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		const validate = tools.validate_site.execute as () => Promise<unknown>;
 
 		const pending = validate();
-		await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() => expect(validateRuns(exec)).toBe(1));
 		const finishMutation = convergence.beginMutation();
 		resolveValidation({ success: true, exitCode: 0, stdout: "validated", stderr: "" });
 
@@ -880,15 +884,16 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 			stdout: string;
 			stderr: string;
 		}) => void;
-		const exec = vi
-			.fn()
-			.mockImplementationOnce(
-				() =>
-					new Promise((resolve) => {
-						resolveValidation = resolve;
-					}),
-			)
-			.mockResolvedValueOnce({ success: false, exitCode: 1, stdout: "current", stderr: "" });
+		const runs = [
+			() =>
+				new Promise((resolve) => {
+					resolveValidation = resolve;
+				}),
+			() => Promise.resolve({ success: false, exitCode: 1, stdout: "current", stderr: "" }),
+		];
+		const exec = vi.fn((command: string) =>
+			command === "pnpm validate" ? runs.shift()!() : Promise.resolve(NO_DESIGN_SKILL),
+		);
 		const convergence = new BuildConvergence();
 		const tools = createTools({ exec } as never, toolCallbacks() as never, {
 			convergence,
@@ -896,14 +901,14 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		const validate = tools.validate_site.execute as () => Promise<unknown>;
 
 		const pending = validate();
-		await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() => expect(validateRuns(exec)).toBe(1));
 		const finishMutation = convergence.beginMutation();
 		resolveValidation({ success: false, exitCode: 1, stdout: "stale", stderr: "" });
 
 		await expect(pending).resolves.toMatchObject({ success: false, retryable: true });
 		finishMutation();
 		await expect(validate()).resolves.toMatchObject({ success: false, stdout: "current" });
-		expect(exec).toHaveBeenCalledTimes(2);
+		expect(validateRuns(exec)).toBe(2);
 	});
 
 	it("hands the model a screenshot once, then releases its bytes", async () => {
@@ -1192,6 +1197,87 @@ describe("image uploads", () => {
 		vi.stubGlobal("fetch", fetchMock);
 		return fetchMock;
 	}
+
+	it("searches with an orientation and returns each photo's shape and colour", async () => {
+		const fetchMock = vi.fn(async (_url: string | URL) =>
+			Response.json({
+				results: [
+					{
+						id: "a",
+						width: 3000,
+						height: 4000,
+						color: "#a86b3c",
+						description: "Loaves",
+						alt_description: null,
+						urls: { raw: "https://images.unsplash.com/photo-a?ixid=1", regular: "", small: "" },
+						user: { name: "A", username: "a" },
+						links: { html: "" },
+					},
+				],
+			}),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+		const tools = createTools({} as never, {} as never, { unsplashAccessKey: "key" });
+		const search = (tools as Record<string, { execute?: unknown }>).search_unsplash!.execute as (
+			input: object,
+		) => Promise<{ photos: Array<Record<string, unknown>> }>;
+		const { photos } = await search({ query: "loaves", count: 1, orientation: "portrait" });
+		expect(String(fetchMock.mock.calls[0]![0])).toContain("orientation=portrait");
+		expect(photos[0]).toMatchObject({ shape: "portrait", colour: "#a86b3c" });
+		// The whole photo: upload_media crops it for its frame.
+		expect(String(photos[0]!.url)).toContain("w=2400&fit=max");
+	});
+
+	it("shows the model ids, not addresses, and uploads a photo by its id", async () => {
+		const raw = "https://images.unsplash.com/photo-basalt?ixid=1";
+		const fetchMock = serveImages([raw]);
+		const tools = createTools({} as never, toolCallbacks() as never, {
+			apiToken: "test-token",
+			cmsBaseUrl: () => "https://site.example/",
+			unsplashAccessKey: "key",
+		}) as unknown as Record<
+			string,
+			{
+				execute(input: object): Promise<Record<string, unknown>>;
+				toModelOutput?(result: { output: unknown }): unknown;
+			}
+		>;
+		const output = await tools.search_unsplash!.execute({ query: "basalt", count: 1 });
+		const shown = JSON.stringify(tools.search_unsplash!.toModelOutput!({ output }));
+		expect(shown).toContain('"id":"photo-0"');
+		expect(shown).not.toContain("https://");
+
+		await expect(
+			tools.upload_media!.execute({
+				images: [
+					{ photo: "photo-0", shape: "wide", alt: "Basalt" },
+					{ photo: "from-memory", alt: "Guessed" },
+				],
+			}),
+		).resolves.toMatchObject({
+			uploaded: 1,
+			results: [
+				{ success: true, fieldValue: { id: "media-1", alt: "Basalt" } },
+				{ success: false, error: expect.stringContaining("No photo search") },
+			],
+		});
+		const fetched = fetchMock.mock.calls.map(([url]) => String(url));
+		expect(fetched.some((url) => url.startsWith(raw) && url.includes("h=1200"))).toBe(true);
+		expect(fetched.some((url) => url.includes("from-memory"))).toBe(false);
+	});
+
+	it("crops an Unsplash photo to the shape asked for, and leaves other images alone", () => {
+		const found = "https://images.unsplash.com/photo-a?ixid=1&w=2400&fit=max&auto=format&q=75";
+		const wide = new URL(shapedPhotoUrl(found, "wide"));
+		expect(Object.fromEntries(wide.searchParams)).toMatchObject({
+			ixid: "1",
+			w: "2400",
+			h: "1200",
+			fit: "crop",
+		});
+		expect(shapedPhotoUrl(found, undefined)).toBe(found);
+		expect(shapedPhotoUrl("https://example.com/me.jpg", "wide")).toBe("https://example.com/me.jpg");
+	});
 
 	it("sends each image's alt text with its upload", async () => {
 		const fetchMock = serveImages();

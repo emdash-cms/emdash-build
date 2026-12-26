@@ -36,6 +36,32 @@ const question = {
 };
 
 type Reply = string | { name: string; args: object } | ((signal: AbortSignal) => Promise<Response>);
+/** A provider reply that is one function call. */
+function functionCall({ name, args }: { name: string; args: object }) {
+	const item = {
+		type: "function_call",
+		id: `fc_${name}`,
+		call_id: `call_${name}_held`,
+		arguments: JSON.stringify(args),
+		name,
+		status: "completed",
+	};
+	const response = {
+		id: `resp_${name}`,
+		model: "fixture",
+		output: [item],
+		status: "completed",
+		usage: { input_tokens: 9, output_tokens: 2, total_tokens: 11 },
+	};
+	const events = [
+		{ type: "response.created", response: { ...response, status: "in_progress", output: [] } },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.completed", response },
+	];
+	return new Response(events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join(""), {
+		headers: { "Content-Type": "text/event-stream" },
+	});
+}
 function gateway(...replies: Reply[]) {
 	const bodies: {
 		model: string;
@@ -881,6 +907,187 @@ const ask = (id: string, text: string) => ({
 	...brief,
 	id,
 	parts: [{ type: "text" as const, text }],
+});
+
+describe("a first build's content program", () => {
+	beforeEach(async () => {
+		await reset();
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const program = {
+		name: "run_cms_script",
+		args: {
+			code: 'async () => { await cms.settings_update({ title: "Bonnie Bakes" }); await cms.settings_update({ tagline: "Bread" }); return { done: true }; }',
+		},
+	};
+	const page = {
+		name: "write_file",
+		args: { path: "src/pages/index.astro", content: "<h1>Bonnie Bakes</h1>" },
+	};
+	const latch = () => {
+		let open!: () => void;
+		const opened = new Promise<void>((resolve) => (open = resolve));
+		return { open, opened };
+	};
+	/** A site whose CMS and file writes are recorded in order, each settings write passing `gate` first. */
+	function site(agent: BuilderAgent, gate: () => Promise<unknown> = async () => {}) {
+		const order: string[] = [];
+		readyWorkspace(agent);
+		withCmsTool(agent, "settings_update");
+		const ops = agent as unknown as { sandboxOps(): object };
+		const base = ops.sandboxOps();
+		Object.assign(agent, {
+			refreshAndReloadPreview: async () => {},
+			toolSandboxOps: () => ({
+				...base,
+				readFile: async () => ({ success: false }),
+				writeFile: async () => {
+					order.push("page");
+					return { success: true };
+				},
+			}),
+		});
+		Object.assign(agent.mcp, {
+			callTool: async (request: { name: string; arguments: Record<string, unknown> }) => {
+				if (request.name === "settings_update") {
+					order.push(`start ${Object.keys(request.arguments)[0]}`);
+					await gate();
+					order.push(`end ${Object.keys(request.arguments)[0]}`);
+				}
+				return { content: [{ type: "text", text: '{"items":[]}' }] };
+			},
+		});
+		return order;
+	}
+	const opened = async () => {
+		const stub = testEnv.BuilderAgent.getByName(project);
+		await stub.initializeOwnership(guest);
+		return stub;
+	};
+
+	it("runs while the model writes the page, which waits for it and reports it", async () => {
+		const asked = latch();
+		const bodies = gateway(
+			"I will start.",
+			program,
+			async () => {
+				// The page is being written while the program's first change is still under way.
+				asked.open();
+				return functionCall(page);
+			},
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
+			"Built the bakery.",
+		);
+		await runInDurableObject(await opened(), async (agent) => {
+			const order = site(agent, () => asked.opened);
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect(order).toEqual(["start title", "end title", "start tagline", "end tagline", "page"]);
+			expect(agent.state.initialGeneration?.status).toBe("ready");
+			// Photos go through the program, so they cost no step of their own.
+			expect(bodies[1]?.tools.map(({ name }) => name)).not.toContain("upload_media");
+			expect(JSON.stringify(bodies[2]?.input)).toContain("Running in the background");
+			const reported = JSON.stringify(bodies[3]?.input);
+			expect(reported).toContain("The background content program finished:");
+			expect(JSON.stringify(bodies[4]?.input).split("content program finished:")).toHaveLength(2);
+		});
+	});
+
+	it("tells the model what failed with the page it wrote meanwhile", async () => {
+		const bodies = gateway(
+			"I will start.",
+			{
+				...program,
+				args: {
+					code: 'async () => { await cms.settings_update({ title: "Bonnie" }); throw new Error("no such field"); }',
+				},
+			},
+			page,
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
+			"Built the bakery.",
+		);
+		await runInDurableObject(await opened(), async (agent) => {
+			site(agent);
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			const told = JSON.stringify(bodies[3]?.input);
+			expect(told).toContain("did not finish cleanly");
+			expect(told).toContain("no such field");
+		});
+	});
+
+	it("runs a later program in the foreground, once there is a page", async () => {
+		const bodies = gateway(
+			"I will start.",
+			page,
+			program,
+			{ name: "validate_site", args: {} },
+			"The visual check is complete.",
+			"Built the bakery.",
+		);
+		await runInDurableObject(await opened(), async (agent) => {
+			site(agent);
+			await sendTurn(agent, guest, brief);
+			await settled(agent);
+			expect(JSON.stringify(bodies[3]?.input)).not.toContain("Running in the background.");
+			expect(JSON.stringify(bodies[3]?.input)).toContain("done");
+		});
+	});
+
+	it("asks for review, and repeats nothing, when the Worker disappears during the program", async () => {
+		const bodies = gateway("I will start.", program, () => new Promise(() => {}), page, "Done.");
+		const started = latch();
+		const orders: string[][] = [];
+		await runInDurableObject(await opened(), async (agent) => {
+			orders.push(
+				site(agent, () => {
+					started.open();
+					return new Promise(() => {});
+				}),
+			);
+			await sendTurn(agent, guest, brief);
+			await started.opened;
+		});
+		await abortAllDurableObjects();
+		await runInDurableObject(testEnv.BuilderAgent.getByName(project), async (agent) => {
+			orders.push(site(agent));
+			await agent.lifecycle.start();
+			await settled(agent);
+			expect(agent.state.interruptedChange).toBe("run_cms_script");
+			expect(agent.state.complete).not.toBe(true);
+		});
+		expect(orders).toEqual([["start title"], []]);
+		expect(bodies).toHaveLength(3);
+	});
+
+	it("stops the program with the turn, before its next change", async () => {
+		const [started, release, writing] = [latch(), latch(), latch()];
+		gateway("I will start.", program, (signal) => {
+			writing.open();
+			return new Promise((_resolve, reject) =>
+				signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+			);
+		});
+		await runInDurableObject(await opened(), async (agent) => {
+			const order = site(agent, () => {
+				started.open();
+				return release.opened;
+			});
+			await sendTurn(agent, guest, brief);
+			await Promise.all([started.opened, writing.opened]);
+			const stopping = agent.stopGeneration("opening");
+			release.open();
+			await stopping;
+			await settled(agent);
+			expect(order.filter((step) => step.startsWith("start"))).toEqual(["start title"]);
+			expect(agent.state.initialGeneration?.status).toBe("stopped");
+		});
+	});
 });
 
 describe("follow-ups on a site that is restoring", () => {

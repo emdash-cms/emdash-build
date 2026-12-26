@@ -7,6 +7,8 @@ export const INITIAL_SCAFFOLD_PATHS = [
 	"src/styles/global.css",
 	"src/pages/index.astro",
 	"package.json",
+	".agents/skills/site-design/SKILL.md",
+	".agents/skills/site-design/references/tokens.md",
 ] as const;
 
 const TEMPLATE_GUIDANCE_PATH = "AGENTS.md";

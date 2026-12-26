@@ -29,6 +29,8 @@ interface ScriptOptions extends CmsToolContext {
 	imageSources: ImageSources;
 	apiToken?: string;
 	cmsBaseUrl?: () => string | undefined;
+	/** Photos go through a program: `upload_media` is not offered on its own, so a program repairs it. */
+	uploadsInProgram?: boolean;
 }
 
 interface CmsToolOptions extends ScriptOptions {
@@ -91,6 +93,10 @@ export function buildCmsScriptTool(
 										cms.assertWritable();
 										return operation();
 									}, runOptions),
+								recordUnresolvedFailure: (failure) =>
+									scope.recordUnresolvedFailure(
+										options.uploadsInProgram ? { ...failure, toolName: CMS_SCRIPT_TOOL } : failure,
+									),
 							},
 							checkpoint: () => deferred.checkpoint(),
 							abortSignal: run.signal,
