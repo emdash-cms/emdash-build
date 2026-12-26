@@ -54,6 +54,8 @@ src/
 
    The site-design skill is enforced by two checks. `design-check.ts` reads the source. The page look (`page-look.ts`, with `page-look.browser.js` running in the Sandbox's browser) measures the built home page at desktop and phone width for photos, layout variety, colour and one section of its own. It runs on first builds only, and stops failing `validate_site` after three failed revisions.
 
+   Left alone, the model lays out every home page the same way: a headline beside a photo, then a painted band with a list. So each project is given a direction from its own id (`directions.ts`): poster, working page, pattern, window, overlap, catalogue or after dark. The build prompt carries that recipe and one fallback, the page names the one it follows in `data-direction`, and the page look checks its opening against it. The direction is assigned, not offered, because a model offered three took the same one for most briefs. `data-direction="own"` is allowed only when the brief lays out the page itself.
+
    Builder-managed files (`src/worker.ts`, `src/live.config.ts`, `wrangler.jsonc`, `.dev.vars`, `AGENTS.md`, and `.agents/skills/site-design/SKILL.md`, whose presence turns on the design check) are refused by `write_file`/`edit_file` (`.dev.vars*` also by `read_file`/`read_files`), and `exec` runs inside `guardProtectedFiles`, which restores any it changed. The guard catches mistakes, not a determined model, so the scaffold guidance that enters the system prompt is pinned in the agent's SQLite rather than re-read from the sandbox.
 
    The model has no deployment tool. User-initiated static WfP publishing remains behind the server-owned `ENABLE_PUBLIC_PUBLISHING` release flag and account/project authorization.

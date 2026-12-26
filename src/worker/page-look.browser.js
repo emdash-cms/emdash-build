@@ -86,11 +86,13 @@
 		`#${[r, g, b].map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
 	/**
 	 * A photo's colour as a section can be painted with it: the same hue, strong
-	 * enough to count as colour and dark enough for light text.
+	 * enough to count as colour and dark enough for light text. Yellows turn to
+	 * mud when they are darkened, so those stay bright and take dark text.
 	 */
 	const paint = (r8, g8, b8) => {
 		const from = oklch(r8, g8, b8);
-		const l = Math.min(Math.max(from.l, 0.36), 0.5);
+		const yellow = from.h >= 62 && from.h <= 112;
+		const l = yellow ? 0.8 : Math.min(Math.max(from.l, 0.36), 0.5);
 		const [cos, sin] = [Math.cos((from.h * Math.PI) / 180), Math.sin((from.h * Math.PI) / 180)];
 		for (let c = Math.max(from.c, 0.11); ; c -= 0.005) {
 			const [A, B] = [c * cos, c * sin];
@@ -103,7 +105,7 @@
 				-0.0041960863 * x - 0.7034186147 * y + 1.707614701 * z,
 			];
 			if (c > 0.085 && rgb.some((v) => v < 0 || v > 1)) continue;
-			return hex(
+			const value = hex(
 				...rgb.map((v) => {
 					const clipped = Math.min(Math.max(v, 0), 1);
 					return (
@@ -111,6 +113,7 @@
 					);
 				}),
 			);
+			return yellow ? `${value} with dark text` : value;
 		}
 	};
 	const colours = new Map();
@@ -221,13 +224,16 @@
 	const kindOf = (el) => {
 		const share = photoShare(rectOf(el));
 		if (share >= 0.5) return "photo";
+		const svgs = el.matches("svg") ? [el] : [...el.querySelectorAll("svg")];
+		if (svgs.some((svg) => area(rectOf(svg)) >= 0.5 * area(rectOf(el)))) return "drawing";
 		if (el.matches("figure") || el.querySelector("figure")) return "figure";
 		if (el.querySelectorAll("input, select, textarea").length >= 2) return "form";
 		if (el.matches("h1, h2") || el.querySelector("h1, h2")) return "heading";
 		return share >= 0.2 ? "photo card" : "text";
 	};
 	const contentOf = (el) =>
-		[...el.children].filter((child) => {
+		// A drawing is one thing, however many shapes it has.
+		[...(el.matches("svg") ? [] : el.children)].filter((child) => {
 			if (skipped.test(child.tagName) || !visible(child) || floating(child)) return false;
 			const r = rectOf(child);
 			return r.w >= 24 && r.h >= 10;
@@ -314,6 +320,16 @@
 		}
 	}
 	const share = (test) => Math.round((grid.filter(test).length / grid.length) * 1000) / 1000;
+	// The colours that cover real areas, and how much of the page outside its photos is deep or strong.
+	const painted = grid.filter((cell) => cell !== "photo");
+	const covers = new Map();
+	for (const cell of painted) covers.set(cell.hex, (covers.get(cell.hex) ?? 0) + 1);
+	const grounds = [...new Map(painted.map((cell) => [cell.hex, cell])).values()]
+		.map(({ hex, l, c, h }) => ({ hex, l, c, h, share: covers.get(hex) / grid.length }))
+		.filter((ground) => ground.share >= 0.03)
+		.sort((a, b) => b.share - a.share)
+		.slice(0, 8);
+	const deep = painted.filter((cell) => cell.l < 0.42 || (cell.c >= 0.08 && cell.l < 0.72));
 	const probe = document.createElement("i");
 	probe.style.color = "var(--site-brand, transparent)";
 	document.body.append(probe);
@@ -377,6 +393,71 @@
 			visible(el) && rectOf(el).w >= 300 && rectOf(el).h >= 180 && photoShare(rectOf(el)) < 0.5,
 	).length;
 	const px = (el) => parseFloat(getComputedStyle(el).fontSize);
+
+	// The opening: what the first screen shows, and whether its headline stands beside a picture.
+	const FOLD = 900;
+	const h1El = [...document.querySelectorAll("h1")].find(visible);
+	let h1 = null;
+	if (h1El) {
+		// The lettering itself, not the box around it.
+		const range = document.createRange();
+		range.selectNodeContents(h1El);
+		const r = range.getBoundingClientRect();
+		const largest = Math.max(px(h1El), ...[...h1El.querySelectorAll("*")].filter(visible).map(px));
+		h1 = { ...round({ x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height }) };
+		h1.size = Math.round(largest);
+	}
+	const onFirstScreen = (r) => r.y < FOLD - 60;
+	const drawings = [...main.querySelectorAll("svg, figure, [data-product-view]")]
+		.filter((el) => visible(el) && !el.parentElement.closest("svg, figure, [data-product-view]"))
+		.map((el) => ({
+			kind: el.tagName === "svg" || el.querySelector("svg") ? "drawing" : "figure",
+			r: rectOf(el),
+			shapes: el.querySelectorAll(
+				el.tagName === "svg" || el.querySelector("svg")
+					? "path, circle, ellipse, rect, line, polyline, polygon, use"
+					: "*",
+			).length,
+		}))
+		.filter(({ r }) => r.w >= 300 && r.h >= 180 && photoShare(r) < 0.5 && onFirstScreen(r));
+	const openingPhotos = photos.filter((photo) => onFirstScreen(photo.r));
+	const shown = [
+		...openingPhotos.map(({ r }) => ({ kind: "photo", r })),
+		...drawings.map(({ kind, r }) => ({ kind, r })),
+	].sort((a, b) => area(b.r) - area(a.r));
+	const beside = Boolean(
+		h1 &&
+		shown.some(({ r }) => {
+			const apart = h1.x + h1.w <= r.x + 8 || r.x + r.w <= h1.x + 8;
+			const shared = Math.min(h1.y + h1.h, r.y + r.h) - Math.max(h1.y, r.y);
+			return apart && shared > 0.4 * Math.min(h1.h, r.h);
+		}),
+	);
+	const rowTops = [];
+	for (const el of texts) {
+		if (!main.contains(el) || el.closest("h1, h2, a[class*='btn'], button") || !visible(el))
+			continue;
+		const r = rectOf(el);
+		if (px(el) < 26 || r.y + r.h > FOLD + 20) continue;
+		if (!rowTops.some((top) => Math.abs(top - r.y) < 20)) rowTops.push(r.y);
+	}
+	const sizes = [];
+	for (const { r } of openingPhotos) {
+		const same = sizes.some(
+			(s) => Math.abs(s.w - r.w) < 0.12 * s.w && Math.abs(s.h - r.h) < 0.12 * s.h,
+		);
+		if (!same) sizes.push(r);
+	}
+	const drawing = drawings.sort((a, b) => area(b.r) - area(a.r))[0];
+	const opening = {
+		h1,
+		lead: shown[0] ? { kind: shown[0].kind, ...round(shown[0].r) } : null,
+		beside,
+		photos: openingPhotos.length,
+		photoSizes: sizes.length,
+		rows: rowTops.length,
+		drawing: drawing ? { ...round(drawing.r), shapes: drawing.shapes } : null,
+	};
 	const signature = [...document.querySelectorAll("[data-signature]")]
 		.filter(visible)
 		.map((el) => ({
@@ -393,6 +474,12 @@
 				const r = rectOf(drawing);
 				return r.w >= 300 && r.h >= 180 && photoShare(r) < 0.5;
 			}),
+			cells: Math.max(
+				0,
+				...[...el.querySelectorAll("table")]
+					.filter(visible)
+					.map((table) => table.querySelectorAll("td, th").length),
+			),
 			...round(rectOf(el)),
 		}));
 
@@ -473,6 +560,11 @@
 		width: innerWidth,
 		height,
 		desktop: spill(),
+		direction: (document.querySelector("[data-direction]")?.getAttribute("data-direction") ?? "")
+			.trim()
+			.toLowerCase()
+			.slice(0, 40),
+		opening,
 		sections,
 		photos: photos.slice(0, 40).map((photo) => ({
 			key: photo.key,
@@ -488,6 +580,8 @@
 		colour: {
 			strong: share((cell) => cell !== "photo" && cell.c >= 0.08),
 			photo: share((cell) => cell === "photo"),
+			deep: painted.length ? Math.round((deep.length / painted.length) * 100) / 100 : 0,
+			grounds,
 			ground: base.alpha > 0.5 ? base.hex : "#ffffff",
 			brand: brand.alpha > 0 ? { hex: brand.hex, l: brand.l, c: brand.c, h: brand.h } : null,
 			photos: photoColours,

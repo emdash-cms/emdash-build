@@ -100,6 +100,6 @@ Shelf faces are variable, so any weight in their range works, including in-betwe
 **Choosing faces**
 
 - **Choose from the subject's character.** Start from words, not names: is the subject literary, engineered, handmade, civic, playful, technical? Then find a family that carries that character.
-- **One family by default.** A second family is only for one bold place, the h1, when the idea calls for it, and then it differs clearly from the first. A serif display over a sans body, picked by habit, is the most common generated look.
+- **One family by default.** A second family is only for one bold place, the h1, when the direction or the idea calls for it, and then it differs clearly from the first. A serif display over a sans body, picked by habit, is the most common generated look.
 - **Overused faces to avoid unless the brief names them:** Inter, Roboto, Open Sans, Lato, Poppins, Montserrat, Space Grotesk, Playfair Display, Fraunces, Instrument Serif. They mark a page as a default.
 - **Monospace is for code**, not for labels.

@@ -26,6 +26,7 @@ import {
 	isDesignSource,
 	type DesignCheckInput,
 } from "./design-check.js";
+import type { Direction } from "./directions.js";
 import { checkPageLook, pageLookCommand, parsePageLook } from "./page-look.js";
 import { SerialTaskQueue } from "./serial-task-queue.js";
 
@@ -869,8 +870,8 @@ interface ToolOptions {
 	apiToken?: string;
 	/** Public preview URL of the site (ends with `/`), used to reach the CMS API. Read at call time: a restore can move a quick-tunnel preview. */
 	cmsBaseUrl?: () => string | undefined;
-	/** Set on a site's first build: what the user asked for, which the page-look rules defer to. */
-	firstBuild?: { brief: string };
+	/** Set on a site's first build: what the user asked for, and the direction its page follows. */
+	firstBuild?: { brief: string; directions: readonly Direction[] };
 	/** Deliver screenshot image bytes to the model for visual QA. */
 	previewImagesEnabled?: boolean;
 	/** Maximum exploratory screenshot images delivered before final validation. */
@@ -1777,6 +1778,7 @@ export function createTools(
 			return {
 				problems: checkPageLook(look, {
 					brief: options.firstBuild.brief,
+					directions: options.firstBuild.directions,
 					photosAvailable:
 						look.photos.length > 0 ||
 						(Boolean(options.unsplashAccessKey) && !imageSources.searchFailed),

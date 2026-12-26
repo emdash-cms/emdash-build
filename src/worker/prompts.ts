@@ -20,6 +20,7 @@ import blocksFollowUp from "./prompts/blocks-follow-up.md?raw";
 import followUpPrompt from "./prompts/build-follow-up.md?raw";
 import interviewHeader from "./prompts/interview.md?raw";
 import interviewBlank from "./prompts/interview-blank.md?raw";
+import { directionsPrompt, type Direction } from "./directions.js";
 import type { InitialScaffoldContext } from "./initial-scaffold.js";
 
 export function buildInterviewPrompt(): string {
@@ -34,6 +35,10 @@ export interface BuildPromptOptions {
 	editMode?: boolean;
 	/** `run_cms_script` is available this turn. */
 	cmsScripts?: boolean;
+	/** The direction a first build follows, and its fallback. */
+	directions?: readonly Direction[];
+	/** What the user asked for, which decides whether the page may leave both. */
+	brief?: string;
 }
 
 const CMS_PROGRAMS = [
@@ -70,6 +75,8 @@ export function buildBuildPrompt({
 	initialScaffoldContext,
 	editMode = false,
 	cmsScripts = false,
+	directions = [],
+	brief,
 }: BuildPromptOptions): string {
 	if (editMode) {
 		return [followUpPrompt, ...(cmsScripts ? [CMS_PROGRAMS] : []), blocksFollowUp].join("\n\n");
@@ -84,6 +91,7 @@ export function buildBuildPrompt({
 	}
 	if (initialScaffoldContext) sections.push(initialScaffoldSection(initialScaffoldContext));
 	if (cmsScripts) sections.push(CMS_PROGRAMS, FIRST_CONTENT_PROGRAM);
+	if (directions.length) sections.push(directionsPrompt(directions, brief));
 	// Runtime-owned and last so stale guidance pinned in recovered sessions cannot override it.
 	sections.push(blocksContract);
 	return sections.join("\n\n");

@@ -9,6 +9,7 @@ import {
 	parsePageLook,
 	type PageLook,
 } from "../src/worker/page-look.js";
+import type { Direction } from "../src/worker/directions.js";
 import { createTools } from "../src/worker/tools.js";
 
 const section = (name: string, layout: string, y = 0) => ({
@@ -31,13 +32,23 @@ const photo = (key: string, at: number, w = 600, h = 400) => ({
 	h,
 });
 
-/** A page that passes: three photos, four layouts, its own section, a painted band. */
+/** A page that passes: a photo edge to edge over its headline, four layouts, its own section, a painted band. */
 function goodLook(change: Partial<PageLook> = {}): PageLook {
 	return {
 		width: 1440,
 		height: 3000,
+		direction: "",
+		opening: {
+			h1: { x: 144, y: 720, w: 700, h: 90, size: 80 },
+			lead: { kind: "photo", x: 0, y: 80, w: 1440, h: 640 },
+			beside: false,
+			photos: 1,
+			photoSizes: 1,
+			rows: 0,
+			drawing: null,
+		},
 		sections: [
-			section("Good bread", "heading | photo"),
+			section("Good bread", "photo"),
 			section("The bake board", "heading / 4 × text"),
 			section("Story", "photo / text"),
 			section("Visit", "heading | text"),
@@ -52,6 +63,7 @@ function goodLook(change: Partial<PageLook> = {}): PageLook {
 				section: 1,
 				text: 56,
 				drawing: false,
+				cells: 0,
 				x: 0,
 				y: 0,
 				w: 1440,
@@ -62,6 +74,11 @@ function goodLook(change: Partial<PageLook> = {}): PageLook {
 		colour: {
 			strong: 0.2,
 			photo: 0.2,
+			deep: 0.2,
+			grounds: [
+				{ hex: "#f7f6f0", l: 0.97, c: 0.01, h: 95, share: 0.6 },
+				{ hex: "#b5572a", l: 0.56, c: 0.13, h: 44, share: 0.2 },
+			],
 			ground: "#f7f6f0",
 			brand: { hex: "#b5572a", l: 0.56, c: 0.13, h: 44 },
 			photos: ["#a26449", "#9d7d54"],
@@ -74,7 +91,8 @@ const check = (
 	change: Partial<PageLook> = {},
 	brief = "A bakery in Bristol",
 	photosAvailable = true,
-) => checkPageLook(goodLook(change), { brief, photosAvailable }).join("\n");
+	directions: readonly Direction[] = [],
+) => checkPageLook(goodLook(change), { brief, photosAvailable, directions }).join("\n");
 
 describe("page look", () => {
 	it("passes a page with pictures, changing layouts, its own section and colour", () => {
@@ -119,9 +137,9 @@ describe("page look", () => {
 	});
 
 	it("names the sections that share a layout", () => {
-		const sections = ["Menu", "Story", "Visit"].map((name) => section(name, "heading | text"));
+		const sections = ["Menu", "Story", "Visit"].map((name) => section(name, "3 × text"));
 		expect(check({ sections: [...goodLook().sections.slice(0, 2), ...sections] })).toContain(
-			'3 of 5 sections share one layout, heading | text ("Menu", "Story", "Visit")',
+			'3 of 5 sections share one layout, 3 × text ("Menu", "Story", "Visit")',
 		);
 		// Plain stacked text is not a layout to vary.
 		const plain = ["A", "B", "C"].map((name) => section(name, "heading"));
@@ -143,9 +161,33 @@ describe("page look", () => {
 	it("wants scale or a drawing to carry the marked section", () => {
 		const [mark] = goodLook().signature;
 		expect(check({ signature: [{ ...mark!, text: 18 }] })).toContain(
-			"largest text besides the heading is 18px and it has no drawing",
+			"largest text besides the heading is 18px, and it has no drawing or full table",
 		);
 		expect(check({ signature: [{ ...mark!, text: 18, drawing: true }] })).toBe("");
+	});
+
+	it("lets a full table carry the marked section", () => {
+		const [mark] = goodLook().signature;
+		expect(check({ signature: [{ ...mark!, text: 18, cells: 20 }] })).toBe("");
+		expect(check({ signature: [{ ...mark!, text: 18, cells: 6 }] })).toContain("full table");
+	});
+
+	it("keeps headings beside things to two sections, whatever stands beside them", () => {
+		const sections = [
+			section("Good bread", "photo"),
+			section("Menu", "heading | photo"),
+			section("Story", "heading | text / 3 × text"),
+			section("Visit", "heading | figure"),
+		];
+		expect(check({ sections })).toContain(
+			'3 of 4 sections put their heading beside something ("Menu", "Story", "Visit")',
+		);
+		expect(check({ sections: sections.slice(0, 3) })).toBe("");
+	});
+
+	it("rejects an opening with its headline beside a picture", () => {
+		const opening = { ...goodLook().opening, beside: true };
+		expect(check({ opening })).toContain("The headline stands beside a picture");
 	});
 
 	it("accepts four photos in one section, as a portfolio shows them", () => {
@@ -179,16 +221,17 @@ describe("page look", () => {
 
 	it("asks a pale page for colour, unless photos fill it", () => {
 		const { colour } = goodLook();
-		expect(check({ colour: { ...colour, strong: 0.01 } })).toContain(
+		expect(check({ colour: { ...colour, strong: 0.01, deep: 0.01 } })).toContain(
 			"Strong colour covers 1% of the page and photos 20%",
 		);
-		expect(check({ colour: { ...colour, strong: 0, photo: 0.4 } })).toBe("");
+		expect(check({ colour: { ...colour, strong: 0, deep: 0, photo: 0.4 } })).toBe("");
 	});
 
 	it("says when a painted brand colour is too muted to count", () => {
 		const colour = {
 			...goodLook().colour,
 			strong: 0,
+			deep: 0,
 			photo: 0.2,
 			brand: { hex: "#3e5c7b", l: 0.47, c: 0.063, h: 250 },
 			photos: ["#1f5c94"],
@@ -290,7 +333,7 @@ describe("page look in validate_site", () => {
 	const pale = goodLook({ photos: [], signature: [] });
 	const shown = (look: unknown) =>
 		typeof look === "string" ? look : JSON.stringify(JSON.stringify(look));
-	function tools(look: unknown, firstBuild?: { brief: string }) {
+	function tools(look: unknown, firstBuild?: { brief: string; directions: readonly Direction[] }) {
 		let source = 0;
 		const typechecks: (AbortSignal | undefined)[] = [];
 		const exec = vi.fn(async (command: string, run?: { signal?: AbortSignal }) => {
@@ -364,7 +407,7 @@ describe("page look in validate_site", () => {
 	}
 
 	it("fails a first build on its look, then only reports it", async () => {
-		const { validate, change } = tools(pale, { brief: "A bakery" });
+		const { validate, change } = tools(pale, { brief: "A bakery", directions: [] });
 		for (let round = 0; round < 3; round++) {
 			const result = await validate();
 			expect(result).toMatchObject({ success: false, exitCode: 1 });
@@ -379,7 +422,7 @@ describe("page look in validate_site", () => {
 	});
 
 	it("passes a first build that looks right", async () => {
-		const { validate } = tools(goodLook(), { brief: "A bakery" });
+		const { validate } = tools(goodLook(), { brief: "A bakery", directions: [] });
 		await expect(validate()).resolves.toMatchObject({ success: true });
 	});
 
@@ -392,7 +435,10 @@ describe("page look in validate_site", () => {
 	it("reports the look with the write, and validates without measuring it again", async () => {
 		const looks = [pale, goodLook()];
 		let page: unknown = pale;
-		const { change, validate, exec, sandbox } = tools(() => page, { brief: "A bakery" });
+		const { change, validate, exec, sandbox } = tools(() => page, {
+			brief: "A bakery",
+			directions: [],
+		});
 		sandbox.writeFile.mockImplementation(async () => {
 			page = looks.shift();
 			return { success: true };
@@ -414,7 +460,7 @@ describe("page look in validate_site", () => {
 	});
 
 	it("opens the page only once the preview render a write started is done", async () => {
-		const { change, exec, callbacks } = tools(goodLook(), { brief: "A bakery" });
+		const { change, exec, callbacks } = tools(goodLook(), { brief: "A bakery", directions: [] });
 		let rendered!: () => void;
 		callbacks.waitForRender.mockReturnValue(new Promise<void>((resolve) => (rendered = resolve)));
 		const ran = (part: string) => exec.mock.calls.some(([command]) => command.includes(part));
@@ -428,7 +474,10 @@ describe("page look in validate_site", () => {
 	});
 
 	it("stops a typecheck whose source a later write replaced", async () => {
-		const { change, validate, typechecks } = tools(goodLook(), { brief: "A bakery" });
+		const { change, validate, typechecks } = tools(goodLook(), {
+			brief: "A bakery",
+			directions: [],
+		});
 		await change();
 		await change();
 		await validate();
@@ -436,7 +485,10 @@ describe("page look in validate_site", () => {
 	});
 
 	it("runs the typecheck again when the source is not what the write left", async () => {
-		const { change, validate, exec, edit } = tools(goodLook(), { brief: "A bakery" });
+		const { change, validate, exec, edit } = tools(goodLook(), {
+			brief: "A bakery",
+			directions: [],
+		});
 		await change();
 		edit();
 		await expect(validate()).resolves.toMatchObject({ success: true });
@@ -444,7 +496,7 @@ describe("page look in validate_site", () => {
 	});
 
 	it("says nothing about the look until the home page is written", async () => {
-		const { write, exec } = tools(pale, { brief: "A bakery" });
+		const { write, exec } = tools(pale, { brief: "A bakery", directions: [] });
 		const result = await write("src/components/Hero.astro");
 		expect(result.designNotes).toBeUndefined();
 		expect(exec.mock.calls.some(([command]) => command.includes("PAGE_LOOK"))).toBe(false);
@@ -452,7 +504,7 @@ describe("page look in validate_site", () => {
 
 	it("measures again when the page did not load at the write", async () => {
 		let page: unknown = "✗ timeout";
-		const { change, validate } = tools(() => page, { brief: "A bakery" });
+		const { change, validate } = tools(() => page, { brief: "A bakery", directions: [] });
 		expect((await change()).designNotes).toBeUndefined();
 		page = pale;
 		await expect(validate()).resolves.toMatchObject({
@@ -462,7 +514,7 @@ describe("page look in validate_site", () => {
 	});
 
 	it("answers at once when the last write already reported the look", async () => {
-		const { change, validate, exec, sandbox } = tools(pale, { brief: "A bakery" });
+		const { change, validate, exec, sandbox } = tools(pale, { brief: "A bakery", directions: [] });
 		await change();
 		await vi.waitFor(() =>
 			expect(exec.mock.calls.some(([command]) => command === "pnpm validate")).toBe(true),
@@ -477,7 +529,7 @@ describe("page look in validate_site", () => {
 	});
 
 	it("counts a look reported by a write and by validation once", async () => {
-		const { change, validate } = tools(pale, { brief: "A bakery" });
+		const { change, validate } = tools(pale, { brief: "A bakery", directions: [] });
 		for (let round = 0; round < 3; round++) {
 			expect(String((await change()).designNotes)).toContain("[pictures]");
 			await expect(validate()).resolves.toMatchObject({ success: false });
@@ -487,7 +539,7 @@ describe("page look in validate_site", () => {
 	});
 
 	it("says when the page could not be measured", async () => {
-		const { validate } = tools("✗ timeout", { brief: "A bakery" });
+		const { validate } = tools("✗ timeout", { brief: "A bakery", directions: [] });
 		const result = await validate();
 		expect(result).toMatchObject({ success: true });
 		expect(String(result.stdout)).toContain("look could not be measured: ✗ timeout");

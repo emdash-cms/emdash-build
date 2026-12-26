@@ -36,10 +36,10 @@ The reference files beside this one hold exact recipes:
 Decide these before writing page code. The design line of your build plan sums them up.
 
 1. **Subject and audience.** Who visits, and what they came to do.
-2. **The idea and the mood.** The one thing a visitor will remember, and the mood everything serves (calm, confident, playful, precise…). Type, colour, spacing and motion all follow the mood.
-3. **Type.** One family for the whole site, in two or three weights. Add a second family only when the idea needs one bold place, such as a poster face for a festival's h1, and keep it to that place.
-4. **Colour.** One neutral ramp and one accent, named, taken from the photographs you found or the subject's materials. Each search result lists its photo's `colour`. Decide which section is painted in it.
-5. **Layout and geometry.** Alignment (edge or centred), density, corner shape (square, soft or round), and a different shape for each section. Write the list of sections with the shape of each beside it.
+2. **The direction, the idea and the mood.** On a first build the build prompt gives this site a direction: let it decide the opening, the grounds and the shapes below. Then the one thing a visitor will remember, and the mood everything serves (calm, confident, playful, precise…). Type, colour, spacing and motion all follow the mood.
+3. **Type.** One family for the whole site, in two or three weights. Add a second family when the direction or the idea needs one bold place, such as a poster face for a festival's h1, and keep it to that place.
+4. **Colour.** One neutral ramp and one accent, named, taken from the photographs you found or the subject's materials. Each search result lists its photo's `colour`. Decide the ground of every section, header and footer included: the direction may ask for several strong ones, or for none.
+5. **Layout and geometry.** Alignment (edge or centred), density, corner shape (square, soft or round), and a different shape for each section. Write the list of sections with the shape of each beside it. If more than two say "heading beside …", change them.
 6. **The site's own section.** The one section you could not reuse for another client.
 
 Then read the plan against the defaults below. If a decision is what you would make for any similar site, change it.
@@ -52,7 +52,7 @@ You fall back to these looks whenever the brief doesn't stop you. Each suits som
 - **Pairings:** a serif display over a sans body; warm cream with a serif display and a terracotta accent; near-black with one acid-green or vermilion accent.
 - **Cards:** content chopped into identical rounded cards with the same soft shadow; cards inside cards; the hero in a card; a thin border under a wide soft shadow; one large radius on everything.
 - **Template chrome:** an eyebrow above headings, in any case or style (an uppercase label, a dash and a phrase, a coloured category); a section name above the real heading ("Our story", "01 / Menu"); separators between sections (rules, marquee bands, ornament dividers); uppercase monospace labels; one word of a heading in italic or colour; symbols as words ("A · B · C", "→" after every link, "↗").
-- **The page:** every section with its heading on the left and text on the right; a centred headline, three feature cards with icon tiles, a stats strip, testimonials, an FAQ and a four-column footer.
+- **The page:** a headline on the left with a picture on the right; every section with its heading on the left and text or a photo on the right; one painted band holding a list in large type; a centred headline, three feature cards with icon tiles, a stats strip, testimonials, an FAQ and a four-column footer.
 - **Decoration:** ornament glyphs (✳, a lone asterisk) and arrows sprinkled through the copy; emoji; pulsing dots and badges; glowing text; gradient text, glows, glass cards, orbs, blurred blobs, grid or stripe backgrounds; scroll reveals and the same fade-up on every section.
 - **Icons:** Lucide; an icon beside every heading or list item; icons in tinted tiles or in every colour; hand-drawn SVGs mixed with an icon set.
 
@@ -62,14 +62,16 @@ The brief's own words always win, including when it asks for one of these.
 
 Leaving the defaults out makes a page clean. These make it worth looking at. `validate_site` measures them in a browser on the first build:
 
+- **An opening that isn't the usual one.** The headline never stands beside a picture unless the direction says it may. It stands above or below one that runs edge to edge, sits in a block laid over it, or carries the first screen alone.
+- **The direction, followed.** The direction in the build prompt has an opening and grounds that can be measured. Where it asks for something else than the points below, such as fewer photographs or no painted section, the direction wins.
 - **Pictures.** At least three different photographs in two or more sections, one of them large: half the page wide and 480px tall, or edge to edge. None appears twice. For software, show the product instead: at least two different moments of using it, drawn in HTML inside a `<figure>`, with believable content.
-- **Changing layouts.** No layout is used more than twice. A heading beside a block of text is one layout, whatever the block holds. Others: a photo edge to edge with its caption below; a tall photo beside two short blocks; one list set large across the full width; a table; a single sentence at display size; a photo offset against a painted panel.
-- **The site's own section.** One wide section, at least 320px tall, that only this subject could have, in a layout no other section uses. Mark it `data-signature="what it is"`. Scale or a drawing carries it, not a coloured background: set its names, times or prices at 40px or more across the full width (`clamp(1.5rem, 0.9rem + 2.6vw, 3.5rem)`, with rows that stack on a phone), or draw it in SVG or HTML at least 300px wide. Build it from the subject's real content, not from ornament:
+- **Changing layouts.** No layout is used more than twice. A heading beside something is one layout, whether that is text, a list or a photo. Others: a photo edge to edge with its caption below; three or four columns of unequal width; a table; a single sentence at display size; one list across the full width; a photo offset against a painted panel; a drawing cropped by the page edge.
+- **The site's own section.** One wide section, at least 320px tall, that only this subject could have, in a layout no other section uses. Mark it `data-signature="what it is"`. A drawing, a real table or scale carries it, not a coloured background: draw it in SVG or HTML at least 300px wide, set it out as a table with three or more columns, or set its names, times or prices at 40px or more across the full width (`clamp(1.5rem, 0.9rem + 2.6vw, 3.5rem)`, with rows that stack on a phone). A list in large type is the usual answer, so look for a better one first. Build it from the subject's real content, not from ornament:
   - a climbing gym's wall drawn in section, with this week's routes placed by height and grade;
   - a potter's kiln log, each firing a row with its temperature, glaze and result;
   - a bookshop's front table as a shelf of spines, each with a line from the person who chose it;
   - a ferry company's crossing as one long line across the page, with stops, times and tides.
-- **Colour at full strength.** One whole section painted in a real colour from the photographs, not a tint, with its text at 4.5:1. A page that photographs already fill doesn't need it.
+- **Colour at full strength.** One whole section painted in a real colour from the photographs, not a tint, with its text at 4.5:1. A page that photographs already fill doesn't need it, and some directions ask for more.
 
 It also measures the craft that shows when it is missing: at most one small label above a heading on the whole page, 12 to 24px between a heading and its text, every section starting on the same left edge, no grid row with a hole at its end, and no sideways scrolling at 1440px or 390px. A photo that runs to the page edge gets there with a grid column that ends at the edge, not a negative margin or a width past 100%.
 
@@ -91,7 +93,7 @@ Plan these before you write the page: they are hard to add to a finished one.
 
 ## Colour
 
-- **A system is ramps, not colours.** One neutral ramp carries most of the page: backgrounds, borders, body text. One accent marks action and selection, and paints one whole section. Add a second accent only when two things must be told apart at a glance.
+- **A system is ramps, not colours.** One neutral ramp carries most of the page: backgrounds, borders, body text. One accent marks action and selection, and usually paints one whole section. When the direction calls for several strong grounds, give each its own role (`--site-band`, `--site-on-band`) and keep the accent for actions. Otherwise add a second accent only when two things must be told apart at a glance.
 - **Every token has a role.** The scaffold's roles are `canvas`, `surface`, `line`, `ink`, `muted`, `brand` and `on-brand`; `references/tokens.md` adds `brand-strong` for hover and press. Use each token only in its role, and add a role when you need one rather than borrowing a value that happens to match.
 - **One colour, one meaning.** If the accent means "you can click this", headings and decoration don't use it. Fill exactly one action per view with the accent; other actions stay neutral. On the painted section, the action takes the canvas colour instead.
 - **Neutrals have steps.** Ink, muted, line, surface and canvas are the steps hierarchy is made of. When something shouts, move it one neutral step down; when it disappears, move it one step up.
@@ -135,12 +137,12 @@ Plan these before you write the page: they are hard to add to a finished one.
 
   The scaffold makes every `svg` a block, so an icon beside text sits in an `inline-flex items-center gap-1.5` row, never loose in a sentence. Use the regular weight everywhere, and the fill weight only for a selected or active state. Weights other than regular carry a suffix: `fill/heart-fill.svg`, `bold/heart-bold.svg`. Find a name with `ls node_modules/@phosphor-icons/core/assets/regular | grep heart`; a wrong name fails the page render. Social links use Phosphor's logos (`instagram-logo`, `facebook-logo`, `x-logo`).
 
-- **One set only.** No other icon library, no icon fonts, no emoji, and no SVG icons drawn or pasted by hand.
+- **One set only.** No other icon library, no icon fonts, no emoji, and no SVG icons drawn or pasted by hand. A large drawing of the subject is a picture, not an icon.
 - **Icon size.** Next to text, an icon is no bigger than the text, about 1em to 1.25em. In an icon-only button the icon is 20–24px, the target is 44px, and the button carries the `aria-label`. Use an icon where it helps someone find or recognise something, not beside every heading.
 
 ## Images
 
-- **Photography shapes the composition.** Crop with purpose and keep the subject in frame on a phone. Use one picture language per site, photographs or drawings, not both.
+- **Photography shapes the composition.** Crop with purpose and keep the subject in frame on a phone. Use one picture language per site, photographs or drawings. A direction built on a drawing may keep a few photographs, in sections of their own.
 - **Pick photographs only this subject could have.** Prefer work in progress, materials, the real kind of place, and close-ups. Skip anything that could sit on any site: smiling people at laptops, handshakes, posed teams, a lone coffee cup, a city skyline. Read each result's description before you choose, and keep the set to one light and mood.
 - **Give photographs different sizes and shapes.** One leads; the others are smaller, taller or cropped tighter. Upload each with the `shape` its frame needs (`wide`, `landscape`, `square`, `portrait`), so it stays sharp. A row of matching photo cards is for things a visitor opens, such as projects or products.
 - **Keep text off photographs.** Set it beside or below, or on a solid panel.

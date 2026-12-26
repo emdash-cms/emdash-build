@@ -1,3 +1,4 @@
+import { describesPage, type Direction } from "./directions.js";
 import script from "./page-look.browser.js?raw";
 
 /**
@@ -16,6 +17,22 @@ interface PageSpill {
 export interface PageLook {
 	width: number;
 	height: number;
+	/** The direction the page says it follows, or an empty string. */
+	direction: string;
+	/** What the first screen shows. */
+	opening: {
+		/** The headline's lettering, with its largest type size. */
+		h1: { x: number; y: number; w: number; h: number; size: number } | null;
+		/** The largest picture. */
+		lead: { kind: string; x: number; y: number; w: number; h: number } | null;
+		/** Whether the headline stands beside a picture. */
+		beside: boolean;
+		photos: number;
+		photoSizes: number;
+		/** Rows of text at 26px or more, headings left out. */
+		rows: number;
+		drawing: { x: number; y: number; w: number; h: number; shapes: number } | null;
+	};
 	/** The page's blocks in order. `layout` names what sits side by side, row by row. */
 	sections: Array<{
 		name: string;
@@ -48,6 +65,8 @@ export interface PageLook {
 		section: number;
 		text: number;
 		drawing: boolean;
+		/** Cells in its largest table. */
+		cells: number;
 		x: number;
 		y: number;
 		w: number;
@@ -71,6 +90,10 @@ export interface PageLook {
 		/** Shares of the page covered by strong colour and by photos, 0 to 1. */
 		strong: number;
 		photo: number;
+		/** How much of the page outside its photos is deep or strong, 0 to 1. */
+		deep: number;
+		/** The colours that cover real areas, largest first. */
+		grounds: Array<{ hex: string; l: number; c: number; h: number; share: number }>;
 		ground: string;
 		brand: { hex: string; l: number; c: number; h: number } | null;
 		/** Colours to paint with, from the photos' strongest, and how much of the photos' colour is green. */
@@ -84,6 +107,8 @@ export interface PageLookContext {
 	brief: string;
 	/** Whether photos can be had: a search that works, or images the user gave. */
 	photosAvailable: boolean;
+	/** The directions this project drew. */
+	directions: readonly Direction[];
 }
 
 /** A healthy load takes 3 to 8 seconds, browser start included. */
@@ -97,6 +122,18 @@ const DIGITAL_PRODUCT =
 const GREEN =
 	/\b(?:green|sage|olive|forest|moss|emerald|mint|teal|jade|pine)\b|#[0-9a-f]{6}\b|\bbrand colou?rs?\b/i;
 
+/** Whether a site for this brief is built on photographs. */
+export const wantsPhotographs = (brief: string) =>
+	!DIGITAL_PRODUCT.test(brief) && !NO_PHOTOS.test(brief);
+
+/** What a page needs when it follows none of the drawn directions. */
+const HOUSE_NEEDS: Direction["needs"] = {
+	photos: 3,
+	largePhoto: true,
+	ownSection: true,
+	colour: true,
+};
+
 /** Problems with how the page looks, each with what to change. Empty when it passes. */
 export function checkPageLook(look: PageLook, context: PageLookContext): string[] {
 	const problems: string[] = [];
@@ -107,6 +144,35 @@ export function checkPageLook(look: PageLook, context: PageLookContext): string[
 		return name ? `"${name}"` : `section ${index + 1}`;
 	};
 
+	// Direction: the page follows one it was given, and never opens the usual way.
+	const { directions } = context;
+	const chosen = directions.find(({ id }) => id === look.direction);
+	const needs = chosen?.needs ?? HOUSE_NEEDS;
+	const own = look.direction === "own" && describesPage(context.brief);
+	if (directions.length && !chosen && !own) {
+		const [first, second] = directions.map(({ id }) => id);
+		problems.push(
+			`[direction] ${look.direction ? `"${look.direction}" is not this site's direction` : "Nothing on the page names its direction"}. Build it as "${first}"${second ? `, or as "${second}" when the brief rules that out,` : ""} and write data-direction="${first}" on <main>.`,
+		);
+	}
+	for (const missing of chosen?.missing(look) ?? []) {
+		problems.push(`[direction] The page is not yet "${look.direction}". ${missing}`);
+	}
+	if (look.opening.beside && !chosen?.beside && !own) {
+		problems.push(
+			`[direction] The headline stands beside a picture, the opening generated sites share. ${chosen ? `Open the page the way "${chosen.id}" describes.` : "Set it above or below the picture, let the picture run edge to edge, or open on type alone."}`,
+		);
+	}
+	// Two sections may put their heading beside something. An opening that is allowed to doesn't count.
+	const besides = [...sections.entries()].filter(
+		([index, { layout }]) => /heading \| /.test(layout) && !(index === 0 && chosen?.beside),
+	);
+	if (besides.length > 2) {
+		problems.push(
+			`[layout] ${besides.length} of ${sections.length} sections put their heading beside something (${besides.map(([index]) => nameOf(index)).join(", ")}). Keep two at most, whatever stands beside it. Set the others above something as wide as the page, such as a photo with a caption, a table, a row of columns or one big sentence, or drop the heading.`,
+		);
+	}
+
 	// Pictures: enough of them, one large, none twice, none soft.
 	const product = DIGITAL_PRODUCT.test(context.brief);
 	const wantsPhotos = context.photosAvailable && !NO_PHOTOS.test(context.brief);
@@ -116,12 +182,15 @@ export function checkPageLook(look: PageLook, context: PageLookContext): string[
 		);
 	} else if (!product && wantsPhotos) {
 		const places = new Set(photos.map((photo) => photo.section));
-		if (distinct.size < 3 || (places.size < 2 && distinct.size < 4)) {
+		// A direction with small photographs may gather them in one place.
+		const spread = needs.largePhoto && places.size < 2 && distinct.size <= needs.photos;
+		if (distinct.size < needs.photos || spread) {
 			problems.push(
-				`[pictures] The home page shows ${distinct.size} different photo(s) in ${places.size} section(s). Show at least 3 in 2 or more sections. Search one subject per query (the place, the work, hands, a material, a close-up), upload each with the \`shape\` its frame needs, and store them in image fields.`,
+				`[pictures] The home page shows ${distinct.size} different photo(s) in ${places.size} section(s). Show at least ${needs.photos}${needs.largePhoto ? " in 2 or more sections" : ""}. Search one subject per query (the place, the work, hands, a material, a close-up), upload each with the \`shape\` its frame needs, and store them in image fields.`,
 			);
 		}
 		if (
+			needs.largePhoto &&
 			distinct.size > 0 &&
 			!photos.some((photo) => photo.w * photo.h >= 0.26 * look.width * 900 && photo.h >= 380)
 		) {
@@ -154,10 +223,11 @@ export function checkPageLook(look: PageLook, context: PageLookContext): string[
 		);
 	}
 
-	// Layout: no shape used more than twice, or a third of a long page.
+	// Layout: no shape used more than twice, or a third of a long page. Headings beside something
+	// are counted above.
 	const groups = new Map<string, number[]>();
 	for (const [index, { layout }] of sections.entries()) {
-		if (!/[|×]/.test(layout)) continue;
+		if (!/[|×]/.test(layout) || /heading \| /.test(layout)) continue;
 		groups.set(layout, [...(groups.get(layout) ?? []), index]);
 	}
 	for (const [layout, used] of groups) {
@@ -168,26 +238,26 @@ export function checkPageLook(look: PageLook, context: PageLookContext): string[
 	}
 
 	// One section nobody else's site would have.
-	const own = look.signature.find(
+	const mark = look.signature.find(
 		({ label, w, h }) => label.length >= 12 && w >= 0.6 * look.width && h >= 320,
 	);
-	if (!own) {
+	if (!mark && needs.ownSection) {
 		problems.push(
 			`[idea] No section is this site's own. Choose the one thing only this subject could show and build it as a wide section, at least 320px tall, whose layout no other section uses. Mark its element with data-signature="what it is". Build it from the subject's real content, as a climbing gym would draw its wall with this week's routes on it, or a potter would show the kiln log.`,
 		);
-	} else if (own.section >= 0) {
-		const { layout } = sections[own.section]!;
-		// Scale sets a section apart whatever its layout. A drawing still needs a shape of its own.
-		const scaled = own.text >= 40;
-		if (!scaled && !own.drawing) {
+	} else if (mark && mark.section >= 0 && needs.ownSection) {
+		const { layout } = sections[mark.section]!;
+		// Scale sets a section apart whatever its layout. A drawing or table still needs a shape of its own.
+		const scaled = mark.text >= 40;
+		if (!scaled && !mark.drawing && mark.cells < 12) {
 			problems.push(
-				`[idea] The section marked data-signature ("${own.label}") is an ordinary list on a background: its largest text besides the heading is ${own.text}px and it has no drawing. Let scale carry it, with the names, times, prices or steps set at 40px or more across the full width, or draw it in SVG or HTML at least 300px wide.`,
+				`[idea] The section marked data-signature ("${mark.label}") is an ordinary list on a background: its largest text besides the heading is ${mark.text}px, and it has no drawing or full table. Draw it in SVG or HTML at least 300px wide, set it out as a real table with three or more columns, or let scale carry it, with the names, times, prices or steps at 40px or more across the full width.`,
 			);
 		}
 		const twins = sections.filter((section) => section.layout === layout).length - 1;
 		if (!scaled && (twins > 0 || layout === "heading | text")) {
 			problems.push(
-				`[idea] The section marked data-signature ("${own.label}") is laid out like an ordinary one (${layout}). Give it a shape no other section has: scale, a photo or drawing, or strong colour should carry it.`,
+				`[idea] The section marked data-signature ("${mark.label}") is laid out like an ordinary one (${layout}). Give it a shape no other section has: scale, a photo or drawing, or strong colour should carry it.`,
 			);
 		}
 	}
@@ -201,7 +271,9 @@ export function checkPageLook(look: PageLook, context: PageLookContext): string[
 	}
 
 	// Craft a visitor feels without naming.
-	const { labels, tight, edge, offEdge, holes } = look.craft;
+	const { labels, tight, edge, holes } = look.craft;
+	// A direction's opening may run wider than the page inset, as a poster's lettering does.
+	const offEdge = look.craft.offEdge.filter(({ section }) => !(chosen && section === 0));
 	if (labels.length > 1) {
 		problems.push(
 			`[chrome] ${labels.length} headings have a small label above them (${labels.map((label) => `"${label}"`).join(", ")}). Restyling the label doesn't help: delete all but one, and let the headings stand alone.`,
@@ -225,10 +297,10 @@ export function checkPageLook(look: PageLook, context: PageLookContext): string[
 
 	// Colour: a page needs some, from a painted section or from its photos.
 	const { brand } = colour;
-	if (colour.strong < 0.04 && colour.photo < 0.35) {
+	if (colour.strong < 0.04 && colour.deep < 0.3 && colour.photo < (needs.colour ? 0.35 : 0.2)) {
 		const muted = brand !== null && brand.c >= 0.03 && brand.c < 0.08;
 		problems.push(
-			`[colour] Strong colour covers ${Math.round(colour.strong * 100)}% of the page and photos ${Math.round(colour.photo * 100)}%, so it reads as pale.${muted ? ` --site-brand (${brand.hex}) is too muted to count.` : ""} Fill one whole section with a full-strength colour${colour.photos.length ? ` from the photos: use one of ${colour.photos.join(", ")} as it is` : ""}, not a tint, with light text on it.`,
+			`[colour] Strong colour covers ${Math.round(colour.strong * 100)}% of the page and photos ${Math.round(colour.photo * 100)}%, so it reads as pale.${muted ? ` --site-brand (${brand.hex}) is too muted to count.` : ""} Fill one whole section with a full-strength colour${colour.photos.length ? ` from the photos: use one of ${colour.photos.join(", ")} as it is` : ""}, not a tint, with its text at 4.5:1.`,
 		);
 	}
 	const greenBrand = brand !== null && brand.c >= 0.02 && brand.h >= 125 && brand.h <= 190;

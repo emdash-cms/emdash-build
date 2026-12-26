@@ -48,6 +48,8 @@ import {
 	readFilesFromSandbox,
 	type DeployResult,
 } from "./tools.js";
+import { drawDirections } from "./directions.js";
+import { wantsPhotographs } from "./page-look.js";
 import { buildInterviewPrompt, buildBuildPrompt } from "./prompts.js";
 import {
 	recordBuilderMilestone,
@@ -4721,6 +4723,13 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		}
 		const cms = this.createCmsClient();
 		const imageSources = imageSourcesFrom(this.messages);
+		const brief = this.userText();
+		const directions = tracksInitialBuild
+			? drawDirections(this.name, {
+					text: brief,
+					photos: Boolean(this.env.UNSPLASH_ACCESS_KEY) && wantsPhotographs(brief),
+				})
+			: [];
 		const sandboxTools = createTools(
 			() => this.toolSandboxOps(buildAbortSignal),
 			{
@@ -4760,7 +4769,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				imageSources,
 				apiToken: this.getApiToken(),
 				cmsBaseUrl: () => this.state.previewUrl,
-				firstBuild: tracksInitialBuild ? { brief: this.userText() } : undefined,
+				firstBuild: tracksInitialBuild ? { brief, directions } : undefined,
 				previewImagesEnabled: true,
 				maxPreviewImages: 3,
 			},
@@ -4803,6 +4812,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			initialScaffoldContext,
 			editMode: !tracksInitialBuild,
 			cmsScripts: CMS_SCRIPT_TOOL in tools,
+			directions,
+			brief,
 		});
 		return {
 			tools,
