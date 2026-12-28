@@ -97,6 +97,7 @@ import {
 	snapshotCloneCommand,
 	canReuseFinalSnapshotForTurn,
 	publishStagingCommand,
+	SNAPSHOT_GIT_DIR,
 	SNAPSHOT_PATH,
 } from "./session-snapshot.js";
 import { renderErrorSummary } from "./render-diagnostics.js";
@@ -2836,10 +2837,13 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			}
 			this.sendStatus("Restoring session...");
 			this.sendConsole("$ git clone session snapshot");
-			const clone = await sandbox.exec(snapshotCloneCommand(repo.remote, SITE_PATH), {
-				timeout: 120000,
-				env: artifactsGitEnv(repo.token),
-			});
+			const clone = await sandbox.exec(
+				snapshotCloneCommand(repo.remote, SITE_PATH, SNAPSHOT_GIT_DIR),
+				{
+					timeout: 120000,
+					env: artifactsGitEnv(repo.token),
+				},
+			);
 			if (!clone.success) {
 				this.sendConsole(
 					`Warning: restore failed: ${redactArtifactsToken(clone.stderr || clone.stdout || "git clone failed")}`,

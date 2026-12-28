@@ -112,20 +112,18 @@ export const SNAPSHOT_GIT_DIR = "/tmp/emdash-build-session-git";
 export const SNAPSHOT_PATH = "/tmp/emdash-build-session-snapshot";
 
 /**
- * Checkpoints chained before the history starts again from a root commit.
- * git sends only what changed when the new commit descends from the one the
- * remote has; a fresh root commit makes it send everything again.
+ * How `snapshotPushCommand` exits when the repository's newest checkpoint is not
+ * the last one this container uploaded. `snapshotCatchUpCommand` sorts it out.
  */
-export const SNAPSHOT_HISTORY_LIMIT = 20;
+export const SNAPSHOT_BEHIND = 3;
+/** How `snapshotCatchUpCommand` exits when the repository did not answer: nothing here changed. */
+export const SNAPSHOT_UNREACHABLE = 4;
 
 /**
  * Commit the staged tree, in a git directory kept beside the staging copy so
- * it survives each rebuild of that copy. The commit's parent is the last one
- * pushed, so the push sends only what changed: git cannot see that an
- * unrelated root commit shares objects with the remote. Every
- * `SNAPSHOT_HISTORY_LIMIT` checkpoints it is a root commit again, which keeps
- * the remote's history short and lets old snapshots be collected. Prints the
- * new commit id.
+ * it survives each rebuild of that copy. The commit has no parent yet: another
+ * checkpoint can still be uploading, and the push puts this one on top of it.
+ * Prints the new commit id.
  *
  * It runs in a subshell: the sandbox's default session keeps exported
  * variables and the working directory for later commands. The index is
@@ -148,29 +146,50 @@ export function snapshotCommitCommand(options: {
 		'rm -f "$GIT_DIR/index" "$GIT_DIR/index.lock" "$GIT_DIR/refs/heads/snapshot.lock"',
 		`git config user.email ${shellQuote(options.email)}`,
 		`git config user.name ${shellQuote(options.name)}`,
-		// A background gc would stall a checkpoint; old snapshots are pruned after uploads.
+		// A background gc would stall a checkpoint; unsent snapshots are pruned after uploads.
 		"git config gc.auto 0",
 		"git config core.logAllRefUpdates false",
 		"git add -A",
 		"tree=$(git write-tree)",
-		"parent=$(git rev-parse -q --verify refs/heads/pushed || true)",
-		`if [ -n "$parent" ] && [ "$(git rev-list --count "$parent")" -lt ${SNAPSHOT_HISTORY_LIMIT} ]; then set -- -p "$parent"; else set --; fi`,
-		`commit=$(git commit-tree "$tree" "$@" -m ${shellQuote(options.message)})`,
+		`commit=$(git commit-tree "$tree" -m ${shellQuote(options.message)})`,
 		'git update-ref refs/heads/snapshot "$commit"',
 		'echo "$commit"',
 	];
 	return `( ${steps.join(" && ")} )`;
 }
 
+/** Whether every object of a commit is here, and of those before it up to a shallow boundary. */
+function complete(commit: string): string {
+	return `git rev-list --objects "${commit}" >/dev/null 2>&1`;
+}
+
+/** The start of every command that uses the git directory for the remote: they take turns. */
+function uploadTurn(gitDir: string): string[] {
+	return [
+		`export GIT_DIR=${shellQuote(gitDir)}`,
+		// Beside the git directory, which a failed commit rebuilds; held until this shell exits.
+		'exec 9>>"$GIT_DIR.push.lock"',
+		"flock 9",
+		'cd "$GIT_DIR"',
+		// They run one at a time, so these locks are a killed one's.
+		'rm -f "$GIT_DIR/refs/heads/pushed.lock" "$GIT_DIR/shallow.lock"',
+	];
+}
+
 /**
- * Push the latest committed snapshot over the remote's main branch and print
- * the pushed commit. It needs no work tree, so it runs from the git directory
- * while the next checkpoint rebuilds the staging copy. The pushed commit stays
- * local, which keeps the next push incremental; older snapshots are pruned.
- * `--no-thin` keeps each pack self-contained. The Sandbox RPC timeout does not
- * kill a stalled git child, so the push is bounded inside the container.
- * Uploads take turns in the container, so one a restarted builder left running
- * cannot land over a newer snapshot pushed after it.
+ * Add the latest committed snapshot to the remote's main branch and print the
+ * pushed commit. It goes on top of the last one pushed, which stays local: the
+ * remote keeps every checkpoint, and the push sends only what changed. The push
+ * is refused (`SNAPSHOT_BEHIND`) unless main is that last one, so it can neither
+ * drop a checkpoint nor begin a history whose first commit names a parent the
+ * remote lacks, which is all a restored container has.
+ *
+ * It needs no work tree, so it runs from the git directory while the next
+ * checkpoint rebuilds the staging copy. Snapshots that were never pushed are
+ * pruned. `--no-thin` keeps each pack self-contained. The Sandbox RPC timeout
+ * does not kill a stalled git child, so the push is bounded inside the
+ * container. Uploads take turns in the container, so one a restarted builder
+ * left running cannot land over a newer snapshot pushed after it.
  */
 export function snapshotPushCommand(options: {
 	gitDir: string;
@@ -178,18 +197,18 @@ export function snapshotPushCommand(options: {
 	timeoutSeconds: number;
 }): string {
 	const steps = [
-		`export GIT_DIR=${shellQuote(options.gitDir)}`,
-		// Beside the git directory, which a failed commit rebuilds; held until this shell exits.
-		'exec 9>>"$GIT_DIR.push.lock"',
-		"flock 9",
-		'cd "$GIT_DIR"',
+		...uploadTurn(options.gitDir),
 		"commit=$(git rev-parse refs/heads/snapshot)",
-		// A failed upload ends the chain: the next checkpoint is a root commit, so an
-		// upload that keeps failing (to a recreated remote, say) cannot hold every
-		// later checkpoint to the same unsent history.
-		`{ timeout --signal=TERM --kill-after=2s ${options.timeoutSeconds}s git push -q --no-thin ${shellQuote(options.remote)} "$commit:refs/heads/main" --force || { git update-ref -d refs/heads/pushed 2>/dev/null; false; }; }`,
-		// Uploads run one at a time, so a lock on this ref is a killed upload's.
-		'rm -f "$GIT_DIR/refs/heads/pushed.lock"',
+		"last=$(git rev-parse -q --verify refs/heads/pushed || true)",
+		// With nothing changed since, pushing the last one again checks that it is still there.
+		// Otherwise only the parent is added, so a second push of the same snapshot makes the
+		// same commit, and finds it there if the first one's reply was lost.
+		`if [ -z "$last" ]; then :; elif git diff-tree --quiet "$last" "$commit"; then commit=$last; ` +
+			`else commit=$(git cat-file commit "$commit" | { IFS= read -r tree; printf '%s\\nparent %s\\n' "$tree" "$last"; cat; } | git hash-object -t commit -w --stdin); fi`,
+		`{ report=$(timeout --signal=TERM --kill-after=2s ${options.timeoutSeconds}s git push -q --porcelain --no-thin --force-with-lease="refs/heads/main:$last" ${shellQuote(options.remote)} "$commit:refs/heads/main") || ` +
+			`{ status=$?; echo "$report" >&2; case "$report" in *"(stale info)"*) exit ${SNAPSHOT_BEHIND};; esac; ` +
+			// Without all of the last checkpoint every push would fail: catching up fetches it again.
+			`test -z "$last" || ${complete("$last")} || exit ${SNAPSHOT_BEHIND}; exit $status; }; }`,
 		'git update-ref refs/heads/pushed "$commit"',
 		// Objects younger than an hour may belong to a commit still being written.
 		"{ git prune --expire=1.hour.ago >/dev/null 2>&1 || true; }",
@@ -199,26 +218,64 @@ export function snapshotPushCommand(options: {
 }
 
 /**
- * Clone the latest checkpoint into the site directory without the history
- * before it, which only the checkpoints use; a server that cannot serve a
- * shallow clone gets a full one. The shallow clone gets most of the restore's
- * two minutes: one that ran out of time (124, or 137 once killed) falls back
- * to nothing, since a full clone downloads more. The clone goes beside the
- * site and moves into place only once whole: a clone stopped part way would
- * pass for a site and be saved over the checkpoint. package.json, which marks
- * a site as in place, moves last. `node_modules` stays: a new container holds
- * the image's there, and moving a directory out of the image copies all of it.
+ * Take the remote's newest checkpoint as the last one pushed, so the next push
+ * goes on top of it. They differ when an upload landed without its reply, or
+ * when a failed commit rebuilt the git directory. A checkpoint this container
+ * does not have in full is fetched without the history before it, and as one
+ * pack: a fetch cut short then leaves nothing that could pass for it. A remote
+ * with none, as when its repository was made again, gets a new history from the
+ * next push.
  */
-export function snapshotCloneCommand(remote: string, sitePath: string): string {
+export function snapshotCatchUpCommand(options: {
+	gitDir: string;
+	remote: string;
+	timeoutSeconds: number;
+}): string {
+	const remote = shellQuote(options.remote);
+	const bounded = (seconds: number) => `timeout --signal=TERM --kill-after=2s ${seconds}s`;
+	const steps = [
+		...uploadTurn(options.gitDir),
+		// git's exit code for a repository that answered without the branch.
+		`{ main=$(${bounded(15)} git ls-remote --exit-code ${remote} refs/heads/main) || test $? -eq 2 || exit ${SNAPSHOT_UNREACHABLE}; }`,
+		'main="${main%%[[:space:]]*}"',
+		`if test -z "$main"; then git update-ref -d refs/heads/pushed; ` +
+			`else { ${complete("$main")} || ${bounded(options.timeoutSeconds)} git -c fetch.unpackLimit=1 fetch -q --depth 1 --no-tags ${remote} refs/heads/main; } && ` +
+			`git update-ref refs/heads/pushed "$main"; fi`,
+	];
+	return `( ${steps.join(" && ")} )`;
+}
+
+/**
+ * Clone the latest checkpoint into the site directory without the history
+ * before it, which the container does not need. A shallow clone that fails is
+ * tried once more, and then a server that cannot serve one gives a full clone.
+ * The two share most of the restore's two minutes, so neither outlives it: a
+ * clone left running would clear the next restore's files as it ends. One that
+ * ran out of time (124, or 137 once killed) falls back to nothing, since a full
+ * clone downloads more. The clone goes beside the site and moves into place only
+ * once whole: a clone stopped part way would pass for a site and be saved over
+ * the checkpoint. package.json, which marks a site as in place, moves last.
+ * `node_modules` stays: a new container holds the image's there, and moving a
+ * directory out of the image copies all of it.
+ *
+ * A new container's checkpoints go on from the clone's own git data, so the
+ * next one follows this one and sends only what changed. Should that fail, the
+ * next push finds the container behind and catches up.
+ */
+export function snapshotCloneCommand(remote: string, sitePath: string, gitDir: string): string {
 	const site = shellQuote(sitePath);
 	const partial = shellQuote(`${sitePath}.restoring`);
 	const source = shellQuote(remote);
+	const history = shellQuote(gitDir);
 	const clear = `{ test ! -d ${site} || find ${site} -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +; }`;
 	return (
-		`rm -rf ${partial} && ${clear} && ( timeout --signal=TERM --kill-after=2s 100s git clone -q --depth 1 ${source} ${partial}; ` +
-		`shallow=$?; [ $shallow -eq 0 ] || { [ $shallow -ne 124 ] && [ $shallow -ne 137 ] && ` +
+		`rm -rf ${partial} && ${clear} && ( for try in 1 2; do rm -rf ${partial}; ` +
+		`timeout --signal=TERM --kill-after=2s $((SECONDS < 99 ? 100 - SECONDS : 1))s git clone -q --depth 1 ${source} ${partial}; ` +
+		`shallow=$?; case $shallow in 0|124|137) break;; esac; done; [ $shallow -eq 0 ] || { [ $shallow -ne 124 ] && [ $shallow -ne 137 ] && ` +
 		`rm -rf ${partial} && git clone -q ${source} ${partial}; } ) && ` +
-		`test -f ${partial}/package.json && rm -rf ${partial}/node_modules && mkdir -p ${site} && ` +
+		`test -f ${partial}/package.json && rm -rf ${partial}/node_modules && ` +
+		`{ test -e ${history} || { git --git-dir=${partial}/.git update-ref refs/heads/pushed HEAD && mv ${partial}/.git ${history}; } || true; } && ` +
+		`rm -rf ${partial}/.git && mkdir -p ${site} && ` +
 		`find ${partial} -mindepth 1 -maxdepth 1 ! -name package.json -exec sh -c 'site="$1"; shift; mv "$@" "$site"/' sh ${site} {} + && ` +
 		`mv ${partial}/package.json ${site}/ && rmdir ${partial}`
 	);
