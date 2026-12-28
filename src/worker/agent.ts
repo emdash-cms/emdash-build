@@ -135,6 +135,7 @@ import {
 	isSandboxNotRunning,
 	NOT_RESTORED,
 	NOT_RUNNING,
+	NOT_SET_UP,
 	RESTORED,
 	type SandboxOps,
 } from "./sandbox-ops.js";
@@ -201,6 +202,13 @@ const PREPARED_SCAFFOLD_PATH = "/home/user/.prepared/builder-cloudflare";
  * or "repeating" while setup runs again, when what is on disk is not yet a site.
  */
 const UNSAVED_SETUP = "unsavedSetup";
+/** How many changes the owner had made in Admin when the blank site was last set up. */
+const SETUP_EDITS = "setupEdits";
+/**
+ * An unsaved site someone had used was replaced by a blank one, and the owner has
+ * not been told: "owner-<id>" when they had changed it, "agent-<id>" when only tools had.
+ */
+const SITE_RESET = "siteReset";
 /** The CMS tool definitions the image's build saved from the blank site. */
 const PREPARED_CMS_TOOLS_PATH = "/home/user/.prepared/cms-tools.json";
 const PUBLISH_PATH = "/tmp/emdash-build-publish";
@@ -212,6 +220,10 @@ const PUBLISH_STAGING_TIMEOUT_SECONDS = 110;
 const SANDBOX_WAIT_MAX_MS = 10 * 60_000;
 const SLOTS_BUSY = "Every build slot is still busy. Try again in a few minutes.";
 const SITE_BEING_DELETED = "The site is being deleted.";
+const SITE_NOT_CHECKED: SiteRecoveryResult = {
+	ready: false,
+	error: "The saved site could not be checked. Try again shortly.",
+};
 const PRODUCTION_SNAPSHOT_PORT = 4322;
 const SNAPSHOT_PREPARATION_TIMEOUT_MS = 6 * 60_000;
 type PublishRunPhase =
@@ -2425,7 +2437,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 
 	/** Start the dev server, stream its logs, and block until port 4321 is up. */
 	private async startDevServer(
-		previewUrl = this.state.previewUrl,
+		/** Undefined for a quick tunnel, whose address is only known once the server is up. */
+		previewUrl: string | undefined,
 		configurationReady = false,
 		signal?: AbortSignal,
 	): Promise<void> {
@@ -2591,7 +2604,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		this.setState({ ...this.state, previewRestarting: true });
 		try {
 			await this.stopDevServer();
-			await this.startDevServer();
+			await this.startDevServer(this.state.previewUrl);
 			await timeSync(metrics, "previewRefresh", () => this.refreshPreviewSnapshots());
 			this.setState({ ...this.state, previewRestarting: false, provisionError: undefined });
 			this.broadcast(JSON.stringify({ type: "reload" }));
@@ -2697,13 +2710,18 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		if (reconnectMcp) this.recoveryReconnectMcp = true;
 		if (this.recoveryPromise) return this.recoveryPromise;
 		this.restoringSite = true;
-		const pending = this.doRecoverSite(hostname).finally(() => {
-			if (this.recoveryPromise === pending) {
-				this.recoveryPromise = null;
-				this.recoveryReconnectMcp = false;
-				this.restoringSite = false;
-			}
-		});
+		const pending = this.doRecoverSite(hostname)
+			.then(async (recovered) => {
+				if (recovered.ready) await this.tellOwnerOfReset();
+				return recovered;
+			})
+			.finally(() => {
+				if (this.recoveryPromise === pending) {
+					this.recoveryPromise = null;
+					this.recoveryReconnectMcp = false;
+					this.restoringSite = false;
+				}
+			});
 		this.recoveryPromise = pending;
 		return pending;
 	}
@@ -2725,7 +2743,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		// Deletion can end the wait just as a slot is granted: it destroys that container.
 		if (slotWait.signal.aborted) return { ready: false, error: SITE_BEING_DELETED };
 		// An earlier try ended part way, so neither its files nor its server count.
-		if (this.setupIsRepeating()) return this.repeatSetup(hostname);
+		if (this.setupIsRepeating()) return this.repeatSetup(hostname, await this.ownerEdits());
 		let sandbox = this.sandboxOps();
 
 		// Probe the listening socket, not `/`. A warm Astro process can spend
@@ -2799,15 +2817,16 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			// Site dir is gone (sandbox slept). Restore from the Artifacts repo.
 			await this.checkpoints.drain();
 			const unsaved = this.readSecret(UNSAVED_SETUP);
-			if (unsaved === "untouched") return this.repeatSetup(hostname);
+			const edits = unsaved ? await this.ownerEdits() : undefined;
+			// Nothing was added to the lost site, so any save of it is as blank as a new one.
+			if (unsaved === "untouched" && edits === this.setupEdits())
+				return this.repeatSetup(hostname, edits);
 			const repo = await this.getArtifactsRepoForRead();
 			if (unsaved) {
-				// An upload whose reply was lost can have landed: it holds the model's work.
+				// An upload whose reply was lost can have landed: it holds what was added.
 				const saved = repo ? await this.repositoryHasSite(repo) : false;
-				if (saved === undefined) {
-					return { ready: false, error: "The saved site could not be checked. Try again shortly." };
-				}
-				if (!saved) return this.repeatSetup(hostname);
+				if (saved === undefined) return SITE_NOT_CHECKED;
+				if (!saved) return this.repeatSetup(hostname, edits);
 			}
 			if (!repo) {
 				return {
@@ -2878,6 +2897,49 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		return this.readSecret(UNSAVED_SETUP) === "repeating";
 	}
 
+	/**
+	 * How many changes the owner has made in Admin; undefined when the Sandbox did
+	 * not answer. A quick tunnel (Worker Previews) bypasses the Sandbox, so there it
+	 * stays 0 and such changes to an unsaved site are lost without a notice.
+	 */
+	private async ownerEdits(): Promise<number | undefined> {
+		return this.env.Sandbox.getByName(this.name)
+			.getOwnerEdits()
+			.catch(() => undefined);
+	}
+
+	private setupEdits(): number {
+		return Number(this.readSecret(SETUP_EDITS) ?? 0);
+	}
+
+	/**
+	 * Tell the owner in the chat that a site they had used was lost. During a turn
+	 * the reply being written must stay the latest message, so this waits for its end.
+	 */
+	private async tellOwnerOfReset(): Promise<void> {
+		const reset = this.readSecret(SITE_RESET);
+		if (!reset || this.controller || this.setupIsRepeating()) return;
+		try {
+			await this.appendMessage({
+				id: `site-reset-${reset}`,
+				// Not a reply: it joins no turn's activity.
+				role: "system",
+				parts: [
+					{
+						type: "text",
+						text:
+							"This site's editor stopped before its first save, so the site was started again from a blank one. Anything added before that may be missing" +
+							(reset.startsWith("owner") ? ", including your own changes in Admin." : "."),
+					},
+				],
+			});
+			this.deleteSecret(SITE_RESET);
+		} catch (error) {
+			// Still recorded, so the next recovery or turn tries again.
+			console.warn("[BuilderAgent] the owner could not be told of a lost site:", error);
+		}
+	}
+
 	/** Whether a save has reached the repository; undefined when it did not answer. */
 	private async repositoryHasSite(repo: {
 		remote: string;
@@ -2896,15 +2958,29 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 
 	/**
 	 * The container of a new site stopped before any save of it landed, so there
-	 * is nothing to restore: set the blank site up again. When tools had used the
-	 * lost one, the model is told, as after a restore, that its changes may be
-	 * gone; that is recorded first, since this can fail and be tried again.
+	 * is nothing to restore: set the blank site up again. When the lost one had
+	 * been used the owner is told, and so is the model, as after a restore, if its
+	 * tools had. That is recorded first, since this can fail and be tried again.
+	 * `edits` counts the owner's changes so far: a try that failed late can have
+	 * left a blank site running for them to change.
 	 */
-	private async repeatSetup(hostname: string): Promise<SiteRecoveryResult> {
+	private async repeatSetup(
+		hostname: string,
+		edits: number | undefined,
+	): Promise<SiteRecoveryResult> {
+		// Going blank now could discard the owner's work without a word.
+		if (edits === undefined) return SITE_NOT_CHECKED;
 		this.sendConsole(
 			"The new site was not saved before its container stopped; setting it up again...",
 		);
-		if (this.readSecret(UNSAVED_SETUP) === "used") this.restoreUnreported = true;
+		const used = this.readSecret(UNSAVED_SETUP) === "used";
+		if (used) this.restoreUnreported = true;
+		// A notice not yet given stands: an owner's loss is not made less by a later one.
+		const edited =
+			edits !== this.setupEdits() || Boolean(this.readSecret(SITE_RESET)?.startsWith("owner"));
+		if (used || edited)
+			this.writeSecret(SITE_RESET, `${edited ? "owner" : "agent"}-${crypto.randomUUID()}`);
+		this.writeSecret(SETUP_EDITS, String(edits));
 		this.writeSecret(UNSAVED_SETUP, "repeating");
 		// Deletion ends this as it ends a wait for a slot.
 		const setup = new AbortController();
@@ -2913,7 +2989,6 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			const previewUrl = await this.setUpSite(hostname, setup.signal);
 			this.noteSiteReplaced();
 			this.setState({ ...this.state, previewRestarting: false });
-			this.broadcast(JSON.stringify({ type: "reload" }));
 			return { ready: true, previewUrl, restored: true };
 		} catch (error) {
 			if (setup.signal.aborted) return { ready: false, error: SITE_BEING_DELETED };
@@ -4061,6 +4136,11 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		}
 		this.markMilestone("agentToolsReady");
 
+		// Pages kept from a lost container show a site that is gone. The new one renders in
+		// the background, where CMS calls wait for it: together they stall the dev server.
+		await this.refreshAndReloadPreview();
+		signal?.throwIfAborted();
+
 		// Until a save lands, only setting up again can replace a lost container's site.
 		this.writeSecret(UNSAVED_SETUP, "untouched");
 		// The browser loads the preview as soon as it has the URL, so it gets it last:
@@ -4075,7 +4155,6 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			provisionError: undefined,
 		});
 		this.markMilestone("previewReady");
-		this.ctx.waitUntil(this.refreshPreviewCache());
 		return exposed.url;
 	}
 
@@ -4368,6 +4447,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				if (error) this.updateChat([], { error });
 			}
 		}
+		await this.tellOwnerOfReset();
 	}
 
 	private startSetup(): Promise<ProvisionResult> {
@@ -4511,7 +4591,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				}
 			})();
 			this.ctx.waitUntil(readiness);
-			gate = new SiteGate(readiness);
+			gate = new SiteGate(readiness, setup ? NOT_SET_UP : NOT_RESTORED);
 		} else {
 			const site = await provisioned;
 			signal.throwIfAborted();
@@ -4529,7 +4609,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		const content =
 			turn.step.kind === "setup" ||
 			(turn.userId === turn.generationId && turn.step.kind === "running")
-				? "The workspace is ready. Build the site from the opening brief."
+				? "Build the site from the opening brief."
 				: userContent(input);
 		const result = await this.runPhase(turn, phase, content, signal, gate);
 		return this.finishBuild(turn, phase, {
@@ -4581,6 +4661,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		if (certified) {
 			// A finished site is never replaced by a blank one, saved or not.
 			this.deleteSecret(UNSAVED_SETUP);
+			// Whatever tools had added to a site lost on the way, the finished one has.
+			if (this.readSecret(SITE_RESET)?.startsWith("agent")) this.deleteSecret(SITE_RESET);
 			this.markMilestone("complete");
 			this.setInitialGenerationStatus("ready", undefined, shotId);
 			this.ctx.waitUntil(this.refreshSuggestions(text, toolNames));
@@ -4671,6 +4753,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						if (gate && this.readSecret(UNSAVED_SETUP) === "untouched")
 							this.writeSecret(UNSAVED_SETUP, "used");
 					},
+					opened: async () => !gate || gate.opened(),
 					revision: async (intent) => {
 						if (
 							phase === "interview" ||
@@ -4765,6 +4848,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			callTool: (request, signal, dispatched) =>
 				this.mcpCallQueue.run(async () => {
 					await this.preview.waitForRender(signal);
+					// This server may be that of a lost site, or of one the model does not know was
+					// replaced: the call waits or is refused there as the sandbox tools are.
+					if (this.recoveryPromise || this.restoreUnreported || this.setupIsRepeating())
+						await this.toolSandboxOps(signal).exec("true");
 					signal?.throwIfAborted();
 					// Each connection has a new server id, and pinned tools have none.
 					const live = this.getMcpServers().tools.find((tool) => tool.name === request.name);
@@ -4799,6 +4886,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		}
 		const cms = this.createCmsClient();
 		const imageSources = imageSourcesFrom(this.messages);
+		// Read at each call: a first build's tools are made before setup has its token.
+		const apiToken = () => this.getApiToken();
 		const sandboxTools = createTools(
 			() => this.toolSandboxOps(buildAbortSignal),
 			{
@@ -4835,7 +4924,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				abortSignal: buildAbortSignal,
 				unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 				imageSources,
-				apiToken: () => this.getApiToken(),
+				apiToken,
 				cmsBaseUrl: () => this.state.previewUrl,
 				previewImagesEnabled: true,
 				maxPreviewImages: 3,
@@ -4860,7 +4949,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			scriptsEnabled: this.env.ENABLE_CMS_SCRIPTS === "true",
 			unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 			imageSources,
-			apiToken: () => this.getApiToken(),
+			apiToken,
 			cmsBaseUrl: () => this.state.previewUrl,
 			availableToolNames: Object.keys(sandboxTools),
 			log: (text) => this.sendConsole(text),

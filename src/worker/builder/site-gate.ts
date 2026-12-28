@@ -15,17 +15,20 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 
 /**
- * A follow-up turn's model starts while its site restores. Every tool call
- * enters here first, so no site or CMS call runs before the workspace is
- * restored and MCP has reconnected.
+ * A turn's model starts while its site is set up or restored. Every tool call
+ * enters here first, so no site or CMS call runs before the workspace is in
+ * place and MCP has connected.
  */
 export class SiteGate {
 	private entered = false;
 	private refusal?: string;
 	private settled?: SiteReadiness;
 
-	/** `readiness` never rejects: a failure is `{ ready: false }`. */
-	constructor(private readonly readiness: Promise<SiteReadiness>) {
+	/** `readiness` never rejects: a failure is `{ ready: false }`, told to the model as `failure`. */
+	constructor(
+		private readonly readiness: Promise<SiteReadiness>,
+		private readonly failure = NOT_RESTORED,
+	) {
 		void readiness.then((settled) => (this.settled = settled));
 	}
 
@@ -44,11 +47,16 @@ export class SiteGate {
 		return this.refusal;
 	}
 
+	/** Whether there is a site, once that is known. Asking is no use of it, as `enter` is. */
+	async opened(): Promise<boolean> {
+		return (await this.readiness).ready;
+	}
+
 	async enter(signal?: AbortSignal): Promise<void> {
 		const readiness = await abortable(this.readiness, signal);
 		if (!readiness.ready) {
 			this.refusal = readiness.error;
-			throw new Error(`${NOT_RESTORED} ${readiness.error}`);
+			throw new Error(`${this.failure} ${readiness.error}`);
 		}
 		this.entered = true;
 	}

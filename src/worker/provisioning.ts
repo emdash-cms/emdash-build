@@ -61,14 +61,17 @@ function hasScaffoldDependencies(scaffoldPath: string, sitePath: string): string
 
 /**
  * Give the container its own copy of the Vite cache the image ships. Vite
- * renames the cache directory when it adds a dependency to it, and overlayfs
- * refuses to rename a directory that is still the image's (EXDEV).
+ * renames directories in it when it adds a dependency, and overlayfs refuses
+ * to rename one that is still the image's (EXDEV). `.own` marks a complete
+ * copy, so one cut short starts over, and a copy whose swap was cut short is
+ * put in place. Vite runs on the image's cache when it cannot be copied.
  */
-function ownViteCache(sitePath: string): string {
-	const cache = shellQuote(`${sitePath}/node_modules/.vite`);
-	const copy = shellQuote(`${sitePath}/node_modules/.vite.own`);
-	return `{ test ! -d ${cache} || { rm -rf ${copy} && cp -a ${cache} ${copy} && rm -rf ${cache} && mv ${copy} ${cache}; }; }`;
-}
+const OWN_VITE_CACHE = [
+	"cache=node_modules/.vite; own=node_modules/.vite.own",
+	"if test -d $cache && ! test -e $cache/.own && ! test -e $own/.own; then " +
+		"rm -rf $own; cp -a $cache $own && touch $own/.own || rm -rf $own; fi",
+	"if test -e $own/.own; then rm -rf $cache && mv $own $cache; fi",
+];
 
 /**
  * Lay the blank scaffold down beside the dependencies the image keeps in the
@@ -83,8 +86,7 @@ export function layDownScaffoldCommand(scaffoldPath: string, sitePath: string): 
 		`find ${site} -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} + && ` +
 		`cp -a ${shellQuote(`${scaffoldPath}/.`)} ${site} && ` +
 		`{ ${hasScaffoldDependencies(scaffoldPath, sitePath)} || ` +
-		`{ rm -rf ${shellQuote(`${sitePath}/node_modules`)}; exit ${SCAFFOLD_WITHOUT_DEPENDENCIES}; }; } && ` +
-		ownViteCache(sitePath)
+		`{ rm -rf ${shellQuote(`${sitePath}/node_modules`)}; exit ${SCAFFOLD_WITHOUT_DEPENDENCIES}; }; }`
 	);
 }
 
@@ -101,7 +103,7 @@ export function preparedDependenciesCommand(scaffoldPath: string, sitePath: stri
 	return (
 		`if cmp -s ${scaffold("pnpm-lock.yaml")} ${site("pnpm-lock.yaml")} && ` +
 		`node -e ${shellQuote(SAME_DEPENDENCIES_SCRIPT)} ${site("package.json")} < ${scaffold("package.json")} && ` +
-		`${hasScaffoldDependencies(scaffoldPath, sitePath)}; then ${ownViteCache(sitePath)}; ` +
+		`${hasScaffoldDependencies(scaffoldPath, sitePath)}; then exit 0; ` +
 		`else rm -rf ${site("node_modules")}; exit 1; fi`
 	);
 }
@@ -117,6 +119,7 @@ export function devServerCommand(scaffoldPath: string, env: Record<string, strin
 	const exports = Object.entries(env).map(([name, value]) => `export ${name}=${shellQuote(value)}`);
 	return [
 		...exports,
+		...OWN_VITE_CACHE,
 		`if ${unchanged("package.json")} && ${unchanged("pnpm-lock.yaml")} && ` +
 			`cmp -s pnpm-lock.yaml node_modules/.pnpm/lock.yaml && test -f ${ASTRO_CLI}; then ` +
 			`exec node ${ASTRO_CLI} dev --host 0.0.0.0; fi`,

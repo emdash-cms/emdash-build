@@ -1,20 +1,32 @@
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BuilderAgent, BuilderState } from "../src/worker/agent.js";
+import type { CmsClient } from "../src/worker/builder/cms/client.js";
 import { SCAFFOLD_WITHOUT_DEPENDENCIES } from "../src/worker/provisioning.js";
 import { NOT_RUNNING, RESTORED, type SandboxOps } from "../src/worker/sandbox-ops.js";
+import { SNAPSHOT_PATH, snapshotStagingCommand } from "../src/worker/session-snapshot.js";
 
 const testEnv = env as typeof env & { BuilderAgent: DurableObjectNamespace<BuilderAgent> };
+const SITE_PATH = "/home/user/site";
 const PREVIEW = "http://4321-site-tok.localhost:5173/";
 const CMS_TOOLS = [{ name: "schema_list_collections", inputSchema: { type: "object" } }];
 
 interface SetupHarness {
 	state: BuilderState;
-	provisionSite(hostname: string): Promise<{ ready: boolean; error?: string }>;
+	provisionSite(
+		hostname: string,
+		signal?: AbortSignal,
+	): Promise<{ ready: boolean; error?: string }>;
 	doRecoverSite(
 		hostname: string,
 	): Promise<{ ready: boolean; restored?: boolean; error?: string; previewUrl?: string }>;
+	recoverSite(hostname: string): Promise<{ ready: boolean; restored?: boolean }>;
 	backupSite(options?: { quiet?: boolean }): Promise<string | undefined>;
+	messages: BuilderAgent["messages"];
+	controller?: AbortController;
+	tellOwnerOfReset(): Promise<void>;
+	createCmsClient(): CmsClient;
+	noteToolCallReported(event: { success: boolean; error: Error }): void;
 	cmsTools(): readonly { name: string }[];
 	readSecret(key: string): string | undefined;
 	scaffoldReady?: Promise<boolean>;
@@ -39,6 +51,13 @@ function container(instance: BuilderAgent) {
 		/** git's answer about the repository's branch: 2 when it has none. */
 		lsRemoteExit: 2,
 		token: 0,
+		/** The Sandbox's counts: every content change, and the owner's own in Admin. */
+		generation: 1,
+		edits: 0 as number | undefined,
+		/** Holds the copy the first save is made from. */
+		staging: undefined as Promise<void> | undefined,
+		/** What the browser and the preview cache were told, in order. */
+		preview: [] as string[],
 	};
 	const ok = { success: true, exitCode: 0, stdout: "", stderr: "" };
 	const sandbox = {
@@ -60,6 +79,7 @@ function container(instance: BuilderAgent) {
 				site.present = true;
 			}
 			if (command.includes("git push")) return site.push();
+			if (command === snapshotStagingCommand(SITE_PATH, SNAPSHOT_PATH)) await site.staging;
 			if (command.includes("git ls-remote")) {
 				return { ...ok, success: site.lsRemoteExit === 0, exitCode: site.lsRemoteExit };
 			}
@@ -91,11 +111,6 @@ function container(instance: BuilderAgent) {
 			steps.push(`connect ${token}`);
 			return true;
 		},
-		refreshPreviewCache: async () => {
-			steps.push("render page");
-			return true;
-		},
-		refreshPreviewSnapshots: async () => true,
 		restoreDependencies: async () => 0,
 		ensureArtifactsRepo: async () => ({ remote: "https://artifacts.example/s.git", token: "t" }),
 		getArtifactsRepoForRead: async () => ({
@@ -115,11 +130,45 @@ async function inAgent(
 	);
 	await runInDurableObject(stub, async (instance) => {
 		await instance.lifecycle.start();
+		const site = container(instance);
+		const invalidate = () => {
+			site.generation++;
+			site.preview.push("out of date");
+		};
 		Reflect.set(Reflect.get(instance, "env") as object, "Sandbox", {
-			getByName: () => ({ getPreviewGeneration: async () => 1 }),
+			getByName: () => ({
+				getPreviewGeneration: async () => site.generation,
+				getOwnerEdits: async () => {
+					if (site.edits === undefined) throw new Error("The Sandbox restarted.");
+					return site.edits;
+				},
+				invalidatePreviewSnapshots: async () => invalidate(),
+				refreshPreviews: async (_paths: string[], options: { invalidate?: boolean }) => {
+					if (options.invalidate) invalidate();
+					site.steps.push("render page");
+					site.preview.push("rendered");
+					return [{ path: "/", success: true }];
+				},
+			}),
 		});
-		await test(instance as unknown as SetupHarness, container(instance));
+		const broadcast = instance.broadcast.bind(instance);
+		instance.broadcast = (message, without) => {
+			if (message === JSON.stringify({ type: "reload" })) site.preview.push("reload");
+			broadcast(message, without);
+		};
+		await test(instance as unknown as SetupHarness, site);
 	});
+}
+
+/** Set up, then lose the container before any upload lands. */
+async function lose(agent: SetupHarness, site: ReturnType<typeof container>) {
+	site.push = async () => ({ success: false, exitCode: 1, stdout: "", stderr: "gone" });
+	await agent.provisionSite("localhost:5173");
+	await vi.waitFor(() => expect(agent.state.persistenceError).toBeTruthy());
+	await vi.waitFor(() => expect(site.preview).toContain("reload"));
+	site.present = false;
+	site.steps.length = 0;
+	site.preview.length = 0;
 }
 
 const uploaded = (agent: SetupHarness) =>
@@ -178,6 +227,54 @@ describe("setting up a new project", () => {
 		});
 	});
 
+	it("lets no tool in before the first save has its copy of the blank site", async () => {
+		await inAgent(5, async (agent, site) => {
+			let copied!: () => void;
+			site.staging = new Promise((resolve) => (copied = resolve));
+			let ready = false;
+			const setup = agent.provisionSite("localhost:5173").then(() => (ready = true));
+			await vi.waitFor(() => expect(agent.state.siteReady).toBe(true));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(ready).toBe(false);
+
+			copied();
+			await setup;
+		});
+	});
+
+	it("leaves no site behind when stopped as setup ends", async () => {
+		await inAgent(7, async (agent, site) => {
+			const stop = new AbortController();
+			Object.assign(agent, { refreshAndReloadPreview: async () => stop.abort() });
+
+			await expect(agent.provisionSite("localhost:5173", stop.signal)).resolves.toEqual({
+				ready: false,
+				stopped: true,
+			});
+
+			expect(agent.state.siteReady).toBeFalsy();
+			expect(agent.readSecret("unsavedSetup")).toBeUndefined();
+			expect(site.steps.at(-1)).toBe("stop server");
+		});
+	});
+
+	it("starts a quick tunnel's server without the address of a tunnel that is gone", async () => {
+		await inAgent(6, async (agent, site) => {
+			const addresses: unknown[] = [];
+			let tunnels = 0;
+			Object.assign(agent, {
+				usesQuickTunnelPreview: () => true,
+				exposePreview: async () => ({ url: `https://t${++tunnels}.trycloudflare.com/` }),
+				startDevServer: async (...args: unknown[]) => void addresses.push(args[0]),
+			});
+			await lose(agent, site);
+			await expect(agent.doRecoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+
+			expect(addresses).toEqual([undefined, undefined]);
+			expect(agent.state.previewUrl).toBe("https://t2.trycloudflare.com/");
+		});
+	});
+
 	it("installs the dependencies when the image's are missing or changed", async () => {
 		await inAgent(3, async (agent, site) => {
 			site.layDownExit = SCAFFOLD_WITHOUT_DEPENDENCIES;
@@ -227,15 +324,6 @@ describe("a new project whose container stops before its first save", () => {
 		await reset();
 	});
 
-	/** Set up, then lose the container before any upload lands. */
-	async function lose(agent: SetupHarness, site: ReturnType<typeof container>) {
-		site.push = async () => ({ success: false, exitCode: 1, stdout: "", stderr: "gone" });
-		await agent.provisionSite("localhost:5173");
-		await vi.waitFor(() => expect(agent.state.persistenceError).toBeTruthy());
-		site.present = false;
-		site.steps.length = 0;
-	}
-
 	it("is set up again with a new token rather than restored from an empty repository", async () => {
 		await inAgent(10, async (agent, site) => {
 			await lose(agent, site);
@@ -252,8 +340,9 @@ describe("a new project whose container stops before its first save", () => {
 			expect(agent.readSecret("apiToken")).toBe("token-2");
 			// Checks of the lost site do not certify this one.
 			expect(agent.readSecret("checkout")).not.toBe(checkout);
-			// Nothing had used the site, so the model has nothing to redo.
+			// Nothing had used the site: the model has nothing to redo, and the owner lost nothing.
 			expect(agent.restoreUnreported).toBe(false);
+			expect(agent.messages).toEqual([]);
 		});
 	});
 
@@ -277,6 +366,250 @@ describe("a new project whose container stops before its first save", () => {
 			});
 
 			expect(agent.restoreUnreported).toBe(true);
+		});
+	});
+
+	it("shows none of the lost site's pages as current once it is set up again", async () => {
+		await inAgent(19, async (agent, site) => {
+			await lose(agent, site);
+
+			await expect(agent.doRecoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+
+			await vi.waitFor(() => expect(site.preview).toContain("reload"));
+			expect(site.preview).toEqual(["out of date", "rendered", "reload"]);
+		});
+	});
+
+	it("tells the owner when what they added in Admin is gone, and only them", async () => {
+		await inAgent(20, async (agent, site) => {
+			await lose(agent, site);
+			site.edits = 2;
+
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+
+			// It may have been saved, so the repository is asked before going blank.
+			expect(site.commands.some((command) => command.includes("git ls-remote"))).toBe(true);
+			expect(agent.messages).toMatchObject([
+				{ role: "system", parts: [{ text: expect.stringContaining("your own changes in Admin") }] },
+			]);
+			expect(agent.restoreUnreported).toBe(false);
+			expect(agent.readSecret("siteReset")).toBeUndefined();
+
+			// Those edits went with the last site: losing this one too loses nothing.
+			site.present = false;
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+			expect(agent.messages).toHaveLength(1);
+		});
+	});
+
+	it("says nothing to an owner who lost nothing, though the server had restarted", async () => {
+		await inAgent(23, async (agent, site) => {
+			await lose(agent, site);
+			// The server alone died first; starting it again counts as a change to every page.
+			site.present = true;
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+			expect(site.steps).not.toContain("lay down");
+			site.present = false;
+
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ restored: true });
+
+			expect(agent.messages).toEqual([]);
+		});
+	});
+
+	it("does not go blank while the Sandbox cannot say whether the owner changed anything", async () => {
+		await inAgent(24, async (agent, site) => {
+			await lose(agent, site);
+			site.edits = undefined;
+
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({
+				ready: false,
+				error: expect.stringContaining("could not be checked"),
+			});
+			expect(site.steps).not.toContain("lay down");
+
+			// A save needs no count: it is the site.
+			site.lsRemoteExit = 0;
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+			expect(site.clones).toBe(1);
+		});
+	});
+
+	it("does not wipe a blank site a failed try left running while the count is unknown", async () => {
+		await inAgent(30, async (agent, site) => {
+			await lose(agent, site);
+			Object.assign(agent, { connectMcp: async () => false });
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: false });
+			site.edits = undefined;
+			site.steps.length = 0;
+
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({
+				error: expect.stringContaining("could not be checked"),
+			});
+			expect(site.steps).toEqual([]);
+		});
+	});
+
+	it("tells the owner once the site is back and no turn is running, a restart later if need be", async () => {
+		await inAgent(21, async (agent, site) => {
+			await lose(agent, site);
+			used(agent);
+			const connectMcp = Reflect.get(agent, "connectMcp") as unknown;
+			Object.assign(agent, { connectMcp: async () => false });
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: false });
+			await agent.tellOwnerOfReset();
+			expect(agent.messages).toEqual([]);
+
+			Object.assign(agent, { connectMcp });
+			agent.controller = new AbortController();
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+			expect(agent.messages).toEqual([]);
+
+			// As after an eviction: the turn is gone, and opening the project finds its site there.
+			agent.controller = undefined;
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+			expect(agent.messages).toMatchObject([
+				{ parts: [{ text: expect.not.stringContaining("your own changes") }] },
+			]);
+		});
+	});
+
+	it("tells the owner of changes to a blank site that a failed try had left running", async () => {
+		await inAgent(28, async (agent, site) => {
+			await lose(agent, site);
+			const connectMcp = Reflect.get(agent, "connectMcp") as unknown;
+			Object.assign(agent, { connectMcp: async () => false });
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: false });
+			expect(agent.readSecret("siteReset")).toBeUndefined();
+			site.edits = 3;
+			Object.assign(agent, { connectMcp });
+
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+
+			expect(agent.messages).toMatchObject([
+				{ parts: [{ text: expect.stringContaining("your own changes in Admin") }] },
+			]);
+			expect(agent.readSecret("setupEdits")).toBe("3");
+		});
+	});
+
+	it("still tells the owner of their loss after the agent has one too", async () => {
+		await inAgent(29, async (agent, site) => {
+			await lose(agent, site);
+			site.edits = 1;
+			agent.controller = new AbortController();
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+			used(agent);
+			site.present = false;
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: true });
+
+			agent.controller = undefined;
+			await agent.tellOwnerOfReset();
+			expect(agent.messages).toMatchObject([
+				{ parts: [{ text: expect.stringContaining("your own changes in Admin") }] },
+			]);
+		});
+	});
+
+	/** A CMS write, and what reached the CMS server. */
+	function cmsWrite(agent: SetupHarness) {
+		const callTool = vi.fn(async () => ({ content: [{ type: "text", text: "{}" }] }));
+		Object.assign(agent, {
+			getMcpServers: () => ({
+				servers: {},
+				tools: [{ name: "content_create", serverId: "cms", inputSchema: {} }],
+			}),
+		});
+		Object.assign(Reflect.get(agent, "mcp") as object, { callTool });
+		const cms = agent.createCmsClient();
+		return { callTool, write: () => cms.call(cms.find("content_create")!, {}) };
+	}
+	const told = (agent: SetupHarness) =>
+		agent.noteToolCallReported({ success: false, error: new Error(RESTORED) });
+
+	it("holds a CMS call for an ordinary restore, then refuses it", async () => {
+		await inAgent(25, async (agent, site) => {
+			await agent.provisionSite("localhost:5173");
+			await uploaded(agent);
+			site.present = false;
+			let serverUp!: () => void;
+			Object.assign(agent, {
+				startDevServer: () => new Promise<void>((resolve) => (serverUp = resolve)),
+			});
+			const { callTool, write } = cmsWrite(agent);
+			const recovering = agent.recoverSite("localhost:5173");
+			await vi.waitFor(() => expect(serverUp).toBeTypeOf("function"));
+			expect(agent.restoreUnreported).toBe(false);
+
+			const refused = expect(write()).rejects.toThrow(RESTORED);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			serverUp();
+			await recovering;
+			await refused;
+			expect(callTool).not.toHaveBeenCalled();
+		});
+	});
+
+	it("refuses a CMS call until the model has heard its site was replaced", async () => {
+		await inAgent(26, async (agent) => {
+			await agent.provisionSite("localhost:5173");
+			await uploaded(agent);
+			const { callTool, write } = cmsWrite(agent);
+			agent.restoreUnreported = true;
+
+			await expect(write()).rejects.toThrow(RESTORED);
+			expect(callTool).not.toHaveBeenCalled();
+
+			told(agent);
+			await expect(write()).resolves.toMatchObject({ status: "ok" });
+		});
+	});
+
+	it("sets the site up again for a CMS call after a repeated setup that failed", async () => {
+		await inAgent(27, async (agent, site) => {
+			await lose(agent, site);
+			const connectMcp = Reflect.get(agent, "connectMcp") as unknown;
+			Object.assign(agent, { connectMcp: async () => false });
+			await expect(agent.recoverSite("localhost:5173")).resolves.toMatchObject({ ready: false });
+			Object.assign(agent, { connectMcp });
+			site.steps.length = 0;
+			const { callTool, write } = cmsWrite(agent);
+
+			await expect(write()).rejects.toThrow(RESTORED);
+
+			expect(callTool).not.toHaveBeenCalled();
+			expect(site.steps).toContain("lay down");
+			expect(agent.readSecret("unsavedSetup")).toBe("untouched");
+		});
+	});
+
+	it("sends no CMS call to a site that is being set up again", async () => {
+		await inAgent(22, async (agent, site) => {
+			await lose(agent, site);
+			used(agent);
+			let serverUp!: () => void;
+			Object.assign(agent, {
+				startDevServer: () => new Promise<void>((resolve) => (serverUp = resolve)),
+			});
+			const { callTool, write } = cmsWrite(agent);
+			const recovering = agent.recoverSite("localhost:5173");
+			await vi.waitFor(() => expect(serverUp).toBeTypeOf("function"));
+			// A call refused with the restore message uses it up while setup still runs.
+			told(agent);
+			expect(agent.restoreUnreported).toBe(false);
+
+			const refused = expect(write()).rejects.toThrow(RESTORED);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			serverUp();
+			await recovering;
+			await refused;
+
+			expect(callTool).not.toHaveBeenCalled();
+			// Nothing was sent, so nobody has to review it.
+			expect(agent.state.interruptedChange).toBeUndefined();
+
+			told(agent);
+			await expect(write()).resolves.toMatchObject({ status: "ok" });
 		});
 	});
 

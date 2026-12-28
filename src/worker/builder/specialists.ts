@@ -119,6 +119,8 @@ type PreviewImage = {
 };
 
 type SpecialistOptions = {
+	/** Whether the site is in place, once its setup or restore has ended. */
+	siteOpened(): Promise<boolean>;
 	readRevision(signal: AbortSignal): Promise<string | null>;
 	readPlanningContext(revision: string, signal: AbortSignal): Promise<string>;
 	readPreview(revision: string, signal: AbortSignal): Promise<readonly PreviewImage[]>;
@@ -330,6 +332,9 @@ export function createBuilderSpecialists(options: SpecialistOptions) {
 				if (api.conversationId !== ROOT_CONVERSATION_ID) {
 					return toolError("root_only", "Only the site builder can delegate specialist work.");
 				}
+				// The wait for a site is no part of the specialist's time.
+				if (!(await awaitWithContext(options.siteOpened(), context)))
+					return toolError("no_site", "There is no site to work on.");
 				const startedAt = await api.memo("specialist-started-at", api.now(), context);
 				const deadline = startedAt + roles[role].timeoutMs;
 				let child = await findChild(role, api, context);

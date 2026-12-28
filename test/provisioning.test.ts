@@ -74,20 +74,6 @@ describe("laying down the blank site", () => {
 		expect(existsSync(join(site, ASTRO_CLI))).toBe(true);
 	});
 
-	it("gives the container its own copy of the image's Vite cache, which Vite renames", () => {
-		const cache = join(site, "node_modules/.vite/deps_ssr/_metadata.json");
-		write(cache, "cache");
-		write(join(site, "node_modules/.vite.own/half"), "left by an interrupted copy");
-		const image = statSync(dirname(cache)).ino;
-
-		expect(layDown()).toBe(0);
-
-		expect(readFileSync(cache, "utf8")).toBe("cache");
-		expect(statSync(dirname(cache)).ino).not.toBe(image);
-		expect(readdirSync(join(site, "node_modules/.vite"))).toEqual(["deps_ssr"]);
-		expect(existsSync(join(site, "node_modules/.vite.own"))).toBe(false);
-	});
-
 	it("removes what an interrupted setup left, its database included", () => {
 		write(join(site, ".wrangler/state/v3/d1/db.sqlite"), "half set up");
 		write(join(site, ".dev.vars"), "EMDASH_PREVIEW_URL=http://old");
@@ -136,6 +122,57 @@ describe("starting the dev server", () => {
 	});
 	const start = (env?: Record<string, string>) =>
 		run(devServerCommand(scaffold, env), site).stdout.trim();
+
+	describe("with the image's Vite cache, whose directories Vite cannot rename", () => {
+		const cache = () => join(site, "node_modules/.vite");
+		const copy = () => join(site, "node_modules/.vite.own");
+		const files = (directory: string) => readdirSync(join(directory, "deps_ssr")).sort();
+		const inode = () => statSync(join(cache(), "deps_ssr")).ino;
+		beforeEach(() => {
+			for (const name of ["_metadata.json", "a.js"]) write(join(cache(), "deps_ssr", name), name);
+		});
+
+		it("copies it into the container, once", () => {
+			const image = inode();
+			expect(start()).toMatch(/^astro dev/);
+			const own = inode();
+			expect(own).not.toBe(image);
+			expect(files(cache())).toEqual(["_metadata.json", "a.js"]);
+			expect(existsSync(copy())).toBe(false);
+
+			start();
+			expect(inode()).toBe(own);
+		});
+
+		it("starts over a copy that was cut short", () => {
+			write(join(copy(), "deps_ssr/_metadata.json"), "half");
+
+			start();
+
+			expect(files(cache())).toEqual(["_metadata.json", "a.js"]);
+			expect(readFileSync(join(cache(), "deps_ssr/_metadata.json"), "utf8")).toBe("_metadata.json");
+		});
+
+		it("puts a complete copy in place when removing the image's was cut short", () => {
+			cpSync(cache(), copy(), { recursive: true });
+			write(join(copy(), ".own"), "");
+			rmSync(join(cache(), "deps_ssr/a.js"));
+
+			start();
+
+			expect(files(cache())).toEqual(["_metadata.json", "a.js"]);
+			expect(existsSync(copy())).toBe(false);
+		});
+
+		it("starts on the image's cache when it cannot be copied", () => {
+			write(join(root, "bin/cp"), "#!/bin/bash\nexit 1\n");
+			chmodSync(join(root, "bin/cp"), 0o755);
+
+			expect(start()).toMatch(/^astro dev/);
+			expect(files(cache())).toEqual(["_metadata.json", "a.js"]);
+			expect(existsSync(copy())).toBe(false);
+		});
+	});
 
 	it("starts Astro directly while the package files are the scaffold's", () => {
 		expect(start()).toBe("astro dev --host 0.0.0.0");
