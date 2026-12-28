@@ -15,8 +15,6 @@ function shellQuote(value: string): string {
 }
 
 const ASTRO_CLI = "node_modules/astro/bin/astro.mjs";
-/** The package store the image's build installed from; it is not in the image. */
-const PREPARED_STORE = "/tmp/pnpm-store";
 
 /** The package.json fields that decide which dependencies are installed. */
 const DEPENDENCY_FIELDS = [
@@ -90,10 +88,10 @@ export function layDownScaffoldCommand(scaffoldPath: string, sitePath: string): 
 
 /**
  * Keep the image's installed dependencies for a restored site when it still
- * depends on exactly the scaffold's packages, instead of downloading every
- * package again: the image keeps no package store. Its lockfile and its
- * package.json dependency fields must match the scaffold's. Exits 1 when they
- * do not, with `node_modules` removed for pnpm to install afresh.
+ * depends on exactly the scaffold's packages, instead of linking every
+ * package again. Its lockfile and its package.json dependency fields must
+ * match the scaffold's. Exits 1 when they do not, with `node_modules` removed
+ * for pnpm to install afresh.
  */
 export function preparedDependenciesCommand(scaffoldPath: string, sitePath: string): string {
 	const scaffold = (name: string) => shellQuote(`${scaffoldPath}/${name}`);
@@ -120,9 +118,6 @@ export function devServerCommand(scaffoldPath: string, env: Record<string, strin
 		`if ${unchanged("package.json")} && ${unchanged("pnpm-lock.yaml")} && ` +
 			`cmp -s pnpm-lock.yaml node_modules/.pnpm/lock.yaml && test -f ${ASTRO_CLI}; then ` +
 			`exec node ${ASTRO_CLI} dev --host 0.0.0.0; fi`,
-		// pnpm refuses a node_modules linked from another store than the one it is given.
-		`if grep -q ${PREPARED_STORE} node_modules/.modules.yaml 2>/dev/null; then ` +
-			`mkdir -p ${PREPARED_STORE}; export PNPM_CONFIG_STORE_DIR=${PREPARED_STORE}; fi`,
 		"exec pnpm dev --host 0.0.0.0",
 	].join("\n");
 }

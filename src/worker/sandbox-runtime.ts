@@ -39,6 +39,8 @@ export const BASE_ENV: Readonly<Record<string, string>> = {
 	GIT_SSL_CAINFO: CA_BUNDLE,
 	NODE_EXTRA_CA_CERTS: CA_BUNDLE,
 	COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+	// The store the image linked node_modules from: pnpm refuses to add to it from another.
+	PNPM_CONFIG_STORE_DIR: `${SANDBOX_HOME}/.local/share/pnpm/store`,
 };
 /** A backstop only: the Sandbox's idle policy stops the container long before this. */
 export const SAFETY_INACTIVITY_MS = 15 * 60_000;

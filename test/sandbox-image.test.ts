@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { BASE_ENV } from "../src/worker/sandbox-runtime.js";
 
 const dockerfile = readFileSync(new URL("../Dockerfile", import.meta.url), "utf8");
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
@@ -37,6 +38,16 @@ describe("sandbox image", () => {
 		expect(dockerfile).toMatch(/^CMD \["sleep", "infinity"\]$/m);
 		expect(dockerfile).toMatch(/^\s+tini \\$/m);
 		expect(dockerfile).not.toMatch(/^EXPOSE /m);
+	});
+
+	it("ships the pnpm store that commands add packages from", () => {
+		// pnpm refuses to add to a node_modules linked from another store than its own.
+		expect(/^ENV PNPM_CONFIG_STORE_DIR=(\S+)$/m.exec(dockerfile)?.[1]).toBe(
+			BASE_ENV.PNPM_CONFIG_STORE_DIR,
+		);
+		expect(dockerfile).not.toContain("--store-dir");
+		// A cache mount leaves the store out of the image, so each add would download every package.
+		expect(dockerfile).not.toContain("--mount=type=cache");
 	});
 
 	it("pins the sandbox user to the uid that exec and Files run as", () => {

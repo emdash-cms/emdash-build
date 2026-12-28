@@ -574,14 +574,13 @@ describe("commands", { timeout: 30_000 }, () => {
 	it("runs a command in bash with the image environment restated", async () => {
 		const { container, runtime } = await running();
 
-		const result = await runtime.exec('echo "$HOME $GREETING"; echo oops >&2; exit 3', {
-			env: { GREETING: "hi" },
-		});
+		const command = 'echo "$HOME $PNPM_CONFIG_STORE_DIR $GREETING"; echo oops >&2; exit 3';
+		const result = await runtime.exec(command, { env: { GREETING: "hi" } });
 
 		expect(result).toEqual({
 			success: false,
 			exitCode: 3,
-			stdout: "/home/user hi\n",
+			stdout: "/home/user /home/user/.local/share/pnpm/store hi\n",
 			stderr: "oops\n",
 		});
 		// Even an untimed command runs under timeout, which passes Stop on to its children.

@@ -363,6 +363,16 @@ export function guardProtectedFiles(command: string): string {
 
 /** How long the model's shell commands may run, so a hung one cannot block later tools. */
 export const MODEL_COMMAND_TIMEOUT_MS = 12_000;
+/**
+ * How long one may run when it changes the site's packages: pnpm resolves the
+ * whole tree again and downloads what is new, about 10 s for a small package.
+ */
+export const PACKAGE_COMMAND_TIMEOUT_MS = 60_000;
+const PACKAGE_COMMAND = /\bpnpm\s+(?:-\S+\s+)*(?:add|install|i|remove|rm|uninstall|update|up)\b/;
+
+export function modelCommandTimeout(command: string): number {
+	return PACKAGE_COMMAND.test(command) ? PACKAGE_COMMAND_TIMEOUT_MS : MODEL_COMMAND_TIMEOUT_MS;
+}
 
 /**
  * The model's shell command as the exec tool runs it: in a login shell, with
@@ -2199,7 +2209,8 @@ export function createTools(
 			description:
 				"Run a shell command in the sandbox. Working directory is the site root. " +
 				"Use for: checking the site (curl localhost:4321), debugging, inspecting files, etc. " +
-				"Commands are terminated after 12 seconds so a hung process cannot block later tools. " +
+				"Commands are terminated after 12 seconds so a hung process cannot block later tools; " +
+				"`pnpm add` and other pnpm commands that change packages get 60 seconds. " +
 				"Builder-managed files are restored if a command changes them.",
 			inputSchema: z.object({
 				command: z.string().describe("The shell command to execute"),
@@ -2217,7 +2228,7 @@ export function createTools(
 				return trackedMutation(async () => {
 					const result = await currentSandbox().exec(modelCommand(command), {
 						cwd: SITE_PATH,
-						timeout: MODEL_COMMAND_TIMEOUT_MS,
+						timeout: modelCommandTimeout(command),
 						signal: options.abortSignal,
 					});
 					const notices = protectedFileNotices(result.stderr);
