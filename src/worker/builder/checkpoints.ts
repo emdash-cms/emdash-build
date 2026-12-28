@@ -44,6 +44,8 @@ interface CheckpointPorts {
 	setError: (error: string | undefined) => void;
 	status: (status: string) => void;
 	log: (line: string) => void;
+	/** A save of the site has reached its repository. */
+	uploaded: () => void;
 }
 
 function transientPushFailure(result: SandboxExecResult): boolean {
@@ -205,6 +207,7 @@ export class SessionCheckpoints {
 			return this.reportFailure(err);
 		}
 		this.confirmed = target;
+		this.ports.uploaded();
 		// An older upload must not clear a newer checkpoint's error or pending stage.
 		if (target.sequence !== this.sequence) return;
 		this.ports.writePhase("confirmed");

@@ -163,7 +163,13 @@ export default defineConfig({
 		return new Function("process", [...stubs, body].join("\n"))({ env }).vite;
 	}
 
-	function expectBuilderSettings(vite: { server?: unknown; ssr?: unknown }) {
+	const isDateLocale = (dep: string) =>
+		/^emdash > @emdash-cms\/admin > react-day-picker\/locale\/[a-zA-Z-]+$/.test(dep);
+
+	function expectBuilderSettings(vite: {
+		server?: unknown;
+		ssr?: { optimizeDeps: { include: string[] } };
+	}) {
 		expect(vite.server).toEqual({
 			hmr: { protocol: "wss", host: "4321-project-token.build.example.com", clientPort: 443 },
 		});
@@ -172,7 +178,7 @@ export default defineConfig({
 				noDiscovery: true,
 				ignoreOutdatedRequests: true,
 				exclude: excludes,
-				include: deps,
+				include: [...deps, ...vite.ssr!.optimizeDeps.include.filter((dep) => isDateLocale(dep))],
 			},
 		});
 	}
@@ -181,6 +187,12 @@ export default defineConfig({
 		const vite = loadViteConfig(ensureBuilderViteConfig(scaffold, deps, excludes));
 		expectBuilderSettings(vite);
 		expect(vite.plugins).toEqual([{ tailwindcss: [] }]);
+	});
+
+	it("leaves the scaffold's dependency settings alone, which the image's Vite cache was built from", () => {
+		const shipped = loadViteConfig(scaffold).ssr;
+		expect(shipped.optimizeDeps.include.filter(isDateLocale)).toHaveLength(34);
+		expect(loadViteConfig(ensureBuilderViteConfig(scaffold, deps, excludes)).ssr).toEqual(shipped);
 	});
 
 	it("repairs a saved config whose builder settings sit in a second vite key", () => {
@@ -1153,7 +1165,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 describe("photo search", () => {
 	it("is offered only with an Unsplash key, since every search fails without one", () => {
-		const options = { apiToken: "test-token", cmsBaseUrl: () => "https://site.example/" };
+		const options = { apiToken: () => "test-token", cmsBaseUrl: () => "https://site.example/" };
 		const keyless = createTools({} as never, toolCallbacks() as never, options);
 		const keyed = createTools({} as never, toolCallbacks() as never, {
 			...options,
@@ -1196,7 +1208,7 @@ describe("image uploads", () => {
 	it("sends each image's alt text with its upload", async () => {
 		const fetchMock = serveImages();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			imageSources: new ImageSources(),
 		});
@@ -1223,7 +1235,7 @@ describe("image uploads", () => {
 		const fetchMock = serveImages();
 		const convergence = new BuildConvergence();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
@@ -1260,7 +1272,7 @@ describe("image uploads", () => {
 		const convergence = new BuildConvergence();
 		const page = "https://unsplash.com/photos/green-trees-abc123XYZ01";
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			unsplashAccessKey: "unsplash-key",
@@ -1291,7 +1303,7 @@ describe("image uploads", () => {
 	it("accepts a photo this turn's search returned, at any size", async () => {
 		serveImages(["https://images.unsplash.com/photo-found?ixid=abc"]);
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			unsplashAccessKey: "unsplash-key",
 			imageSources: new ImageSources(),
@@ -1327,7 +1339,7 @@ describe("image uploads", () => {
 		const convergence = new BuildConvergence();
 		const checkpointSite = vi.fn(async () => {});
 		const tools = createTools({} as never, { ...toolCallbacks(), checkpointSite } as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
@@ -1354,7 +1366,7 @@ describe("image uploads", () => {
 		);
 		const convergence = new BuildConvergence();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
@@ -1372,7 +1384,7 @@ describe("image uploads", () => {
 	it("refuses stock photos without a source when the turn names none", async () => {
 		const fetchMock = serveImages();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 		});
 
@@ -1407,7 +1419,7 @@ describe("stopped media batch", () => {
 		vi.stubGlobal("fetch", fetchMock);
 		const checkpointSite = vi.fn(async () => {});
 		const tools = createTools({} as never, { ...toolCallbacks(), checkpointSite } as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			abortSignal: controller.signal,
 		});
@@ -1442,7 +1454,7 @@ describe("stopped media batch", () => {
 		});
 		vi.stubGlobal("fetch", fetchMock);
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 		});

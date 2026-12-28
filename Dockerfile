@@ -67,15 +67,21 @@ RUN corepack prepare pnpm@11.9.0 --activate
 COPY --from=browser --chown=user:user /home/user/.agent-browser /home/user/.agent-browser
 COPY --from=browser --chown=user:user /tmp/agent-browser-browsers/ /home/user/.agent-browser/browsers/
 
-# The single local blank-builder scaffold is the source for all new sites.
-# Install it once and retain a ready-to-extract archive in the image.
+# The single local blank-builder scaffold is the source for all new sites. Its
+# dependencies are installed where a site lives and stay there: laying a site
+# down then copies only the scaffold's few source files beside them. The site
+# directory must hold nothing else, because a package.json in it is how the
+# builder knows that a project's site is in place.
 COPY --chown=user:user prototype/builder-cloudflare /home/user/.prepared/builder-cloudflare
+COPY --chown=user:user scripts/warm-scaffold.mjs /tmp/warm-scaffold.mjs
 
 RUN --mount=type=cache,id=emdash-template-deps,target=/tmp/pnpm-store,uid=1001,gid=1001 set -eu; \
-	template=/home/user/.prepared/builder-cloudflare; \
-	pnpm --dir "$template" install --ignore-scripts --store-dir /tmp/pnpm-store --reporter=append-only; \
-	tar -C "$template" -czf /home/user/.prepared/builder-cloudflare.tgz .; \
-	rm -rf "$template/node_modules"
+	site=/home/user/site; \
+	cp -a /home/user/.prepared/builder-cloudflare "$site"; \
+	pnpm --dir "$site" install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store --reporter=append-only; \
+	node /tmp/warm-scaffold.mjs "$site" /home/user/.prepared/cms-tools.json; \
+	find "$site" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +; \
+	rm -rf /tmp/warm-scaffold.mjs "$site/node_modules/.astro" "$site/node_modules/.mf" /home/user/.config/.wrangler
 
 # The Sandbox Durable Object runs every command through the Container API, so the
 # main process only has to stay alive; tini reaps the background processes.

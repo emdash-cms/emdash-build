@@ -267,6 +267,161 @@ describe("Pi builder on workerd", () => {
 		});
 	});
 
+	describe("while a new project is still being set up", () => {
+		const page = {
+			name: "write_file",
+			args: { path: "src/pages/index.astro", content: "<h1>Bonnie Bakes</h1>" },
+		};
+
+		/** Setup has read what the model needs, and goes on until `finish`. */
+		function settingUp(agent: BuilderAgent) {
+			readyWorkspace(agent);
+			let finish!: (result: { ready: boolean; error?: string }) => void;
+			const setup = new Promise<{ ready: boolean; error?: string }>(
+				(resolve) => (finish = resolve),
+			);
+			const writeFile = vi.fn(async () => ({ success: true }));
+			const sandbox = agent["sandboxOps"]();
+			Object.assign(agent, {
+				sandboxOps: () => ({ ...sandbox, writeFile, stopProcesses: async () => {} }),
+				provisionSite: async (_hostname: string, signal?: AbortSignal) => {
+					agent["onScaffoldReady"]?.(true);
+					const stopped = new Promise<{ ready: boolean; stopped: true }>((resolve) =>
+						signal?.addEventListener("abort", () => resolve({ ready: false, stopped: true })),
+					);
+					const result = await Promise.race([setup, stopped]);
+					if (result.ready) agent.setState({ ...agent.state, siteReady: true });
+					return result;
+				},
+			});
+			return { finish, writeFile };
+		}
+
+		it("starts the model at once and holds its first site call until the site is ready", async () => {
+			const bodies = gateway(
+				"I will start.",
+				page,
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				// The build's own request, not only the interview's.
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				expect(bodies[1]?.tools.map((tool) => tool.name)).toContain("write_file");
+				await vi.waitFor(() => expect(agent.state.initialGeneration?.status).toBe("building"));
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				expect(writeFile).not.toHaveBeenCalled();
+				expect(bodies).toHaveLength(2);
+
+				finish({ ready: true });
+				await settled(agent);
+
+				expect(writeFile).toHaveBeenCalled();
+				expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+				expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+			});
+		});
+
+		it("fails the build when setup does, having changed nothing", async () => {
+			const bodies = gateway("I will start.", page);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+
+				finish({ ready: false, error: "CMS setup did not return an API token." });
+				await settled(agent);
+
+				expect(bodies).toHaveLength(2);
+				expect(writeFile).not.toHaveBeenCalled();
+				expect(agent.state.initialGeneration?.status).toBe("failed");
+				expect(agent.state.interruptedChange).toBeUndefined();
+				expect((await agent.getClientRecoveryState()).error).toMatch(/try again/i);
+			});
+		});
+
+		it("does not start the build's model when setup failed during the interview", async () => {
+			const bodies = gateway("I will start.");
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish } = settingUp(agent);
+				finish({ ready: false, error: "CMS setup did not return an API token." });
+				await sendTurn(agent, guest, brief);
+				await settled(agent);
+
+				expect(bodies).toHaveLength(1);
+				expect(agent.state.initialGeneration?.status).toBe("failed");
+			});
+		});
+
+		it("stops both the model and the setup, and builds on a retry", async () => {
+			const bodies = gateway(
+				"I will start.",
+				page,
+				page,
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				await agent.stopGeneration("opening");
+				expect(agent.state.initialGeneration?.status).toBe("stopped");
+				expect(writeFile).not.toHaveBeenCalled();
+
+				finish({ ready: true });
+				await sendTurn(agent, guest, { ...brief, id: "retry" });
+				await settled(agent);
+				expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+			});
+		});
+
+		it("sets the site up again after a restart and carries the same build on", async () => {
+			const bodies = gateway(
+				"I will start.",
+				page,
+				page,
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				expect(writeFile).not.toHaveBeenCalled();
+			});
+			await abortAllDurableObjects();
+			await runInDurableObject(testEnv.BuilderAgent.getByName(project), async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				finish({ ready: true });
+				await agent.lifecycle.start();
+				await settled(agent);
+
+				// The write that was waiting sent nothing, so nobody has to review it.
+				expect(agent.state.interruptedChange).toBeUndefined();
+				expect(writeFile).toHaveBeenCalled();
+				expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+				expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+			});
+		}, 12000);
+	});
+
 	it("stops after two unavailable final screenshots even if an exploratory capture succeeded", async () => {
 		const bodies = gateway(
 			"I will start.",

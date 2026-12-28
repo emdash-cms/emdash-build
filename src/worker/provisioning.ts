@@ -14,6 +14,10 @@ function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+const ASTRO_CLI = "node_modules/astro/bin/astro.mjs";
+/** The package store the image's build installed from; it is not in the image. */
+const PREPARED_STORE = "/tmp/pnpm-store";
+
 /** The package.json fields that decide which dependencies are installed. */
 const DEPENDENCY_FIELDS = [
 	"dependencies",
@@ -41,42 +45,84 @@ const SAME_DEPENDENCIES_SCRIPT = [
 	"}",
 ].join(" ");
 
+/** Exit code of `layDownScaffoldCommand` when only the dependencies are missing. */
+export const SCAFFOLD_WITHOUT_DEPENDENCIES = 3;
+
 /**
- * Restore installed dependencies from the image's prepared scaffold archive
- * when the restored site still depends on exactly the scaffold's packages,
- * instead of downloading every package again: the image keeps no package
- * store. Its lockfile and its package.json dependency fields must match the
- * scaffold's. The scaffold's own files beside the archive save decompressing
- * the archive twice; older images fall back to the copies inside it. Exits 0
- * when reused, 1 when the dependencies differ, and 2 when extraction failed or
- * ran out of time (any partial `node_modules` is removed); pnpm install
- * handles the rest.
+ * Whether the site's `node_modules` is still the one the image installed for
+ * the scaffold: pnpm keeps a copy of the lockfile it installed from.
  */
-export function preparedDependenciesCommand(
-	archive: string,
-	sitePath: string,
-	preparedLockfile?: string,
-): string {
-	const lockfile = shellQuote(`${sitePath}/pnpm-lock.yaml`);
-	const nodeModules = shellQuote(`${sitePath}/node_modules`);
-	const prepared = (name: string) =>
-		preparedLockfile
-			? `${preparedLockfile.slice(0, preparedLockfile.lastIndexOf("/"))}/${name}`
-			: undefined;
-	const fromArchive = (name: string) => `tar -xzOf ${shellQuote(archive)} ./${name} 2>/dev/null`;
-	const scaffoldFile = (name: string) => {
-		const beside = prepared(name);
-		return beside
-			? `{ if [ -f ${shellQuote(beside)} ]; then cat ${shellQuote(beside)}; else ${fromArchive(name)}; fi; }`
-			: fromArchive(name);
-	};
-	const sameLockfile = `${scaffoldFile("pnpm-lock.yaml")} | cmp -s - ${lockfile}`;
-	const sameDependencies =
-		`${scaffoldFile("package.json")} | node -e ${shellQuote(SAME_DEPENDENCIES_SCRIPT)} ` +
-		shellQuote(`${sitePath}/package.json`);
+function hasScaffoldDependencies(scaffoldPath: string, sitePath: string): string {
 	return (
-		`if ${sameLockfile} && ${sameDependencies}; then ` +
-		`timeout --signal=TERM --kill-after=5s 170s tar -xzf ${shellQuote(archive)} -C ${shellQuote(sitePath)} ./node_modules || ` +
-		`{ rm -rf ${nodeModules}; exit 2; }; else exit 1; fi`
+		`cmp -s ${shellQuote(`${scaffoldPath}/pnpm-lock.yaml`)} ${shellQuote(`${sitePath}/node_modules/.pnpm/lock.yaml`)} && ` +
+		`test -f ${shellQuote(`${sitePath}/${ASTRO_CLI}`)}`
 	);
+}
+
+/**
+ * Give the container its own copy of the Vite cache the image ships. Vite
+ * renames the cache directory when it adds a dependency to it, and overlayfs
+ * refuses to rename a directory that is still the image's (EXDEV).
+ */
+function ownViteCache(sitePath: string): string {
+	const cache = shellQuote(`${sitePath}/node_modules/.vite`);
+	const copy = shellQuote(`${sitePath}/node_modules/.vite.own`);
+	return `{ test ! -d ${cache} || { rm -rf ${copy} && cp -a ${cache} ${copy} && rm -rf ${cache} && mv ${copy} ${cache}; }; }`;
+}
+
+/**
+ * Lay the blank scaffold down beside the dependencies the image keeps in the
+ * site directory, replacing whatever an interrupted setup left there. Exits
+ * `SCAFFOLD_WITHOUT_DEPENDENCIES` when those dependencies are not the
+ * scaffold's, as in a container of an older image; pnpm installs them then.
+ */
+export function layDownScaffoldCommand(scaffoldPath: string, sitePath: string): string {
+	const site = shellQuote(sitePath);
+	return (
+		`test -f ${shellQuote(`${scaffoldPath}/package.json`)} && mkdir -p ${site} && ` +
+		`find ${site} -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} + && ` +
+		`cp -a ${shellQuote(`${scaffoldPath}/.`)} ${site} && ` +
+		`{ ${hasScaffoldDependencies(scaffoldPath, sitePath)} || ` +
+		`{ rm -rf ${shellQuote(`${sitePath}/node_modules`)}; exit ${SCAFFOLD_WITHOUT_DEPENDENCIES}; }; } && ` +
+		ownViteCache(sitePath)
+	);
+}
+
+/**
+ * Keep the image's installed dependencies for a restored site when it still
+ * depends on exactly the scaffold's packages, instead of downloading every
+ * package again: the image keeps no package store. Its lockfile and its
+ * package.json dependency fields must match the scaffold's. Exits 1 when they
+ * do not, with `node_modules` removed for pnpm to install afresh.
+ */
+export function preparedDependenciesCommand(scaffoldPath: string, sitePath: string): string {
+	const scaffold = (name: string) => shellQuote(`${scaffoldPath}/${name}`);
+	const site = (name: string) => shellQuote(`${sitePath}/${name}`);
+	return (
+		`if cmp -s ${scaffold("pnpm-lock.yaml")} ${site("pnpm-lock.yaml")} && ` +
+		`node -e ${shellQuote(SAME_DEPENDENCIES_SCRIPT)} ${site("package.json")} < ${scaffold("package.json")} && ` +
+		`${hasScaffoldDependencies(scaffoldPath, sitePath)}; then ${ownViteCache(sitePath)}; ` +
+		`else rm -rf ${site("node_modules")}; exit 1; fi`
+	);
+}
+
+/**
+ * Start the site's dev server, from the site directory. `pnpm dev` first
+ * checks the installed packages against package.json and installs what is
+ * missing, which takes seconds; a site whose package files are the scaffold's
+ * has nothing to check, so Astro starts directly.
+ */
+export function devServerCommand(scaffoldPath: string, env: Record<string, string> = {}): string {
+	const unchanged = (name: string) => `cmp -s ${shellQuote(`${scaffoldPath}/${name}`)} ${name}`;
+	const exports = Object.entries(env).map(([name, value]) => `export ${name}=${shellQuote(value)}`);
+	return [
+		...exports,
+		`if ${unchanged("package.json")} && ${unchanged("pnpm-lock.yaml")} && ` +
+			`cmp -s pnpm-lock.yaml node_modules/.pnpm/lock.yaml && test -f ${ASTRO_CLI}; then ` +
+			`exec node ${ASTRO_CLI} dev --host 0.0.0.0; fi`,
+		// pnpm refuses a node_modules linked from another store than the one it is given.
+		`if grep -q ${PREPARED_STORE} node_modules/.modules.yaml 2>/dev/null; then ` +
+			`mkdir -p ${PREPARED_STORE}; export PNPM_CONFIG_STORE_DIR=${PREPARED_STORE}; fi`,
+		"exec pnpm dev --host 0.0.0.0",
+	].join("\n");
 }

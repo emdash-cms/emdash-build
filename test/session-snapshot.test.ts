@@ -344,6 +344,38 @@ describe("incremental session snapshots", { timeout: 30_000 }, () => {
 		expect(sh(`git -C '${restored}' rev-list --count HEAD`).trim()).toBe("1");
 	});
 
+	it("keeps the dependencies a new container has in the site directory, and nothing else", () => {
+		checkpoint("first");
+		const restored = join(root, "restored");
+		write(join(restored, "node_modules/astro/package.json"), "installed");
+		write(join(restored, "src/pages/left-over.astro"), "left over");
+
+		run(snapshotCloneCommand(`file://${remote}`, restored));
+
+		expect(readFileSync(join(restored, "node_modules/astro/package.json"), "utf8")).toBe(
+			"installed",
+		);
+		expect(existsSync(join(restored, "src/pages/left-over.astro"))).toBe(false);
+		expect(readFileSync(join(restored, "src/pages/page-1.astro"), "utf8")).toBe("page 1");
+		expect(existsSync(`${restored}.restoring`)).toBe(false);
+	});
+
+	it("fails, leaving nothing that passes for a site, when the repository is empty", () => {
+		const empty = join(root, "empty.git");
+		const restored = join(root, "restored");
+		sh(`git init -q --bare '${empty}'`);
+		write(join(restored, "node_modules/astro/package.json"), "installed");
+
+		const { status } = spawnSync(
+			"bash",
+			["-c", snapshotCloneCommand(`file://${empty}`, restored)],
+			{ env: { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}` } },
+		);
+
+		expect(status).not.toBe(0);
+		expect(existsSync(join(restored, "package.json"))).toBe(false);
+	});
+
 	it("falls back to a full clone when the shallow one fails, not when it runs out of time", () => {
 		checkpoint("first");
 		const restored = join(root, "restored");
