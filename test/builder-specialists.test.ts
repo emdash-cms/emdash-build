@@ -87,6 +87,7 @@ async function fixture() {
 		clock: 0,
 		loseNotification: false,
 		revision: "site:1",
+		siteOpened: async () => true,
 		readRevision: async (_signal: AbortSignal): Promise<string | null> => options.revision,
 		rootCalls: [call("review_site_preview")],
 		answer: async (_request: ChildRequest): Promise<ChildReply> => JSON.stringify(blankFindings),
@@ -95,6 +96,7 @@ async function fixture() {
 		{ label: "home at 375px", mediaType: "image/png" as const, base64: png },
 	]);
 	const extension = createBuilderSpecialists({
+		siteOpened: () => options.siteOpened(),
 		readRevision: (signal) => options.readRevision(signal),
 		readPlanningContext: async () => "A member publication with editorial bylines.",
 		readPreview,
@@ -402,6 +404,31 @@ describe("Pi builder specialists", () => {
 		expect(f.requests[0]?.signal.aborted).toBe(true);
 		expect(await results(root)).toEqual([
 			expect.objectContaining({ error: true, text: expect.stringContaining("specialist_timeout") }),
+		]);
+	});
+
+	it("starts a specialist's time only once there is a site", async () => {
+		const f = await fixture();
+		f.options.siteOpened = async () => {
+			// Setup took longer than any specialist may.
+			f.options.clock = 61_000;
+			return true;
+		};
+		const { root } = await f.open();
+		const submission = await root.submit({ type: "input", content: "Review the site." }, ctx);
+		expect(await submission.wait(ctx)).toMatchObject({ status: "done" });
+		expect(await results(root)).toEqual([expect.objectContaining({ error: false })]);
+	});
+
+	it("starts no specialist without a site", async () => {
+		const f = await fixture();
+		f.options.siteOpened = async () => false;
+		const { root } = await f.open();
+		const submission = await root.submit({ type: "input", content: "Review the site." }, ctx);
+		expect(await submission.wait(ctx)).toMatchObject({ status: "done" });
+		expect(f.requests).toHaveLength(0);
+		expect(await results(root)).toEqual([
+			expect.objectContaining({ error: true, text: expect.stringContaining("no_site") }),
 		]);
 	});
 

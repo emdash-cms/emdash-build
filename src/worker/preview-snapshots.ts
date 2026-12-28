@@ -5,6 +5,7 @@ import {
 	isEditorDownResponse,
 	PREVIEW_CACHE_STATE_HEADER,
 	SANDBOX_STATE_HEADER,
+	isOwnerEdit,
 	isPreviewContentMutation,
 	isShareablePreviewResponse,
 	preventPreviewErrorCaching,
@@ -183,11 +184,28 @@ export class PreviewSnapshots {
 		);
 	}
 
-	private currentGeneration(): number {
+	private count(key: "generation" | "owner_edits"): number {
 		const row = this.host.sql
-			.exec<{ value: number }>("SELECT value FROM builder_preview_meta WHERE key = 'generation'")
+			.exec<{ value: number }>("SELECT value FROM builder_preview_meta WHERE key = ?", key)
 			.toArray()[0];
 		return row?.value ?? 0;
+	}
+
+	private increment(key: "generation" | "owner_edits"): void {
+		this.host.sql.exec(
+			`INSERT INTO builder_preview_meta (key, value) VALUES (?, 1)
+			 ON CONFLICT(key) DO UPDATE SET value = value + 1`,
+			key,
+		);
+	}
+
+	private currentGeneration(): number {
+		return this.count("generation");
+	}
+
+	/** How many changes the owner has made in Admin. The builder's own raise only the generation. */
+	getOwnerEdits(): number {
+		return this.count("owner_edits");
 	}
 
 	getPreviewGeneration(): number {
@@ -202,10 +220,7 @@ export class PreviewSnapshots {
 
 	/** Mark every stored snapshot as older than the latest content change. */
 	private invalidatePreviews(): void {
-		this.host.sql.exec(
-			`INSERT INTO builder_preview_meta (key, value) VALUES ('generation', 1)
-			 ON CONFLICT(key) DO UPDATE SET value = value + 1`,
-		);
+		this.increment("generation");
 	}
 
 	private readCachedPreview(path: string): CachedPreviewRow | undefined {
@@ -471,7 +486,10 @@ export class PreviewSnapshots {
 		const proxied = request.headers.get(PREVIEW_PROXY_HEADER) === "1";
 		if (proxied && isPreviewContentMutation(request)) {
 			const response = await this.host.forwardLive(request);
-			if (response.ok) this.invalidatePreviews();
+			if (response.ok) {
+				this.invalidatePreviews();
+				if (isOwnerEdit(request)) this.increment("owner_edits");
+			}
 			return preventPreviewErrorCaching(request, response);
 		}
 

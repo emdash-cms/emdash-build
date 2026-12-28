@@ -642,6 +642,10 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 		return this.previews.getPreviewGeneration();
 	}
 
+	getOwnerEdits(): number {
+		return this.previews.getOwnerEdits();
+	}
+
 	/** Mark every snapshot stale at a builder mutation; renders follow separately. */
 	async invalidatePreviewSnapshots(): Promise<number> {
 		return this.previews.invalidatePreviewSnapshots();

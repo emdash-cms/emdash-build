@@ -5,6 +5,16 @@ import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, passthroughImageService } from "astro/config";
 import emdash from "emdash/astro";
 
+// The admin's date pickers reach all of date-fns through these. Bundled, they are a
+// handful of modules; otherwise Vite loads over 800 files before the first page.
+// Listed one by one because Vite ignores a wildcard in a nested dependency.
+const adminDateLocales = (
+	"ar bn ca cs da de en-GB en-US es eu fa-IR fr he hi hr hu id " +
+	"it ja ka ko nb nl pl pt pt-BR ru sr-Latn sv th tr uk zh-CN zh-TW"
+)
+	.split(" ")
+	.map((locale) => `emdash > @emdash-cms/admin > react-day-picker/locale/${locale}`);
+
 export default defineConfig({
 	output: "server",
 	adapter: cloudflare(),
@@ -18,6 +28,16 @@ export default defineConfig({
 		responsiveStyles: true,
 	},
 	vite: {
+		// The Sandbox image ships the dependency cache these settings produce. Changing
+		// them, or a dependency, makes the first start build it again.
+		ssr: {
+			optimizeDeps: {
+				noDiscovery: true,
+				ignoreOutdatedRequests: true,
+				exclude: ["astro/app/manifest"],
+				include: ["emdash > zod", ...adminDateLocales],
+			},
+		},
 		plugins: [tailwindcss()],
 	},
 	integrations: [

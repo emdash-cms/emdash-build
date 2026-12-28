@@ -7,7 +7,7 @@ describe("setup interrupted by a restart", () => {
 	beforeEach(async () => {
 		await reset();
 	});
-	it("stops the dev servers an interrupted setup left before extracting the new site", async () => {
+	it("stops the dev servers an interrupted setup left before laying down the new site", async () => {
 		const agent = testEnv.BuilderAgent.getByName("33333333-3333-4333-8333-000000000005");
 		const steps = await runInDurableObject(agent, async (instance) => {
 			const steps: { step: string; cwd?: string }[] = [];
@@ -20,8 +20,8 @@ describe("setup interrupted by a restart", () => {
 			harness.sandboxOps = () => ({
 				exec: async (command: string, options?: { cwd?: string }) => {
 					steps.push({ step: command, cwd: options?.cwd });
-					// The new site's extraction fails, so setup ends there.
-					const success = !command.startsWith("rm -rf");
+					// Laying the new site down fails, so setup ends there.
+					const success = !command.includes("cp -a");
 					return { success, exitCode: success ? 0 : 1, stdout: "", stderr: "" };
 				},
 				stopProcesses: async (prefix: string) => void steps.push({ step: `stop ${prefix}*` }),
@@ -33,10 +33,10 @@ describe("setup interrupted by a restart", () => {
 		});
 		// This instance never started a dev server, so it must stop them by their ids' prefix.
 		const stop = steps.findIndex(({ step }) => step === "stop dev-*");
-		const extract = steps.findIndex(({ step }) => step.startsWith("rm -rf"));
+		const layDown = steps.findIndex(({ step }) => step.includes("cp -a"));
 		expect(stop).toBeGreaterThanOrEqual(0);
-		expect(stop).toBeLessThan(extract);
-		// Before extraction there may be no site directory to run the port check in.
+		expect(stop).toBeLessThan(layDown);
+		// Before that there may be no site directory to run the port check in.
 		expect(steps.find(({ step }) => step.includes("/dev/tcp/127.0.0.1/4321"))).toEqual({
 			step: expect.any(String),
 			cwd: undefined,

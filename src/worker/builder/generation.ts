@@ -27,6 +27,8 @@ export interface RunScope {
 	signal: AbortSignal;
 	/** Wait for the site to be restored and its CMS connected; throws when it was not. */
 	enter(signal: AbortSignal): Promise<void>;
+	/** Whether the site is in place, once that is known. Asking is no use of the site. */
+	opened(): Promise<boolean>;
 	revision(intent?: "write"): Promise<string | null>;
 	/** A change may have applied without a reply; the owner must review it first. */
 	interrupted(): boolean;

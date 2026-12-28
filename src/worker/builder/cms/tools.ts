@@ -27,7 +27,7 @@ interface ScriptOptions extends CmsToolContext {
 	abortSignal: AbortSignal;
 	unsplashAccessKey?: string;
 	imageSources: ImageSources;
-	apiToken?: string;
+	apiToken?: () => string | undefined;
 	cmsBaseUrl?: () => string | undefined;
 }
 

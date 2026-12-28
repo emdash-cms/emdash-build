@@ -848,8 +848,8 @@ interface ToolOptions {
 	unsplashAccessKey?: string;
 	/** Stock and random photos this turn may upload; only searched ones when absent. */
 	imageSources?: ImageSources;
-	/** Full-scope API token for the site's EmDash instance (Worker-side only) */
-	apiToken?: string;
+	/** Full-scope API token for the site's EmDash instance (Worker-side only). Read at call time: a first build's tools exist before setup has made it. */
+	apiToken?: () => string | undefined;
 	/** Public preview URL of the site (ends with `/`), used to reach the CMS API. Read at call time: a restore can move a quick-tunnel preview. */
 	cmsBaseUrl?: () => string | undefined;
 	/** Deliver screenshot image bytes to the model for visual QA. */
@@ -1275,7 +1275,7 @@ export function createMediaTools(options: {
 	unsplashAccessKey?: string;
 	/** Searches add to it; uploads take stock and random photos only from it. */
 	imageSources: ImageSources;
-	apiToken?: string;
+	apiToken?: () => string | undefined;
 	cmsBaseUrl?: () => string | undefined;
 }) {
 	const unsourcedImage = options.unsplashAccessKey
@@ -1360,7 +1360,7 @@ export function createMediaTools(options: {
 					.describe("All images to upload in this call"),
 			}),
 			execute: async ({ images }) => {
-				const token = options.apiToken;
+				const token = options.apiToken?.();
 				const base = options.cmsBaseUrl?.();
 				if (!token || !base) {
 					return {

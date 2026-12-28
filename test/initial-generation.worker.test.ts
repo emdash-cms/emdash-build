@@ -13,7 +13,7 @@ import {
 	findPendingQuestionnaire,
 } from "../src/shared/questionnaire.js";
 import { encodeBuilderChatRequest } from "../src/shared/builder-chat.js";
-import { NOT_RESTORED } from "../src/worker/sandbox-ops.js";
+import { NOT_RESTORED, NOT_SET_UP } from "../src/worker/sandbox-ops.js";
 import { SNAPSHOT_PATH } from "../src/worker/session-snapshot.js";
 import { sendTurn, settled } from "./builder-turn.js";
 
@@ -265,6 +265,295 @@ describe("Pi builder on workerd", () => {
 			expect(JSON.stringify(bodies[6]?.input)).not.toContain("input_image");
 			expect(JSON.stringify(bodies[7]?.input)).toContain("menu-file-tail");
 		});
+	});
+
+	describe("while a new project is still being set up", () => {
+		const page = {
+			name: "write_file",
+			args: { path: "src/pages/index.astro", content: "<h1>Bonnie Bakes</h1>" },
+		};
+
+		/** Setup has read what the model needs, and goes on until `finish`. */
+		function settingUp(agent: BuilderAgent) {
+			readyWorkspace(agent);
+			let finish!: (result: { ready: boolean; error?: string }) => void;
+			const setup = new Promise<{ ready: boolean; error?: string }>(
+				(resolve) => (finish = resolve),
+			);
+			const writeFile = vi.fn(async () => ({ success: true }));
+			const sandbox = agent["sandboxOps"]();
+			Object.assign(agent, {
+				sandboxOps: () => ({ ...sandbox, writeFile, stopProcesses: async () => {} }),
+				provisionSite: async (_hostname: string, signal?: AbortSignal) => {
+					agent["onScaffoldReady"]?.(true);
+					const stopped = new Promise<{ ready: boolean; stopped: true }>((resolve) =>
+						signal?.addEventListener("abort", () => resolve({ ready: false, stopped: true })),
+					);
+					const result = await Promise.race([setup, stopped]);
+					if (result.ready) agent.setState({ ...agent.state, siteReady: true });
+					return result;
+				},
+			});
+			return { finish, writeFile };
+		}
+
+		it("starts the model at once and holds its first site call until the site is ready", async () => {
+			const bodies = gateway(
+				"I will start.",
+				page,
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				// The build's own request, not only the interview's.
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				expect(bodies[1]?.tools.map((tool) => tool.name)).toContain("write_file");
+				await vi.waitFor(() => expect(agent.state.initialGeneration?.status).toBe("building"));
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				expect(writeFile).not.toHaveBeenCalled();
+				expect(bodies).toHaveLength(2);
+
+				finish({ ready: true });
+				await settled(agent);
+
+				expect(writeFile).toHaveBeenCalled();
+				expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+				expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+			});
+		});
+
+		it("notes that a tool used the unsaved site, and that a finished one is never set up again", async () => {
+			gateway(
+				"I will start.",
+				page,
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				const marker = () => agent["readSecret"]("unsavedSetup");
+				const markers: (string | undefined)[] = [];
+				writeFile.mockImplementation(async () => {
+					markers.push(marker());
+					return { success: true };
+				});
+				agent["writeSecret"]("unsavedSetup", "untouched");
+				finish({ ready: true });
+				await sendTurn(agent, guest, brief);
+				await settled(agent);
+
+				expect(markers).toContain("used");
+				expect(markers).not.toContain("untouched");
+				// No save has landed: this alone keeps a blank site from replacing the finished one.
+				expect(agent.state.initialGeneration?.status).toBe("ready");
+				expect(marker()).toBeUndefined();
+			});
+		});
+
+		it.each([
+			["agent-1", { role: "assistant" }],
+			["owner-1", { role: "system", id: "site-reset-owner-1" }],
+		])(
+			"ends a finished build that had lost a site used by %s with the right message",
+			async (loss, last) => {
+				gateway(
+					"I will start.",
+					page,
+					{ name: "validate_site", args: {} },
+					"The visual check is complete.",
+					"Built the bakery.",
+				);
+				const stub = testEnv.BuilderAgent.getByName(project);
+				await stub.initializeOwnership(guest);
+				await runInDurableObject(stub, async (agent) => {
+					const { finish, writeFile } = settingUp(agent);
+					writeFile.mockImplementation(async () => {
+						agent["writeSecret"]("siteReset", loss);
+						return { success: true };
+					});
+					finish({ ready: true });
+					await sendTurn(agent, guest, brief);
+					await settled(agent);
+
+					expect(agent.state.initialGeneration?.status).toBe("ready");
+					// The agent did its own lost work again; only the owner can do theirs.
+					expect(agent.messages.at(-1)).toMatchObject(last);
+					expect(agent["readSecret"]("siteReset")).toBeUndefined();
+				});
+			},
+		);
+
+		it("uploads media with a token that did not exist when the model started", async () => {
+			const photo = "https://bakery.example/loaf.jpg";
+			const bodies = gateway(
+				"I will start.",
+				{ name: "upload_media", args: { images: [{ url: photo, filename: "loaf.jpg" }] } },
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const provider = vi.mocked(globalThis.fetch).getMockImplementation()!;
+			const uploads: (string | null)[] = [];
+			vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+				const request = new Request(input, init);
+				if (request.url === photo)
+					return new Response(new Uint8Array([1]), { headers: { "Content-Type": "image/jpeg" } });
+				if (request.url === "https://site.example/_emdash/api/media") {
+					uploads.push(request.headers.get("Authorization"));
+					return Response.json({ item: { id: "media-1" } });
+				}
+				return provider(input, init);
+			});
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				expect(agent["getApiToken"]()).toBeUndefined();
+
+				agent["persistApiToken"]("late-token");
+				agent.setState({ ...agent.state, previewUrl: "https://site.example/" });
+				finish({ ready: true });
+				await settled(agent);
+
+				expect(uploads).toEqual(["Bearer late-token"]);
+			});
+		});
+
+		it("keeps a schema proposal asked for before the site was up", async () => {
+			const bodies = gateway(
+				"I will start.",
+				{ name: "plan_site_schema", args: { focus: "Plan the pastry catalogue" } },
+				JSON.stringify({ collections: [], entries: [], notes: ["Show seasonal pastries"] }),
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				let boot: string | undefined;
+				vi.spyOn(agent["env"].Sandbox, "getByName").mockReturnValue({
+					getPreviewGeneration: async () => 0,
+					getAuthoringRevision: async () => JSON.stringify([0, boot]),
+				} as unknown as ReturnType<(typeof agent)["env"]["Sandbox"]["getByName"]>);
+				const { finish } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				await new Promise((resolve) => setTimeout(resolve, 50));
+
+				boot = "boot-1";
+				finish({ ready: true });
+				await settled(agent);
+
+				expect(JSON.stringify(bodies[3]?.input)).toContain("Show seasonal pastries");
+			});
+		});
+
+		it("fails the build when setup does, having changed nothing", async () => {
+			const bodies = gateway("I will start.", page);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+
+				finish({ ready: false, error: "CMS setup did not return an API token." });
+				await settled(agent);
+
+				expect(bodies).toHaveLength(2);
+				expect(writeFile).not.toHaveBeenCalled();
+				expect(agent.state.initialGeneration?.status).toBe("failed");
+				expect(agent.state.interruptedChange).toBeUndefined();
+				expect((await agent.getClientRecoveryState()).error).toMatch(/try again/i);
+				// Not that a site which never existed could not be restored.
+				expect(JSON.stringify(agent.messages)).toContain(NOT_SET_UP);
+			});
+		});
+
+		it("does not start the build's model when setup failed during the interview", async () => {
+			const bodies = gateway("I will start.");
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish } = settingUp(agent);
+				finish({ ready: false, error: "CMS setup did not return an API token." });
+				await sendTurn(agent, guest, brief);
+				await settled(agent);
+
+				expect(bodies).toHaveLength(1);
+				expect(agent.state.initialGeneration?.status).toBe("failed");
+			});
+		});
+
+		it("stops both the model and the setup, and builds on a retry", async () => {
+			const bodies = gateway(
+				"I will start.",
+				page,
+				page,
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				await agent.stopGeneration("opening");
+				expect(agent.state.initialGeneration?.status).toBe("stopped");
+				expect(writeFile).not.toHaveBeenCalled();
+
+				finish({ ready: true });
+				await sendTurn(agent, guest, { ...brief, id: "retry" });
+				await settled(agent);
+				expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+			});
+		});
+
+		it("sets the site up again after a restart and carries the same build on", async () => {
+			const bodies = gateway(
+				"I will start.",
+				page,
+				page,
+				{ name: "validate_site", args: {} },
+				"The visual check is complete.",
+				"Built the bakery.",
+			);
+			const stub = testEnv.BuilderAgent.getByName(project);
+			await stub.initializeOwnership(guest);
+			await runInDurableObject(stub, async (agent) => {
+				const { writeFile } = settingUp(agent);
+				await sendTurn(agent, guest, brief);
+				await vi.waitFor(() => expect(bodies).toHaveLength(2));
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				expect(writeFile).not.toHaveBeenCalled();
+			});
+			await abortAllDurableObjects();
+			await runInDurableObject(testEnv.BuilderAgent.getByName(project), async (agent) => {
+				const { finish, writeFile } = settingUp(agent);
+				finish({ ready: true });
+				await agent.lifecycle.start();
+				await settled(agent);
+
+				// The write that was waiting sent nothing, so nobody has to review it.
+				expect(agent.state.interruptedChange).toBeUndefined();
+				expect(writeFile).toHaveBeenCalled();
+				expect((await agent.getClientRecoveryState()).error).toBeUndefined();
+				expect(agent.state.initialGeneration).toMatchObject({ status: "ready", id: "opening" });
+			});
+		}, 12000);
 	});
 
 	it("stops after two unavailable final screenshots even if an exploratory capture succeeded", async () => {

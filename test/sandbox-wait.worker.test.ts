@@ -1320,8 +1320,10 @@ describe("container commands the builder runs to start a site", () => {
 			harness.sandboxOps = () => ({
 				exec: async (command: string, options?: { timeout?: number }) => {
 					commands.push({ command, timeout: options?.timeout });
-					return { success: false, exitCode: 1, stdout: "", stderr: "" };
+					const success = command.includes("/dev/tcp/");
+					return { success, exitCode: success ? 0 : 1, stdout: "", stderr: "" };
 				},
+				stopProcesses: async () => {},
 				writeFile: async () => ({ success: true }),
 				startProcess: async () => {},
 				stopProcess: async () => {},
@@ -1330,13 +1332,13 @@ describe("container commands the builder runs to start a site", () => {
 			});
 			harness.waitForDevServerPort = async () => {};
 
-			// The image's template check fails, so provisioning stops there.
+			// Laying the blank site down fails, so provisioning stops there.
 			await expect(harness.provisionSite("localhost")).resolves.toMatchObject({ ready: false });
 			await harness.startDevServer("http://4321-site-tok.localhost:5173/", true);
 
 			expect(commands.map(({ command }) => command)).toEqual([
-				expect.stringContaining("test -f"),
-				expect.stringContaining("modules.yaml"),
+				expect.stringContaining("/dev/tcp/"),
+				expect.stringContaining("cp -a"),
 			]);
 			for (const { command, timeout } of commands) expect(timeout, command).toBeGreaterThan(0);
 		});
