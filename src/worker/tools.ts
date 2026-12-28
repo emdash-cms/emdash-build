@@ -368,7 +368,9 @@ export const MODEL_COMMAND_TIMEOUT_MS = 12_000;
  * whole tree again and downloads what is new, about 10 s for a small package.
  */
 export const PACKAGE_COMMAND_TIMEOUT_MS = 60_000;
-const PACKAGE_COMMAND = /\bpnpm\s+(?:-\S+\s+)*(?:add|install|i|remove|rm|uninstall|update|up)\b/;
+/** pnpm or npx with one of these verbs, after any options or a tool's name (`pnpm astro add`). */
+const PACKAGE_COMMAND =
+	/\b(?:pnpm|npx)\s(?:(?:[^;&|\n]|\\\n)*\s)?(?:add|install|i|ci|remove|rm|uninstall|un|update|upgrade|up|dedupe|rebuild|approve-builds)(?![\w:.-])/;
 
 export function modelCommandTimeout(command: string): number {
 	return PACKAGE_COMMAND.test(command) ? PACKAGE_COMMAND_TIMEOUT_MS : MODEL_COMMAND_TIMEOUT_MS;

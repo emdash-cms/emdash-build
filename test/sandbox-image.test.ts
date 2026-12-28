@@ -40,14 +40,14 @@ describe("sandbox image", () => {
 		expect(dockerfile).not.toMatch(/^EXPOSE /m);
 	});
 
-	it("ships the pnpm store that commands add packages from", () => {
+	it("installs from the store path that commands use, outside any build cache", () => {
 		// pnpm refuses to add to a node_modules linked from another store than its own.
 		expect(/^ENV PNPM_CONFIG_STORE_DIR=(\S+)$/m.exec(dockerfile)?.[1]).toBe(
 			BASE_ENV.PNPM_CONFIG_STORE_DIR,
 		);
 		expect(dockerfile).not.toContain("--store-dir");
-		// A cache mount leaves the store out of the image, so each add would download every package.
-		expect(dockerfile).not.toContain("--mount=type=cache");
+		// A store in a cache mount is not in the image, so each add would download every package.
+		expect(dockerfile).not.toMatch(/--mount=type=cache\S*pnpm/);
 	});
 
 	it("pins the sandbox user to the uid that exec and Files run as", () => {

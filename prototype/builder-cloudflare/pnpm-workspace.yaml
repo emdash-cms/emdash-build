@@ -3,6 +3,9 @@ allowBuilds:
   esbuild: true
   workerd: true
   sharp: false
+# Other packages install without running their build scripts, with a warning
+# rather than an error.
+strictDepBuilds: false
 
 minimumReleaseAge: 1440
 minimumReleaseAgeExclude:

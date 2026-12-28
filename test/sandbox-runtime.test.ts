@@ -593,6 +593,8 @@ describe("commands", { timeout: 30_000 }, () => {
 			"-c",
 		]);
 		expect(BASE_ENV.NODE_EXTRA_CA_CERTS).toBe("/etc/ssl/certs/emdash-ca-bundle.pem");
+		// A package with a blocked build script must not fail every later install.
+		expect(BASE_ENV.PNPM_CONFIG_STRICT_DEP_BUILDS).toBe("false");
 	});
 
 	it("wraps a timed command in GNU timeout, keeping its exit status", async () => {

@@ -2210,11 +2210,28 @@ describe("protected site files", () => {
 			modelCommand("pnpm add nanoid"),
 			expect.objectContaining({ timeout: PACKAGE_COMMAND_TIMEOUT_MS }),
 		);
-		for (const command of ["pnpm add -D three", "cd . && pnpm -s install", "pnpm remove three"]) {
-			expect(modelCommandTimeout(command)).toBe(PACKAGE_COMMAND_TIMEOUT_MS);
+		for (const command of [
+			"pnpm add -D three",
+			"cd . && pnpm -s install",
+			"pnpm --dir /home/user/site add three",
+			"pnpm approve-builds --all",
+			"pnpm astro add mdx --yes",
+			"npx astro add mdx",
+			"(pnpm install)",
+			'bash -c "pnpm install"',
+			"pnpm install>/tmp/install.log",
+			"pnpm \\\n  add three",
+		]) {
+			expect(modelCommandTimeout(command), command).toBe(PACKAGE_COMMAND_TIMEOUT_MS);
 		}
-		for (const command of ["pnpm validate", "pnpm exec emdash types", "cat pnpm-lock.yaml"]) {
-			expect(modelCommandTimeout(command)).toBe(MODEL_COMMAND_TIMEOUT_MS);
+		for (const command of [
+			"pnpm validate",
+			"pnpm exec emdash types",
+			"pnpm update:check",
+			"pnpm typecheck; git add .",
+			"cat pnpm-lock.yaml",
+		]) {
+			expect(modelCommandTimeout(command), command).toBe(MODEL_COMMAND_TIMEOUT_MS);
 		}
 	});
 

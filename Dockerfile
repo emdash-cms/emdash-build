@@ -77,12 +77,12 @@ ENV PNPM_CONFIG_STORE_DIR=/home/user/.local/share/pnpm/store
 # there. The store ships with them: without it, `pnpm add` downloads every
 # package again, far past the exec tool's deadline. It costs almost no space,
 # as its files are hard links to those in node_modules while one layer makes
-# both. That layer is rebuilt only when the dependencies change.
+# both. An edit to the scaffold's source does not rebuild that layer.
 COPY --chown=user:user prototype/builder-cloudflare/package.json prototype/builder-cloudflare/pnpm-lock.yaml prototype/builder-cloudflare/pnpm-workspace.yaml /home/user/.prepared/dependencies/
 RUN set -eu; \
 	site=/home/user/site; \
 	cp -a /home/user/.prepared/dependencies "$site"; \
-	pnpm --dir "$site" install --frozen-lockfile --ignore-scripts --reporter=append-only; \
+	pnpm --dir "$site" install --frozen-lockfile --ignore-scripts --package-import-method=hardlink --reporter=append-only; \
 	find "$site" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +; \
 	rm -rf /home/user/.prepared/dependencies
 
@@ -97,6 +97,7 @@ RUN set -eu; \
 	site=/home/user/site; \
 	cp -a /home/user/.prepared/builder-cloudflare/. "$site"; \
 	node /tmp/warm-scaffold.mjs "$site" /home/user/.prepared/cms-tools.json; \
+	{ [ -d "$PNPM_CONFIG_STORE_DIR" ] && [ -n "$(find "$site/node_modules/.pnpm" -type f -links +1 -print -quit)" ]; } || { echo "The pnpm store is missing or not linked to node_modules." >&2; exit 1; }; \
 	find "$site" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +; \
 	rm -rf /tmp/warm-scaffold.mjs "$site/node_modules/.astro" "$site/node_modules/.mf" /home/user/.config/.wrangler
 
