@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { App } from "../src/client/App.js";
 import { placeBox } from "../src/client/page-picks/CommentBox.js";
 import {
+	MAX_PICKS,
 	picksEvent,
 	type PagePicks,
 	type PageThing,
@@ -338,6 +339,25 @@ describe("commenting on the page", () => {
 });
 
 describe("sending", () => {
+	it("leaves out a comment that was erased, and one taken off while its box is open", async () => {
+		const user = await startPointing();
+		await say(user, price, "Make it £4");
+		await say(user, headline, "Shorter");
+		press(price);
+		await user.clear(comment()!);
+		await user.type(box(), "Thanks!{Enter}");
+		expect(sent()).toEqual([["Headline: Shorter\n\nThanks!", [undefined, "Shorter"]]]);
+		await play(() => builder.finish());
+
+		await say(user, price, "Make it £4");
+		await user.click(screen.getByRole("button", { name: /^Change your comment/ }));
+		// Its box is hidden on another page.
+		pageLoads("/about");
+		await user.click(screen.getByRole("button", { name: "Remove Cardamom bun, price" }));
+		await user.type(box(), "Add a map{Enter}");
+		expect(sent()[1]).toEqual(["Add a map", undefined]);
+	});
+
 	it("sends every comment with one Enter, and shows them in the chat", async () => {
 		const user = await startPointing();
 		await say(user, price, "Make it £4");
@@ -402,6 +422,62 @@ describe("sending", () => {
 		await act(async () => {});
 		expect(box().value).toBe("Thanks!");
 		expect(attached()).toEqual([["Cardamom bun, price", "Make it £4"]]);
+	});
+
+	it("gives back every refused message's comments, beside the ones made since", async () => {
+		const user = await startPointing();
+		await user.type(box(), "Warmer colours{Enter}");
+		await say(user, price, "Make it £4");
+		await user.keyboard("{Enter}");
+		await say(user, headline, "Shorter");
+		await user.keyboard("{Enter}");
+		await say(user, price, "And bigger");
+		builder.refuse = "Wait for the current site activity to finish.";
+		await play(() => builder.finish());
+		await act(async () => {});
+		expect(sent()).toHaveLength(3);
+		expect(attached()).toEqual([
+			["Headline", "Shorter"],
+			["Cardamom bun, price", "Make it £4\nAnd bigger"],
+		]);
+		expect(box().value).toBe("");
+	});
+
+	it.each(["", "Bigger"])(
+		"gives a refused comment back to the box that is open on its thing, before “%s”",
+		async (words) => {
+			const user = await startPointing();
+			await user.type(box(), "Warmer colours{Enter}");
+			await say(user, price, "Make it £4");
+			await user.keyboard("{Enter}");
+			press(price);
+			fireEvent.change(comment()!, { target: { value: words } });
+			builder.refuse = "Wait for the current site activity to finish.";
+			await play(() => builder.finish());
+			await act(async () => {});
+			press(headline);
+			expect(attached()).toEqual([
+				["Cardamom bun, price", ["Make it £4", words].filter(Boolean).join("\n")],
+			]);
+		},
+	);
+
+	it("keeps refused comments as words when there is no room for them", async () => {
+		const user = await startPointing();
+		await user.type(box(), "Warmer colours{Enter}");
+		await say(user, headline, "Shorter");
+		await user.keyboard("{Enter}");
+		// The last of them is still being written.
+		for (let n = 1; n <= MAX_PICKS; n++) {
+			press(thing(`Row ${n}`));
+			fireEvent.change(comment()!, { target: { value: "Bigger" } });
+		}
+		builder.refuse = "Wait for the current site activity to finish.";
+		await play(() => builder.finish());
+		await act(async () => {});
+		expect(attached()).toHaveLength(MAX_PICKS - 1);
+		expect(comment()!.value).toBe("Bigger");
+		expect(box().value).toBe("Headline: Shorter");
 	});
 });
 

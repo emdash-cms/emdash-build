@@ -42,6 +42,20 @@ function attached(picks: PagePicks | undefined, { pick, text, width }: OpenComme
 	};
 }
 
+/** What a refused message was about, beside what was picked since. Undefined when that is too much for one message. */
+function together(refused: PagePicks, now?: PagePicks): PagePicks | undefined {
+	const things = [...(now?.things ?? [])];
+	const missing = refused.things.filter((pick) => {
+		const index = things.findIndex((other) => isSameThing(other, pick));
+		if (index < 0) return true;
+		const comment = [pick.comment, things[index]!.comment].filter(Boolean).join("\n");
+		things[index] = { ...things[index]!, comment: comment || undefined };
+		return false;
+	});
+	if (missing.length + things.length > MAX_PICKS) return;
+	return { width: now?.width ?? refused.width, things: [...missing, ...things] };
+}
+
 function readKept(key: string): PagePicks | undefined {
 	try {
 		return readPicks({ picks: JSON.parse(sessionStorage.getItem(key) ?? "null") });
@@ -57,6 +71,9 @@ export function usePagePicks(projectId: string) {
 	const [picks, setPicks] = useState(() => readKept(storageKey));
 	const [open, setOpen] = useState<OpenComment>();
 	const asks = useRef(0);
+	/** How things are now, for an answer that comes after more was picked. */
+	const latest = useRef({ picks, open });
+	latest.current = { picks, open };
 	/** Goes up with each comment attached, to bring the owner to the message box. */
 	const [attachments, setAttachments] = useState(0);
 
@@ -67,8 +84,10 @@ export function usePagePicks(projectId: string) {
 		} catch {}
 	}, [storageKey, picks]);
 
-	// Words in an open box are never dropped because the owner moved on.
-	const all = open?.text.trim() ? attached(picks, open) : picks;
+	const isAttached = (pick: PagePick) =>
+		picks?.things.some((other) => isSameThing(other, pick)) ?? false;
+	// What an open box says counts though the owner moved on, and so does a comment they erased.
+	const all = open && (open.text.trim() || isAttached(open.pick)) ? attached(picks, open) : picks;
 
 	return {
 		on,
@@ -77,7 +96,21 @@ export function usePagePicks(projectId: string) {
 		attachments,
 		/** Everything the next message carries, with what is still in the open box. */
 		all,
-		setPicks,
+		/** Takes back what a refused message was about; false when there is no room for it. */
+		takeBack: (refused: PagePicks): boolean => {
+			const now = latest.current;
+			const next = together(refused, now.picks);
+			// The next message also carries what is still being written.
+			if (!next || (now.open && attached(next, now.open).things.length > MAX_PICKS)) return false;
+			latest.current = { ...now, picks: next };
+			setPicks(next);
+			// An open box has the last word on its thing, so what comes back goes there too.
+			setOpen((box) => {
+				const back = box && refused.things.find((pick) => isSameThing(pick, box.pick))?.comment;
+				return back ? { ...box, text: [back, box.text].filter(Boolean).join("\n") } : box;
+			});
+			return true;
+		},
 		turnOn: () => setOn(true),
 		turnOff: () => {
 			setPicks(all);
@@ -119,6 +152,7 @@ export function usePagePicks(projectId: string) {
 		remove: (pick: PagePick) => {
 			const things = picks?.things.filter((other) => other !== pick) ?? [];
 			setPicks(picks && things.length ? { ...picks, things } : undefined);
+			if (open && isSameThing(open.pick, pick)) setOpen(undefined);
 		},
 		/** They are on their way in a message. */
 		clear: () => {

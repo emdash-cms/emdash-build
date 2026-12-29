@@ -319,10 +319,14 @@ export function ChatPanel({
 				pending.onNotReceived?.();
 				const { metadata } = pending.payload;
 				if (!metadata || "picks" in metadata) {
-					const words = withoutComments(pending.payload.text, metadata?.picks);
+					const { text } = pending.payload;
+					// Without room for its comments, they stay in the words.
+					const words =
+						metadata && selection?.takeBack(metadata.picks)
+							? withoutComments(text, metadata.picks)
+							: text;
 					setInput((draft) => [words, draft].filter(Boolean).join("\n"));
 					setPhotos((draft) => [...(pending.payload.files ?? []), ...draft]);
-					if (metadata) selection?.setPicks(metadata.picks);
 					inputRef.current?.focus();
 				}
 				toasts.add({
