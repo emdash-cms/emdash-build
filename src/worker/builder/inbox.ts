@@ -65,7 +65,7 @@ export class BuilderInbox {
 			);
 		}
 		if (
-			request.message.metadata &&
+			(request.message.metadata as { questionnaire?: unknown } | undefined)?.questionnaire &&
 			(!question ||
 				this.db.exec("SELECT id FROM builder_inputs WHERE question=?", question).toArray().length)
 		) {
