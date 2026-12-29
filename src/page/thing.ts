@@ -1,4 +1,4 @@
-import type { PageThing } from "../shared/page-notes.js";
+import type { PageThing } from "../shared/page-picks.js";
 import { type Named, boxOfNamed } from "./describe.js";
 import { markOf } from "./parts.js";
 

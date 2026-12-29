@@ -1,4 +1,4 @@
-import type { PageThing } from "../shared/page-notes.js";
+import type { PageThing } from "../shared/page-picks.js";
 import { type Named, everyThing } from "./describe.js";
 import { lookOver } from "./look-over.js";
 import { toThing } from "./thing.js";

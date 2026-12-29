@@ -79,11 +79,6 @@ const TOOL_LABELS: Record<string, ToolLabels> = {
 		complete: "Validated site",
 		error: "Site validation failed",
 	},
-	answer_note: {
-		active: "Answering note",
-		complete: "Answered note",
-		error: "Failed to answer note",
-	},
 	// EmDash MCP tools
 	schema_list_collections: {
 		active: "Listing collections",
@@ -359,8 +354,6 @@ function toolDetail(toolName: string, input: Record<string, unknown>): string | 
 			const id = typeof input.id === "string" ? input.id : null;
 			return [collection, id].filter(Boolean).join("/") || null;
 		}
-		case "answer_note":
-			return typeof input.note === "number" ? String(input.note) : null;
 		case "taxonomy_create_term": {
 			const taxonomy = typeof input.taxonomy === "string" ? input.taxonomy : null;
 			const label = typeof input.label === "string" ? input.label : null;
@@ -433,7 +426,6 @@ export type StepKind =
 	| "refresh";
 
 const STEP_KINDS: Record<string, StepKind> = {
-	answer_note: "check",
 	view_preview: "screenshot",
 	review_site_preview: "screenshot",
 	validate_site: "check",
@@ -532,7 +524,6 @@ const STEP_LABELS: Record<string, (input?: Record<string, unknown>) => string> =
 	validate_site: () => "Validate site",
 	restart_dev_server: () => "Restart preview",
 	refresh_types: () => "Refresh content types",
-	answer_note: (input) => toolSummary("answer_note", "complete", input ?? {}),
 };
 
 export function toolStep(part: {

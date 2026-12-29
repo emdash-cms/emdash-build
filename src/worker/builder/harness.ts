@@ -200,7 +200,6 @@ export class BuilderHarness {
 			JSON.stringify({
 				site: scope.convergence.snapshot(),
 				repairs: scope.repairs,
-				reminded: scope.reminded,
 				previewChecks: scope.previewChecks,
 			}),
 			scope.id,
@@ -286,12 +285,10 @@ export class BuilderHarness {
 				const saved: {
 					site: SavedBuildProgress;
 					repairs: number;
-					reminded?: Runtime["reminded"];
 					previewChecks?: Runtime["previewChecks"];
 				} = JSON.parse(previous.progress);
 				scope.convergence.restore(saved.site);
 				scope.repairs = saved.repairs;
-				scope.reminded = saved.reminded;
 				scope.previewChecks = saved.previewChecks;
 			}
 		} else

@@ -10,15 +10,14 @@ import { formatDeferredRepairs, type BuildConvergence } from "../build-convergen
 import type { BuildStepLike } from "../readiness.js";
 import type { TurnMetrics } from "../turn-metrics.js";
 import type { SiteActions } from "./actions.js";
+import type { ChangeLog } from "./changes.js";
 import { addPreview, builderContext, nextCheck, usageForMetrics } from "./context.js";
 import type { Phase } from "./inbox.js";
-import type { NoteTurn } from "./notes.js";
 
 const MAX_COMPLETION_RETRIES = 3;
 const MAX_FINAL_PREVIEW_ATTEMPTS = 2;
-const MAX_NOTE_REMINDERS = 3;
-const CLOSE_NOTES =
-	"Every note is answered on its pin. Close with one short plain sentence to the owner: what you still need from them, or which of these changes looks wrong in the screenshot; else just that their notes are done. Do not list the changes, mention the checks or bring up anything else.";
+const CLOSE_FOLLOW_UP =
+	"Close with a short plain reply to the owner: one or two sentences on what changed on their site, in their own words, or what you still need from them. Use a list only for several separate changes. Say only what did change, and name anything they asked for that is not done or looks wrong in the screenshot. No file names, and nothing about the checks or a deployment.";
 
 export interface RunScope {
 	id: string;
@@ -28,8 +27,8 @@ export interface RunScope {
 	tools: ToolSet;
 	metrics: TurnMetrics;
 	convergence: BuildConvergence;
-	/** The notes this message carries, when it was sent from the page. */
-	notes?: NoteTurn;
+	/** What a follow-up message changes and replaces, for the next ones. */
+	changes?: ChangeLog;
 	signal: AbortSignal;
 	/** Wait for the site to be restored and its CMS connected; throws when it was not. */
 	enter(signal: AbortSignal): Promise<void>;
@@ -62,8 +61,6 @@ export type Runtime = RunScope & {
 	previewUnavailable?: boolean;
 	previewChecks?: { revision: number; attempts: number };
 	repairs: number;
-	/** Reminders sent since a note was last answered. */
-	reminded?: { open: number; times: number };
 	requestedCheck?: boolean;
 };
 
@@ -72,17 +69,6 @@ interface GenerationHost {
 	actions: SiteActions;
 	checkpoint(scope: Runtime): void;
 	certify(scope: Runtime, stamp: string): void;
-}
-
-/** Notes the model must still answer; none once it has left them open through every reminder. */
-function owedNotes({ notes, reminded }: Runtime): number[] {
-	const open = notes?.open() ?? [];
-	return reminded?.open === open.length && reminded.times >= MAX_NOTE_REMINDERS ? [] : open;
-}
-
-function noteReminder(owed: number[]): string {
-	const numbers = new Intl.ListFormat("en").format(owed.map(String));
-	return `${owed.length > 1 ? `Notes ${numbers} have` : `Note ${numbers} has`} no answer yet. Do ${owed.length > 1 ? "each one" : "it"} and call answer_note for it.`;
 }
 
 async function attachCurrentPreview(scope: Runtime, messages: Message[]) {
@@ -163,14 +149,11 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 				scope.previewChecks?.revision === revision ? scope.previewChecks.attempts : 0;
 			scope.previewUnavailable = needsFinalPreview && previewAttempts >= MAX_FINAL_PREVIEW_ATTEMPTS;
 			scope.closing =
-				!owedNotes(scope).length &&
-				(scope.previewUnavailable ||
-					(!check && preview !== undefined && scope.reviewed === preview));
+				scope.previewUnavailable || (!check && preview !== undefined && scope.reviewed === preview);
 			const deferred = formatDeferredRepairs(convergence);
 			if (deferred) messages.push({ role: "user", content: deferred, timestamp: Date.now() });
 			scope.force =
 				!scope.closing &&
-				!scope.previewUnavailable &&
 				check &&
 				(check.key || convergence.hasCurrentValidation() || scope.requestedCheck) &&
 				Object.hasOwn(scope.tools, check.name)
@@ -187,8 +170,8 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 					role: "user",
 					content: scope.previewUnavailable
 						? "The final screenshot is unavailable. Summarize the changes and tell the user that visual verification could not be completed."
-						: scope.notes
-							? CLOSE_NOTES
+						: scope.phase === "follow-up"
+							? CLOSE_FOLLOW_UP
 							: "Review the validated screenshot and summarize the changes and any remaining limitations. Do not claim a deployment.",
 					timestamp: Date.now(),
 				});
@@ -267,13 +250,6 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 			if (api.conversationId !== ROOT_CONVERSATION_ID) return;
 			const scope = await host.scope();
 			if (scope.phase === "interview" || host.actions.pending() || scope.interrupted()) return;
-			const owed = owedNotes(scope);
-			if (owed.length) {
-				const times = scope.reminded?.open === owed.length ? scope.reminded.times : 0;
-				scope.reminded = { open: owed.length, times: times + 1 };
-				host.checkpoint(scope);
-				return { kind: "continue", continue: noteReminder(owed) };
-			}
 			if (scope.previewUnavailable) return;
 			const { convergence } = scope;
 			if (
@@ -303,7 +279,10 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 				scope.reviewed = stamp;
 				return {
 					kind: "continue",
-					continue: scope.notes ? CLOSE_NOTES : "Summarize the reviewed site for the user.",
+					continue:
+						scope.phase === "follow-up"
+							? CLOSE_FOLLOW_UP
+							: "Summarize the reviewed site for the user.",
 				};
 			}
 			if (scope.validated && stamp !== scope.validated) convergence.noteSiteReplaced();

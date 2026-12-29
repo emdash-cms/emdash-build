@@ -1,7 +1,10 @@
-import { noteAbout } from "../../src/shared/page-notes.js";
-
-const things = [{ name: "naïve “bun” 🌞", kind: "text", html: "", at: [0, 0] as [number, number] }];
+import { picksEvent } from "../../src/shared/page-picks.js";
 
 Object.assign(globalThis, {
-	said: ["</script><!-- <script>", noteAbout({ things }), /^[🌞]$/u.test("🌞")],
+	said: [
+		"</script><!-- <script>",
+		picksEvent({ type: "escape" }).source,
+		"naïve “bun” 🌞",
+		/^[🌞]$/u.test("🌞"),
+	],
 });

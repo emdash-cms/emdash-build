@@ -64,7 +64,6 @@ function mockLandingAgent() {
 	vi.mocked(useAgent).mockReturnValue({ call: vi.fn().mockResolvedValue([]) } as never);
 	vi.mocked(useBuilderChat).mockReturnValue({
 		messages: [],
-		pendingMessageIds: [],
 		isStreaming: false,
 		sendMessage: vi.fn(),
 	} as never);
@@ -233,7 +232,6 @@ describe("application boot", () => {
 		});
 		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "brief", role: "user", parts: [{ type: "text", text: "My site" }] }],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage: vi.fn(),
@@ -408,7 +406,6 @@ describe("application boot", () => {
 		const clearError = vi.fn();
 		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage,
@@ -646,7 +643,6 @@ describe("application boot", () => {
 		});
 		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "brief", role: "user", parts: [{ type: "text", text: "My site" }] }],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage: vi.fn(),
@@ -863,7 +859,6 @@ describe("application boot", () => {
 					],
 				},
 			],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage: vi.fn(),
@@ -1094,7 +1089,6 @@ describe("application boot", () => {
 			>([]);
 			return {
 				messages,
-				pendingMessageIds: [],
 				isStreaming: false,
 				sendMessage: (message: {
 					id: string;
@@ -1137,7 +1131,6 @@ describe("application boot", () => {
 			messages: [
 				{ id: "brief", role: "user", parts: [{ type: "text", text: "An Iceland journal" }] },
 			],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage: vi.fn(),
@@ -1201,7 +1194,6 @@ describe("application boot", () => {
 		);
 		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "user-1", role: "user", parts: [{ type: "text", text: "Opened site" }] }],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage: vi.fn(),
@@ -1251,7 +1243,6 @@ describe("application boot", () => {
 			(options) =>
 				({
 					messages: options.messages ?? currentMessages,
-					pendingMessageIds: [],
 					isStreaming: false,
 					status: "ready",
 					sendMessage: vi.fn(),
@@ -1370,7 +1361,6 @@ describe("application boot", () => {
 		);
 		const idle = {
 			messages: [{ id: "user-1", role: "user", parts: [{ type: "text", text: "Opened site" }] }],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage: vi.fn(),
@@ -1386,7 +1376,6 @@ describe("application boot", () => {
 
 		vi.mocked(useBuilderChat).mockReturnValue({
 			...idle,
-			pendingMessageIds: [],
 			isStreaming: true,
 			status: "streaming",
 		} as never);
@@ -1432,7 +1421,6 @@ describe("application boot", () => {
 		);
 		vi.mocked(useBuilderChat).mockReturnValue({
 			messages: [{ id: "user-1", role: "user", parts: [{ type: "text", text: "Opened site" }] }],
-			pendingMessageIds: [],
 			isStreaming: false,
 			status: "ready",
 			sendMessage: vi.fn(),

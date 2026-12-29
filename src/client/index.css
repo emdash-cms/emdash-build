@@ -5,7 +5,6 @@ site resize a component class such as .secondary-button. */
 @source "../../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
 @import "@cloudflare/kumo/styles/tailwind";
 @import "tailwindcss";
-@import "./page-notes/page-notes.css";
 
 @theme {
 	--font-sans: "Hanken Grotesk", "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -38,12 +37,9 @@ site resize a component class such as .secondary-button. */
 	--color-warning: oklch(0.48 0.11 70);
 	--color-warning-light: oklch(0.97 0.02 70);
 	--color-success: oklch(0.46 0.11 160);
-	/* Pins and their marks in the chat; the preview draws the same colours on the page. */
-	--color-note: #b4511f;
-	--color-note-next: #e7c9b8;
-	--color-note-next-text: #7d3512;
-	--color-note-done: #1f7a55;
-	--color-note-failed: #b3261e;
+	/* What is picked on the page; the preview outlines it in the same blue. */
+	--color-pick: oklch(0.47 0.17 260);
+	--color-pick-light: oklch(0.955 0.02 260);
 }
 
 :root {
@@ -99,11 +95,8 @@ site resize a component class such as .secondary-button. */
 	--color-warning: oklch(0.8 0.095 70);
 	--color-warning-light: oklch(0.35 0.04 70);
 	--color-success: oklch(0.78 0.1 160);
-	--color-note: #c25a26;
-	--color-note-next: oklch(0.4 0.06 42);
-	--color-note-next-text: oklch(0.88 0.06 55);
-	--color-note-done: #23845d;
-	--color-note-failed: #c4342b;
+	--color-pick: oklch(0.82 0.09 255);
+	--color-pick-light: oklch(0.34 0.055 260);
 }
 
 .activity-code-token {
@@ -278,6 +271,146 @@ body {
 .icon-button:hover {
 	background: var(--color-surface-sunken);
 	color: var(--color-text-primary);
+}
+
+.select-toggle {
+	display: inline-flex;
+	height: 2rem;
+	flex: none;
+	align-items: center;
+	gap: 0.375rem;
+	padding-inline: 0.5rem 0.625rem;
+	border-radius: 0.5rem;
+	color: var(--color-text-secondary);
+	font-size: 0.8125rem;
+	font-weight: 500;
+	transition:
+		background-color 150ms ease,
+		color 150ms ease;
+}
+
+.select-toggle:hover:not(:disabled) {
+	background: var(--color-surface-sunken);
+	color: var(--color-text-primary);
+}
+
+.select-toggle[aria-pressed="true"]:not(:disabled) {
+	background: var(--color-pick-light);
+	color: var(--color-pick);
+}
+
+.select-toggle:disabled {
+	opacity: 0.35;
+}
+
+:is(.select-toggle, .pick-chip button):focus-visible {
+	outline: 2px solid var(--color-accent);
+	outline-offset: 2px;
+}
+
+.pick-chip {
+	display: inline-flex;
+	max-width: 100%;
+	height: 1.625rem;
+	align-items: center;
+	gap: 0.3125rem;
+	padding-inline: 0.5rem 0.25rem;
+	border-radius: 0.5rem;
+	background: var(--color-pick-light);
+	color: var(--color-pick);
+	font-size: 0.75rem;
+	font-weight: 500;
+}
+
+:is(.pick-name, .pick-comment) {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.pick-name {
+	max-width: 11rem;
+}
+
+.pick-name:has(+ .pick-comment) {
+	max-width: 8rem;
+	flex: none;
+}
+
+.pick-comment {
+	min-width: 0;
+	color: var(--color-text-primary);
+	font-weight: 400;
+}
+
+.pick-chip button {
+	display: grid;
+	place-items: center;
+	width: 1.125rem;
+	height: 1.125rem;
+	flex: none;
+	border-radius: 0.3125rem;
+	opacity: 0.7;
+}
+
+.pick-chip button:hover {
+	background: color-mix(in oklch, currentColor 14%, transparent);
+	opacity: 1;
+}
+
+/* Lies over the preview, beside what was pressed. */
+.comment-box {
+	position: absolute;
+	top: 0;
+	left: 0;
+	display: flex;
+	width: 18.5rem;
+	max-width: calc(100% - 1.25rem);
+	align-items: flex-end;
+	gap: 0.375rem;
+	padding: 0.375rem;
+	border-radius: 0.875rem;
+	background: var(--color-surface-raised);
+	box-shadow:
+		0 0 0 1px oklch(0 0 0 / 0.08),
+		0 12px 32px -10px oklch(0 0 0 / 0.35);
+	animation: comment-in 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+:root[data-mode="dark"] .comment-box {
+	box-shadow:
+		0 0 0 1px oklch(1 0 0 / 0.14),
+		0 12px 32px -10px oklch(0 0 0 / 0.7);
+}
+
+.comment-box textarea {
+	min-width: 0;
+	flex: 1;
+	resize: none;
+	padding: 0.3125rem 0.5rem;
+	outline: 0;
+	background: none;
+	color: var(--color-text-primary);
+	font-size: 0.875rem;
+	line-height: 1.375rem;
+	scrollbar-width: none;
+}
+
+.comment-box textarea::placeholder {
+	color: var(--color-text-tertiary);
+}
+
+@keyframes comment-in {
+	from {
+		opacity: 0;
+		scale: 0.97;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.comment-box {
+		animation: none;
+	}
 }
 
 /* Workspace tabs over the preview. A tab's width comes from its label, never

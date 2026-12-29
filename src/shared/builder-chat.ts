@@ -1,5 +1,5 @@
 import type { FileUIPart, ReasoningUIPart, TextUIPart, UIMessage } from "ai";
-import { readSentNotes } from "./page-notes.js";
+import { readPicks } from "./page-picks.js";
 
 export const MAX_CHAT_PHOTOS = 4;
 export const MAX_CHAT_PHOTO_URL_LENGTH = 1_200_000;
@@ -111,13 +111,13 @@ function readUserMessage(value: unknown): BuilderUserMessage | undefined {
 	if (!hasText || parts.length > MAX_CHAT_PHOTOS + 1) return;
 	const metadata = object(message.metadata);
 	const questionnaire = metadata?.questionnaire;
-	const notes = readSentNotes(metadata);
-	if (metadata?.notes !== undefined && !notes) return;
+	const picks = readPicks(metadata);
+	if (metadata?.picks !== undefined && !picks) return;
 	const saved = {
 		...(object(questionnaire) && JSON.stringify(questionnaire).length <= 32_000
 			? { questionnaire }
 			: {}),
-		...(notes ? { notes } : {}),
+		...(picks ? { picks } : {}),
 	};
 	return {
 		id: message.id,

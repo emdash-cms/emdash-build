@@ -283,64 +283,6 @@ describe("builder chat transport", () => {
 		expect(result.current.error).toBe("Setup failed.");
 	});
 
-	it("keeps notes sent during a turn out of the chat until their own turn starts", async () => {
-		const notes: BuilderUserMessage = {
-			id: "notes",
-			role: "user",
-			parts: [{ type: "text", text: "1. Headline: shorter" }],
-			metadata: {
-				notes: {
-					items: [
-						{
-							id: "a",
-							n: 1,
-							words: "shorter",
-							path: "/",
-							width: 900,
-							things: [{ name: "Headline", kind: "text", html: "<h1>", at: [0.5, 40] }],
-						},
-					],
-					cleared: [],
-				},
-			},
-		};
-		const socket = new ChatSocket();
-		socket.recover.mockResolvedValue({
-			messages: [brief],
-			turnActive: true,
-			pendingMessageIds: [brief.id, "from-before-the-reload"],
-		});
-		const { result } = renderHook(() =>
-			useBuilderChat({ agent: socket, appHost: "localhost:5173" }),
-		);
-		act(() => socket.open());
-		await waitFor(() =>
-			expect(result.current.pendingMessageIds).toEqual(["from-before-the-reload"]),
-		);
-
-		await act(async () => {
-			const delivery = result.current.sendMessage(notes);
-			socket.receive({ type: "builder_chat_ack", id: notes.id });
-			await delivery;
-		});
-		expect(result.current.messages).toEqual([brief]);
-		expect(result.current.pendingMessageIds).toEqual(["notes", "from-before-the-reload"]);
-
-		act(() => socket.receive({ type: "builder_chat_update", messages: [notes] }));
-		expect(result.current.messages).toEqual([brief, notes]);
-		expect(result.current.pendingMessageIds).toEqual(["from-before-the-reload"]);
-
-		act(() =>
-			socket.receive({
-				type: "builder_chat_update",
-				messages: [],
-				turnActive: false,
-				pendingMessageIds: [],
-			}),
-		);
-		expect(result.current.pendingMessageIds).toEqual([]);
-	});
-
 	it("stops the identified generation through the agent", async () => {
 		const socket = new ChatSocket();
 		socket.stop.mockResolvedValue(true);

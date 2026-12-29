@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest";
-import type { PageThing } from "../src/shared/page-notes.js";
+import type { PageThing } from "../src/shared/page-picks.js";
 import { thingAt } from "../src/page/describe.js";
 import { findThing } from "../src/page/find.js";
 import { toThing } from "../src/page/thing.js";

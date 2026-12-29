@@ -1,4 +1,4 @@
-import notesScript from "../page/main.ts?script";
+import picksScript from "../page/main.ts?script";
 import {
 	PREVIEW_EDITOR_RETURN_PARAM,
 	type PreviewSnapshot,
@@ -162,11 +162,11 @@ export function previewBridgeScript(config: {
 }
 
 /** What lets the builder point at things on the page. It does nothing until the builder asks. */
-function pageNotesScript(parentOrigin: string): string {
-	return `<script data-emdash-page-notes>(function(builderOrigin){${notesScript}})(${JSON.stringify(parentOrigin)})</script>`;
+function pagePicksScript(parentOrigin: string): string {
+	return `<script data-emdash-page-picks>(function(builderOrigin){${picksScript}})(${JSON.stringify(parentOrigin)})</script>`;
 }
 
-/** Add the navigation bridge, and on the site's own pages the notes, to a proxied HTML document response. */
+/** Add the navigation bridge, and on the site's own pages the pointing, to a proxied HTML document response. */
 export function injectPreviewBridge(
 	request: Request,
 	response: Response,
@@ -206,7 +206,7 @@ export function injectPreviewBridge(
 		localEditorCookies: url.protocol === "http:" && url.hostname.endsWith(".localhost"),
 		editorReturnUrl,
 	});
-	const script = isAdminPreviewPath(url.pathname) ? bridge : bridge + pageNotesScript(parentOrigin);
+	const script = isAdminPreviewPath(url.pathname) ? bridge : bridge + pagePicksScript(parentOrigin);
 	headers.delete("Content-Length");
 	let injected = false;
 	return new HTMLRewriter()

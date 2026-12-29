@@ -1,5 +1,4 @@
 import { asSchema, type ToolSet } from "ai";
-import { ANSWER_NOTE_TOOL } from "../../shared/page-notes.js";
 import {
 	ROOT_CONVERSATION_ID,
 	type ToolExecutionResult,
@@ -8,14 +7,13 @@ import {
 import { mutationKey, UnsentWriteError, type BuildConvergence } from "../build-convergence.js";
 import { MUTATING_BUILD_TOOLS } from "../readiness.js";
 import { READ_FILES_MAX_BYTES } from "../tools.js";
+import type { ChangeLog } from "./changes.js";
 import { ALLOWED_MCP_TOOLS, prepareMcpModelArgs } from "./cms/direct.js";
 import type { TurnMetrics } from "../turn-metrics.js";
 import { digest } from "./inbox.js";
-import type { NoteTurn } from "./notes.js";
 
 const READ_ONLY = new Set([
 	"ask_questions",
-	ANSWER_NOTE_TOOL,
 	"read_file",
 	"read_files",
 	"search_unsplash",
@@ -71,7 +69,7 @@ interface ActionScope {
 	signal: AbortSignal;
 	metrics: TurnMetrics;
 	convergence: BuildConvergence;
-	notes?: NoteTurn;
+	changes?: ChangeLog;
 	enter(signal: AbortSignal): Promise<void>;
 	revision(intent?: "write"): Promise<string | null>;
 	interrupted(): boolean;
@@ -152,8 +150,7 @@ export class SiteActions {
 		return {
 			...spec,
 			replay: read ? "safe" : "unsafe",
-			// An answer counts the changes called before it in the same step.
-			executionMode: read && spec.name !== ANSWER_NOTE_TOOL ? "parallel" : "sequential",
+			executionMode: read ? "parallel" : "sequential",
 			...(spec.name === "read_file" || spec.name === "read_files"
 				? { outputLimits: SOURCE_OUTPUT_LIMITS }
 				: {}),
@@ -237,7 +234,7 @@ export class SiteActions {
 				const started = Date.now();
 				const sentBefore = this.sentWrites;
 				const toolCall = { toolName: name, toolCallId: api.callId };
-				scope.notes?.starting();
+				if (hash) scope.changes?.starting();
 				try {
 					const output = await tool.execute(input, {
 						toolCallId: api.callId,
@@ -276,7 +273,8 @@ export class SiteActions {
 						...(name === "ask_questions" && success ? { control: { terminate: true } } : {}),
 					};
 					if (hash) {
-						if (details?.changed ?? success) scope.notes?.changed(name, input, details);
+						if (name === "exec" || (details?.changed ?? success))
+							scope.changes?.changed(name, input, details);
 						scope.observe(name, output);
 						const encoded = JSON.stringify(result);
 						const saved =

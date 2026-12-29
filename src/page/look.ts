@@ -17,7 +17,7 @@ export const CONTROLS =
 export const MEDIA = "img,video,canvas,iframe,object,embed";
 export const SILENT = "script,style,noscript,template,svg,[hidden]";
 /** The element that holds everything we draw. */
-export const NOTES_TAG = "emdash-notes";
+export const PICKS_TAG = "emdash-picks";
 
 export const styleOf = (el: Element) => getComputedStyle(el);
 export const rectOf = (el: Element) => el.getBoundingClientRect();

@@ -5,7 +5,8 @@ import {
 	PREVIEW_IMAGE_CAPTION,
 	type BuildConvergence,
 } from "../build-convergence.js";
-import { isNotesBrief } from "./notes.js";
+import { isChangesBrief } from "./changes.js";
+import { isPicksBrief } from "./picks.js";
 
 export function usageForMetrics(usage: Usage): LanguageModelUsage {
 	return {
@@ -40,7 +41,7 @@ export function builderContext(messages: readonly Message[], inputTime?: number)
 			}
 			if (message.role === "user" && Array.isArray(message.content)) {
 				const text = message.content.filter(
-					(part) => part.type === "text" && !isNotesBrief(part.text),
+					(part) => part.type === "text" && !isPicksBrief(part.text) && !isChangesBrief(part.text),
 				);
 				if (text.length) kept.push({ ...message, content: text });
 				continue;

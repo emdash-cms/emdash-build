@@ -41,7 +41,7 @@ import {
 	type ProjectSummary,
 } from "./components/ProjectSidebar.js";
 import { PublishPanel } from "./components/PublishPanel.js";
-import { usePageNotes } from "./page-notes/use-page-notes.js";
+import { usePagePicks } from "./page-picks/use-page-picks.js";
 import { AccountControl } from "./components/AccountControl.js";
 import { AppearanceControl } from "./components/AppearanceControl.js";
 import { AuthComplete } from "./components/AuthComplete.js";
@@ -955,11 +955,7 @@ function AppInner({
 		historyUrl: `/agents/builder-agent/${sessionId}/get-messages`,
 		appHost: window.location.host,
 	});
-	const notes = usePageNotes({
-		projectId: sessionId,
-		chat,
-		turnActive: chat.isStreaming || serverTurnActive,
-	});
+	const selection = usePagePicks(sessionId);
 	const loadRecoveryState = useCallback(
 		() => agent.call<ClientRecoveryState>("getClientRecoveryState"),
 		[agent],
@@ -1589,19 +1585,13 @@ function AppInner({
 	}, [compact, previewCollapsed, activityShown, focusSelectedTab]);
 
 	const activityVisible = activityShown && !previewCollapsed;
-	const notesShown = notes.on && !compact && previewTabs.active === "site";
-	const stepBackInNotes = useRef(notes.stepBack);
-	stepBackInNotes.current = notes.stepBack;
 	useEffect(() => {
-		const compactPreviewOpen = compact && !previewCollapsed;
-		if (!activityVisible && !previewExpanded && !compactPreviewOpen && !notesShown) return;
+		if (!activityVisible && !previewExpanded && (!compact || previewCollapsed)) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.key !== "Escape") return;
-			const typing = event.target instanceof Element && event.target.matches("input, textarea");
-			if (notesShown && !typing) stepBackInNotes.current();
-			else if (activityVisible) closeDetails();
+			if (activityVisible) closeDetails();
 			else if (previewExpanded) restoreExpanded();
-			else if (compactPreviewOpen) closeCompactPreview();
+			else closeCompactPreview();
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
@@ -1610,7 +1600,6 @@ function AppInner({
 		previewCollapsed,
 		previewExpanded,
 		activityVisible,
-		notesShown,
 		closeDetails,
 		restoreExpanded,
 		closeCompactPreview,
@@ -1819,15 +1808,7 @@ function AppInner({
 										}}
 										onOpenDetails={selectDetails}
 										selectedDetailsId={detailsMessage?.id ?? detailsId}
-										notes={notes}
-										onShowNote={
-											compact
-												? undefined
-												: (note) => {
-														selectPreviewTab("site");
-														notes.show(note);
-													}
-										}
+										selection={selection}
 									/>
 								</div>
 							)}
@@ -1889,11 +1870,8 @@ function AppInner({
 									onCheckRouteSnapshot={checkPreviewRoute}
 									slotWait={slotWait}
 									paused={sandboxPaused && !resumingPreview && !provisionError}
-									notes={notes}
+									selection={selection}
 								/>
-								<div aria-live="polite" className="sr-only">
-									<p key={notes.announced.count}>{notes.announced.text}</p>
-								</div>
 							</div>
 						</div>
 					</>

@@ -1,7 +1,7 @@
 import {
 	CONTROLS,
 	HEADINGS,
-	NOTES_TAG,
+	PICKS_TAG,
 	hasBackdrop,
 	hasBigMedia,
 	holds,
@@ -103,7 +103,7 @@ function leafOn(el: Element, x: number, y: number): Leaf | null {
 }
 
 export const underPoint = (x: number, y: number) =>
-	document.elementsFromPoint(x, y).filter((el) => el.localName !== NOTES_TAG);
+	document.elementsFromPoint(x, y).filter((el) => el.localName !== PICKS_TAG);
 
 /** The first thing under the pointer that can really be seen there. */
 export function leafAt(x: number, y: number): Leaf | null {
