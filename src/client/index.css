@@ -374,7 +374,8 @@ body {
 
 /* Unseen until the page says where its thing is, or for a moment when it cannot find it. */
 .comment-box[data-placed="false"] {
-	animation: comment-in 140ms 1.5s both;
+	/* Its own name, or a box already shown would not start over. */
+	animation: comment-late 140ms 1.5s both;
 }
 
 .comment-done {
@@ -413,6 +414,12 @@ body {
 
 .comment-box textarea::placeholder {
 	color: var(--color-text-tertiary);
+}
+
+@keyframes comment-late {
+	from {
+		opacity: 0;
+	}
 }
 
 @keyframes comment-in {

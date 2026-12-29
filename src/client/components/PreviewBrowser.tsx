@@ -835,14 +835,16 @@ export function PreviewBrowser({
 	const picksView: PicksView = {
 		on: Boolean(picking?.on),
 		picked: (picking?.picks?.things ?? []).filter((pick) => pick.path === pagePath).map(asSeen),
-		...(comment ? { open: asSeen(comment.pick), reveal: !comment.rect } : {}),
+		...(comment ? { open: asSeen(comment.pick), reveal: comment.asked } : {}),
 	};
 	// Asked for from the chat, it may be on another page.
-	const asked = selection?.open && !selection.open.rect ? selection.open.pick : undefined;
+	const asked = selection?.open?.asked;
+	const answered = useRef(asked);
 	useEffect(() => {
-		if (!asked) return;
-		if (target === "live") setTarget("draft");
-		else if (asked.path !== pagePath) navigate(asked.path);
+		if (!selection?.open || asked === answered.current) return;
+		if (target === "live") return setTarget("draft");
+		answered.current = asked;
+		if (selection.open.pick.path !== pagePath) navigate(selection.open.pick.path);
 	}, [asked, target]);
 	const picksShown = useRef(false);
 	useEffect(() => {

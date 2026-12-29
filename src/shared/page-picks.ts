@@ -56,8 +56,8 @@ export interface PicksView {
 	picked: PageThing[];
 	/** What the owner is commenting on. The page says where it is, and again when it moves. */
 	open?: PageThing;
-	/** Bring it into view: the owner came back to it from the chat. */
-	reveal?: boolean;
+	/** Goes up each time the owner comes back to it from the chat, to bring it into view. */
+	reveal?: number;
 }
 
 export type PicksEvent =

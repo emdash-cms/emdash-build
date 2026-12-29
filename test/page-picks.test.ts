@@ -239,11 +239,17 @@ describe("pointing and pressing", () => {
 		el.scrollIntoView = scrolled;
 		await show({ on: true, picked: [thing], open: thing });
 		expect(scrolled).not.toHaveBeenCalled();
-		await show({ on: true, picked: [thing], open: thing, reveal: true });
+		await show({ on: true, picked: [thing], open: thing, reveal: 1 });
+		await frame();
+		await show({ on: true, picked: [thing], open: thing, reveal: 1 });
 		await frame();
 		expect(scrolled).toHaveBeenCalledOnce();
 		expect(reported.at(-1)).toMatchObject({ type: "place", rect: { top: 295 } });
 		expect(drawn("picked")).toHaveLength(1);
+		el.setAttribute("data-box", "860 5000 60 20");
+		await show({ on: true, picked: [thing], open: thing, reveal: 2 });
+		await frame();
+		expect(scrolled).toHaveBeenCalledTimes(2);
 	});
 
 	it("draws nothing for a thing that is scrolled out of its box", async () => {

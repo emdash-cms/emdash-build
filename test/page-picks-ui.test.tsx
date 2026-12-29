@@ -203,7 +203,7 @@ describe("commenting on the page", () => {
 		const user = await startPointing();
 		press(price);
 		expect(document.activeElement).toBe(comment());
-		expect(posted.at(-1)).toEqual({ on: true, picked: [], open: price, reveal: false });
+		expect(posted.at(-1)).toEqual({ on: true, picked: [], open: price });
 		await user.keyboard("Make it £4{Enter}");
 		expect(comment()).toBeNull();
 		expect(attached()).toEqual([["Cardamom bun, price", "Make it £4"]]);
@@ -283,10 +283,10 @@ describe("commenting on the page", () => {
 			on: true,
 			picked: [price, headline],
 			open: price,
-			reveal: true,
+			reveal: 1,
 		});
 		hear(picksEvent({ type: "place", rect }));
-		expect(posted.at(-1)).toMatchObject({ open: price, reveal: false });
+		expect(posted.at(-1)).toMatchObject({ open: price, reveal: 1 });
 		await user.type(comment()!, "!{Enter}");
 		expect(attached()[0]).toEqual(["Cardamom bun, price", "Make it £4!"]);
 
@@ -295,7 +295,24 @@ describe("commenting on the page", () => {
 		await user.click(screen.getByRole("button", { name: "Change your comment on Headline" }));
 		expect(comment()!.value).toBe("Shorter");
 		pageLoads("/");
-		expect(posted.at(-1)).toMatchObject({ open: headline, reveal: true });
+		expect(posted.at(-1)).toMatchObject({ open: headline, reveal: 2 });
+	});
+
+	it("leaves the box where it is, with its words, when the chip is pressed again and again", async () => {
+		const user = await startPointing();
+		await say(user, price, "Make it £4");
+		const chip = screen.getByRole("button", { name: /^Change your comment/ });
+		await user.click(chip);
+		hear(picksEvent({ type: "place", rect }));
+		await user.type(comment()!, ", please");
+		const card = screen.getByRole("dialog");
+		for (let time = 2; time < 6; time++) {
+			await user.click(chip);
+			expect(card.dataset.placed).toBe("true");
+			expect(comment()!.value).toBe("Make it £4, please");
+			expect(document.activeElement).toBe(comment());
+			expect(posted.at(-1)).toMatchObject({ open: price, reveal: time });
+		}
 	});
 
 	it("ignores what nobody pressed", async () => {

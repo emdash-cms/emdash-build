@@ -62,6 +62,7 @@ function openPicks(post: (event: PicksEvent) => void) {
 	let page: Spot = { left: 0, top: 0, width: 0, height: 0 };
 	/** Where the builder last heard the open thing is. */
 	let placed = "";
+	let revealed: number | undefined;
 
 	/* Finding */
 
@@ -192,7 +193,11 @@ function openPicks(post: (event: PicksEvent) => void) {
 	function placeOpen() {
 		const named = view.open && found.get(view.open);
 		if (!named?.el.getClientRects().length) return;
-		if (view.reveal && !placed) bringIntoView(named);
+		if (view.reveal !== revealed) {
+			revealed = view.reveal;
+			placed = "";
+			if (revealed) bringIntoView(named);
+		}
 		const rect = inWindow(named);
 		const place = JSON.stringify(rect);
 		if (place !== placed) post({ type: "place", rect });
@@ -289,7 +294,6 @@ function openPicks(post: (event: PicksEvent) => void) {
 	return {
 		show(next: PicksView) {
 			view = next;
-			if (view.reveal) placed = "";
 			look();
 		},
 		close() {

@@ -35,13 +35,13 @@ export function CommentBox({
 }) {
 	const box = useRef<HTMLDivElement>(null);
 	const input = useRef<HTMLTextAreaElement>(null);
-	const { pick, text, rect } = comment;
+	const { pick, text, rect, asked } = comment;
 
-	// Pressing the page takes the keyboard there.
+	// Pressing the page, or a chip, takes the keyboard there.
 	useLayoutEffect(() => {
 		input.current?.focus({ preventScroll: true });
 		input.current?.setSelectionRange(text.length, text.length);
-	}, [pick]);
+	}, [pick, asked]);
 	const settle = useRef(() => {});
 	settle.current = () => {
 		const card = box.current;

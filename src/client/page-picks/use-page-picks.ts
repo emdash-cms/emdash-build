@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 	MAX_PICKS,
 	readPicks,
@@ -17,6 +17,8 @@ export interface OpenComment {
 	text: string;
 	/** Where its thing is in the preview, once the page has said so. */
 	rect?: ThingRect;
+	/** Which press of a chip asked for it, when one did. */
+	asked?: number;
 	width: number;
 }
 
@@ -54,6 +56,7 @@ export function usePagePicks(projectId: string) {
 	const [on, setOn] = useState(false);
 	const [picks, setPicks] = useState(() => readKept(storageKey));
 	const [open, setOpen] = useState<OpenComment>();
+	const asks = useRef(0);
 	/** Goes up with each comment attached, to bring the owner to the message box. */
 	const [attachments, setAttachments] = useState(0);
 
@@ -96,8 +99,13 @@ export function usePagePicks(projectId: string) {
 		},
 		/** Back to a comment from its chip in the message box. */
 		reopen: (pick: PagePick) => {
-			setPicks(all);
-			setOpen({ pick, text: pick.comment ?? "", width: picks?.width ?? 0 });
+			const asked = ++asks.current;
+			// Already open, it stays where it is, with what was typed since.
+			if (open && isSameThing(open.pick, pick)) setOpen({ ...open, asked });
+			else {
+				setPicks(all);
+				setOpen({ pick, text: pick.comment ?? "", width: picks?.width ?? 0, asked });
+			}
 			setOn(true);
 		},
 		place: (rect: ThingRect) => setOpen((now) => now && { ...now, rect }),
