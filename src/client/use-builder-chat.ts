@@ -14,6 +14,7 @@ import {
 	readClientRecoveryState,
 	type ClientRecoveryState,
 } from "../shared/client-recovery.js";
+import { readSentNotes } from "../shared/page-notes.js";
 
 type ChatAgent = Pick<
 	ReturnType<typeof useAgent<unknown>>,
@@ -21,7 +22,12 @@ type ChatAgent = Pick<
 >;
 
 export interface BuilderChat {
+	/** The saved chat, and messages being sent. Notes sent during a turn are not here until theirs starts. */
 	messages: UIMessage[];
+	/** Messages that were sent and are not saved in the chat yet. */
+	pendingMessageIds: string[];
+	/** The saved chat has arrived. */
+	synced: boolean;
 	isStreaming: boolean;
 	status: "connecting" | "ready" | "submitted" | "streaming";
 	error?: string;
@@ -41,6 +47,8 @@ interface PendingSend {
 interface OptimisticMessage {
 	message: BuilderUserMessage;
 	acknowledged: boolean;
+	/** Notes sent while a turn was active, which wait behind it. */
+	behind?: boolean;
 }
 
 interface ChatState {
@@ -48,6 +56,8 @@ interface ChatState {
 	turnActive: boolean;
 	error?: string;
 	pending: OptimisticMessage[];
+	/** Messages the server says are waiting; after a reload only it knows them. */
+	waiting: string[];
 	synced: boolean;
 }
 
@@ -108,6 +118,7 @@ function applyUpdate(state: ChatState, event: ChatUpdate): ChatState {
 				(!saved.has(message.id) &&
 					(event.turnActive !== false || event.pendingMessageIds?.includes(message.id))),
 		),
+		waiting: event.pendingMessageIds ?? (event.turnActive === false ? [] : state.waiting),
 	};
 }
 
@@ -126,6 +137,7 @@ export function useBuilderChat({
 		messages: initialMessages ?? [],
 		turnActive: false,
 		pending: [],
+		waiting: [],
 		synced: false,
 	}));
 	const sends = useRef(new Map<string, PendingSend>());
@@ -166,6 +178,7 @@ export function useBuilderChat({
 						error: snapshot.error,
 						synced: true,
 						pending: [],
+						waiting: snapshot.pendingMessageIds ?? [],
 					});
 					const saved = new Set(recovered.messages.map(({ id }) => id));
 					return {
@@ -251,7 +264,14 @@ export function useBuilderChat({
 			}
 			setState((current) => ({
 				...current,
-				pending: [...current.pending, { message, acknowledged: false }],
+				pending: [
+					...current.pending,
+					{
+						message,
+						acknowledged: false,
+						behind: current.turnActive && readSentNotes(message.metadata) !== undefined,
+					},
+				],
 				error: undefined,
 			}));
 			const delivery: Promise<void> = new Promise((resolve, reject) => {
@@ -267,7 +287,7 @@ export function useBuilderChat({
 							pending: current.pending.flatMap((item) => {
 								if (item.message.id !== message.id) return [item];
 								if (error || current.messages.some(({ id }) => id === message.id)) return [];
-								return [{ message, acknowledged: true }];
+								return [{ ...item, acknowledged: true }];
 							}),
 						}));
 						if (error) reject(error);
@@ -309,15 +329,22 @@ export function useBuilderChat({
 	const messages = useMemo(() => {
 		const present = new Set(state.messages.map(({ id }) => id));
 		const optimistic = state.pending
-			.map(({ message }) => message)
-			.filter(({ id }) => !present.has(id));
+			.filter(({ message, behind }) => !behind && !present.has(message.id))
+			.map(({ message }) => message);
 		return optimistic.length ? [...state.messages, ...optimistic] : state.messages;
 	}, [state.messages, state.pending]);
+	const pendingMessageIds = useMemo(() => {
+		const saved = new Set(state.messages.map(({ id }) => id));
+		const sent = [...state.pending.map(({ message }) => message.id), ...state.waiting];
+		return [...new Set(sent)].filter((id) => !saved.has(id));
+	}, [state.messages, state.pending, state.waiting]);
 	const awaitingAck = state.pending.some(({ acknowledged }) => !acknowledged);
 
 	return useMemo(
 		() => ({
 			messages,
+			pendingMessageIds,
+			synced: state.synced,
 			isStreaming: state.turnActive,
 			status: awaitingAck
 				? "submitted"
@@ -334,6 +361,7 @@ export function useBuilderChat({
 		}),
 		[
 			messages,
+			pendingMessageIds,
 			state.turnActive,
 			awaitingAck,
 			state.synced,

@@ -3,6 +3,7 @@ import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
 import { CaretDown } from "@phosphor-icons/react/CaretDown";
 import { CaretLeft } from "@phosphor-icons/react/CaretLeft";
 import { CaretRight } from "@phosphor-icons/react/CaretRight";
+import { ChatCircle } from "@phosphor-icons/react/ChatCircle";
 import { Check } from "@phosphor-icons/react/Check";
 import { Desktop } from "@phosphor-icons/react/Desktop";
 import { DeviceMobile } from "@phosphor-icons/react/DeviceMobile";
@@ -11,6 +12,7 @@ import { DotsThree } from "@phosphor-icons/react/DotsThree";
 import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { Menu } from "@base-ui/react/menu";
 import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
+import { readNotesEvent, type NotesEvent } from "../../shared/page-notes.js";
 import {
 	isAdminPreviewPath,
 	mergePreviewRoutes,
@@ -34,6 +36,8 @@ import {
 	stepPreviewHistory,
 	type PreviewHistory,
 } from "../preview-history.js";
+import { NotesLayer, type ReportedPage } from "../page-notes/NotesLayer.js";
+import type { PageNotes } from "../page-notes/use-page-notes.js";
 import { PreviewAddressBar } from "./PreviewAddressBar.js";
 import { PreviewIllustration, type PreviewIllustrationState } from "./PreviewIllustration.js";
 
@@ -186,6 +190,8 @@ export function PreviewBrowser({
 	onCheckRouteSnapshot,
 	slotWait,
 	paused = false,
+	notes,
+	notesAway = false,
 }: {
 	kind: "site" | "admin";
 	url?: string;
@@ -201,6 +207,9 @@ export function PreviewBrowser({
 	onCheckRouteSnapshot?: (path: string) => Promise<"current" | "stale" | "missing">;
 	slotWait?: { ahead?: number; gaveUp?: boolean };
 	paused?: boolean;
+	notes?: PageNotes;
+	/** Another tab shows, or the layout has no room for notes. */
+	notesAway?: boolean;
 }) {
 	const [target, setTarget] = useState<"draft" | "live">("draft");
 	const [viewport, setViewport] = useState<Viewport>("desktop");
@@ -210,6 +219,8 @@ export function PreviewBrowser({
 	const [snapshot, setSnapshot] = useState<PreviewSnapshot>("live");
 	/** Bumped on every bridge report so a repeated STALE schedules another retry. */
 	const [reportCount, setReportCount] = useState(0);
+	const [reportedPage, setReportedPage] = useState<ReportedPage>();
+	const onNotesEvent = useRef<((event: NotesEvent) => void) | undefined>(undefined);
 	const staleRetries = useRef({ path: "", count: 0 });
 	const [routes, setRoutes] = useState<Map<string, PreviewLink>>(() => new Map());
 	const [loading, setLoading] = useState(false);
@@ -381,6 +392,7 @@ export function PreviewBrowser({
 		setHistory(createPreviewHistory(initialPath(kind, url)));
 		setRoutes(new Map());
 		setSnapshot("live");
+		setReportedPage(undefined);
 	}, [url, kind, setHistory]);
 
 	// The iframe's src is owned imperatively: in-page navigation must never
@@ -546,6 +558,8 @@ export function PreviewBrowser({
 			const iframe = iframeRef.current;
 			if (!iframe || event.source !== iframe.contentWindow || replacingFrame.current) return;
 			if (event.origin !== frameOriginRef.current) return;
+			const noteEvent = readNotesEvent(event.data);
+			if (noteEvent) onNotesEvent.current?.(noteEvent);
 			const message = parsePreviewBridgeMessage(event.data);
 			if (!message) return;
 			if (message.type === "navigating") {
@@ -605,6 +619,12 @@ export function PreviewBrowser({
 			setPageTitle(message.title);
 			setSnapshot(message.snapshot);
 			setReportCount((count) => count + 1);
+			setReportedPage({
+				path: previewDocumentPath(message.path),
+				doc: message.doc,
+				// The page lists its links once all of it is there.
+				parsed: message.links !== undefined,
+			});
 			setRoutes((known) => mergePreviewRoutes(known, message, message.links));
 		};
 		window.addEventListener("message", onMessage);
@@ -630,6 +650,9 @@ export function PreviewBrowser({
 	useEffect(() => {
 		if (!liveUrl && target === "live") setTarget("draft");
 	}, [liveUrl, target]);
+	useEffect(() => {
+		if (notes?.asked) setTarget("draft");
+	}, [notes?.asked]);
 
 	const navigate = useCallback(
 		(input: string) => {
@@ -773,7 +796,7 @@ export function PreviewBrowser({
 	// A draft page cannot load while the editor wakes or restarts, so that is no error.
 	const draftWaking =
 		kind === "site" && target === "draft" && editorWaking && frameStatus !== "ready";
-	const fallback =
+	const screen =
 		pausedFrame && frameBase
 			? "paused"
 			: !draftFallback
@@ -787,6 +810,9 @@ export function PreviewBrowser({
 							: frameStatus === "error"
 								? "error"
 								: "loading";
+	const notesShown = kind === "site" && target === "draft" && !notesAway ? notes : undefined;
+	// While notes are on, a reload changes the page in place instead of covering it.
+	const fallback = screen === "loading" && notesShown?.on && reportedPage ? undefined : screen;
 	// The page shown while the editor is down is the saved one: its links and forms would fail
 	// and be lost, so it holds still until the editor is back. The address bar says why.
 	const savedPageOnly = kind === "site" && !fallback && editorWaking && frameStatus === "ready";
@@ -921,7 +947,10 @@ export function PreviewBrowser({
 											<Menu.Popup className={MENU_POPUP}>
 												<Menu.RadioGroup
 													value={target}
-													onValueChange={(value) => setTarget(value as "draft" | "live")}
+													onValueChange={(value) => {
+														setTarget(value as "draft" | "live");
+														notes?.turnOff();
+													}}
 												>
 													{(["draft", "live"] as const).map((value) => (
 														<Menu.RadioItem
@@ -960,7 +989,10 @@ export function PreviewBrowser({
 							<Menu.Popup className={MENU_POPUP}>
 								<Menu.RadioGroup
 									value={viewport}
-									onValueChange={(value) => setViewport(value as Viewport)}
+									onValueChange={(value) => {
+										setViewport(value as Viewport);
+										notes?.putAway();
+									}}
 								>
 									{VIEWPORTS.map((option) => (
 										<Menu.RadioItem key={option.id} value={option.id} className={MENU_ITEM}>
@@ -976,6 +1008,37 @@ export function PreviewBrowser({
 						</Menu.Positioner>
 					</Menu.Portal>
 				</Menu.Root>
+
+				{notesShown ? (
+					<button
+						type="button"
+						aria-pressed={notesShown.on}
+						aria-label={
+							!notesShown.on && notesShown.unsent.length
+								? `Notes, ${notesShown.unsent.length} not sent`
+								: "Notes"
+						}
+						title="Say what to change on the page"
+						disabled={!notesShown.on && (!buildComplete || !reportedPage || previewBlocked)}
+						onClick={() => {
+							if (notesShown.on) {
+								notesShown.turnOff();
+								return;
+							}
+							notesShown.turnOn();
+							iframeRef.current?.focus();
+						}}
+						className="notes-toggle"
+					>
+						<ChatCircle size={16} aria-hidden="true" />
+						Notes
+						{!notesShown.on && notesShown.unsent.length ? (
+							<span className="notes-count" aria-hidden="true">
+								{notesShown.unsent.length}
+							</span>
+						) : null}
+					</button>
+				) : null}
 
 				<Menu.Root>
 					<Menu.Trigger
@@ -1127,6 +1190,22 @@ export function PreviewBrowser({
 									) : null}
 								</div>
 							</div>
+						) : null}
+						{notes && kind === "site" ? (
+							<NotesLayer
+								notes={notes}
+								frame={iframeRef}
+								page={frameStatus === "ready" && target === "draft" ? reportedPage : undefined}
+								path={previewDocumentPath(path)}
+								away={!notesShown}
+								covered={Boolean(fallback)}
+								onEvent={onNotesEvent}
+								post={(command) => {
+									if (frameOrigin)
+										iframeRef.current?.contentWindow?.postMessage(command, frameOrigin);
+								}}
+								navigate={navigate}
+							/>
 						) : null}
 					</div>
 				) : (

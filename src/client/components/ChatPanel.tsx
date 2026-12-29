@@ -41,6 +41,10 @@ import {
 	stopDeliveryStatus,
 	type ClientRecoveryState,
 } from "../../shared/client-recovery.js";
+import { readSentNotes } from "../../shared/page-notes.js";
+import type { Note } from "../page-notes/notes.js";
+import { NotesList } from "../page-notes/NotesList.js";
+import type { PageNotes } from "../page-notes/use-page-notes.js";
 import { toasts } from "../toasts.js";
 
 const withPhotos = (text: string, photos: FileUIPart[]) =>
@@ -117,6 +121,8 @@ export function ChatPanel({
 	onPreviewSite,
 	onOpenDetails,
 	selectedDetailsId,
+	notes,
+	onShowNote,
 }: {
 	chat: Chat;
 	status?: string;
@@ -138,6 +144,10 @@ export function ChatPanel({
 	onPreviewSite?: () => void;
 	onOpenDetails?: (messageId: string) => void;
 	selectedDetailsId?: string | null;
+	/** Notes on the page, for how each one in the chat is going. */
+	notes?: PageNotes;
+	/** Goes to a note's pin; absent while the preview is not beside the chat. */
+	onShowNote?: (note: Note) => void;
 }) {
 	const messages = useMemo(
 		() => withoutEmptyReplies(chat.messages, chat.isStreaming),
@@ -712,7 +722,7 @@ export function ChatPanel({
 			<div
 				ref={scrollRef}
 				onScroll={onScroll}
-				className="chat-messages-scroll flex-1 overflow-y-auto py-4 ps-4 pe-2 [scrollbar-gutter:stable]"
+				className="chat-messages-scroll relative flex-1 overflow-y-auto py-4 ps-4 pe-2 [scrollbar-gutter:stable]"
 			>
 				{messages.length === 0 && (
 					<div className="flex h-full items-center justify-center">
@@ -763,6 +773,18 @@ export function ChatPanel({
 							</div>
 						) : null;
 					}
+					const sent = message.role === "user" ? readSentNotes(message.metadata) : undefined;
+					if (sent) {
+						return (
+							<NotesList
+								key={message.id}
+								messageId={message.id}
+								sent={sent}
+								notes={notes}
+								onShow={onShowNote}
+							/>
+						);
+					}
 					return (
 						<MessageBubble
 							key={message.id}
@@ -788,6 +810,16 @@ export function ChatPanel({
 						<ShimmerText>{status || "Thinking"}</ShimmerText>
 					</div>
 				) : null}
+				{notes?.queued.map((messageId) => (
+					<NotesList
+						key={messageId}
+						messageId={messageId}
+						sent={notes.sentWith(messageId)!}
+						notes={notes}
+						waiting
+						onShow={onShowNote}
+					/>
+				))}
 			</div>
 
 			<div className="shrink-0 bg-surface px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">

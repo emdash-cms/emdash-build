@@ -18,6 +18,7 @@ import {
 	type KeyboardEvent,
 	type ReactNode,
 } from "react";
+import type { PageNotes } from "../page-notes/use-page-notes.js";
 import { ConsolePanel, isProblemLine } from "./ConsolePanel.js";
 import {
 	ADMIN_HOME_PATH,
@@ -85,6 +86,7 @@ export function PreviewPanel({
 	onCheckRouteSnapshot,
 	slotWait,
 	paused = false,
+	notes,
 }: {
 	tabs: ReturnType<typeof usePreviewTabs>;
 	logLines?: string[];
@@ -114,6 +116,8 @@ export function PreviewPanel({
 	slotWait?: { ahead?: number; gaveUp?: boolean };
 	/** The idle editor was stopped; `onRetryRecovery` resumes it. */
 	paused?: boolean;
+	/** Notes on the page; the narrow layout has no room for them. */
+	notes?: PageNotes;
 }) {
 	const id = useId();
 	const lines = logLines ?? NO_LINES;
@@ -374,6 +378,8 @@ export function PreviewPanel({
 					onPreviewPathChange={onPreviewPathChange}
 					onRefreshRoute={onRefreshRoute}
 					onCheckRouteSnapshot={onCheckRouteSnapshot}
+					notes={notes}
+					notesAway={compact || shown !== "site"}
 				/>
 			</div>
 			{adminMounted ? (

@@ -5,6 +5,7 @@ site resize a component class such as .secondary-button. */
 @source "../../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
 @import "@cloudflare/kumo/styles/tailwind";
 @import "tailwindcss";
+@import "./page-notes/page-notes.css";
 
 @theme {
 	--font-sans: "Hanken Grotesk", "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -37,6 +38,12 @@ site resize a component class such as .secondary-button. */
 	--color-warning: oklch(0.48 0.11 70);
 	--color-warning-light: oklch(0.97 0.02 70);
 	--color-success: oklch(0.46 0.11 160);
+	/* Pins and their marks in the chat; the preview draws the same colours on the page. */
+	--color-note: #b4511f;
+	--color-note-next: #e7c9b8;
+	--color-note-next-text: #7d3512;
+	--color-note-done: #1f7a55;
+	--color-note-failed: #b3261e;
 }
 
 :root {
@@ -92,6 +99,11 @@ site resize a component class such as .secondary-button. */
 	--color-warning: oklch(0.8 0.095 70);
 	--color-warning-light: oklch(0.35 0.04 70);
 	--color-success: oklch(0.78 0.1 160);
+	--color-note: #c25a26;
+	--color-note-next: oklch(0.4 0.06 42);
+	--color-note-next-text: oklch(0.88 0.06 55);
+	--color-note-done: #23845d;
+	--color-note-failed: #c4342b;
 }
 
 .activity-code-token {
