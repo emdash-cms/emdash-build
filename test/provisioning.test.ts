@@ -18,6 +18,7 @@ import {
 	devServerCommand,
 	layDownScaffoldCommand,
 	preparedDependenciesCommand,
+	PREVIEW_CONFIG,
 	SCAFFOLD_WITHOUT_DEPENDENCIES,
 } from "../src/worker/provisioning.js";
 
@@ -180,6 +181,21 @@ describe("starting the dev server", () => {
 		expect(start({ EMDASH_PREVIEW_URL: "http://a'b" })).toBe(
 			"pnpm dev --host 0.0.0.0 url=http://a'b",
 		);
+	});
+
+	it("starts either way with the preview's config when the image has it", () => {
+		write(join(site, PREVIEW_CONFIG), "");
+		write(join(site, "astro.config.mjs"), "");
+		expect(start()).toBe(`astro dev --host 0.0.0.0 --config ${PREVIEW_CONFIG}`);
+
+		write(join(site, "package.json"), '{"name":"changed"}');
+		expect(start()).toBe(`pnpm dev --host 0.0.0.0 --config ${PREVIEW_CONFIG} url=`);
+	});
+
+	it("starts with the site's config when the preview's cannot find it", () => {
+		write(join(site, PREVIEW_CONFIG), "");
+		write(join(site, "astro.config.ts"), "");
+		expect(start()).toBe("astro dev --host 0.0.0.0");
 	});
 
 	it("lets pnpm repair an install that did not finish", () => {

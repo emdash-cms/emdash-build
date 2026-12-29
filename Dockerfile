@@ -92,6 +92,9 @@ RUN set -eu; \
 # the builder knows that a project's site is in place.
 COPY --chown=user:user prototype/builder-cloudflare /home/user/.prepared/builder-cloudflare
 COPY --chown=user:user scripts/warm-scaffold.mjs /tmp/warm-scaffold.mjs
+# What the builder adds to a site's preview. It belongs to root, outside the
+# site, so it is neither the agent's to change nor part of what is saved.
+COPY preview-config /home/user/.emdash-build
 
 RUN set -eu; \
 	site=/home/user/site; \

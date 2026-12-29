@@ -16,6 +16,12 @@ function shellQuote(value: string): string {
 
 const ASTRO_CLI = "node_modules/astro/bin/astro.mjs";
 
+/**
+ * The Astro config the image starts a site with (`preview-config/`), from the
+ * site directory: Astro joins `--config` to it, so the path must be relative.
+ */
+export const PREVIEW_CONFIG = "../.emdash-build/astro.config.mjs";
+
 /** The package.json fields that decide which dependencies are installed. */
 const DEPENDENCY_FIELDS = [
 	"dependencies",
@@ -110,7 +116,9 @@ export function preparedDependenciesCommand(scaffoldPath: string, sitePath: stri
  * Start the site's dev server, from the site directory. `pnpm dev` first
  * checks the installed packages against package.json and installs what is
  * missing, which takes seconds; a site whose package files are the scaffold's
- * has nothing to check, so Astro starts directly.
+ * has nothing to check, so Astro starts directly. A container of an older
+ * image has no preview config, and a site may keep its own under another name;
+ * both start with the site's own.
  */
 export function devServerCommand(scaffoldPath: string, env: Record<string, string> = {}): string {
 	const unchanged = (name: string) => `cmp -s ${shellQuote(`${scaffoldPath}/${name}`)} ${name}`;
@@ -118,9 +126,10 @@ export function devServerCommand(scaffoldPath: string, env: Record<string, strin
 	return [
 		...exports,
 		...OWN_VITE_CACHE,
+		`config=; if test -f ${PREVIEW_CONFIG} && test -f astro.config.mjs; then config="--config ${PREVIEW_CONFIG}"; fi`,
 		`if ${unchanged("package.json")} && ${unchanged("pnpm-lock.yaml")} && ` +
 			`cmp -s pnpm-lock.yaml node_modules/.pnpm/lock.yaml && test -f ${ASTRO_CLI}; then ` +
-			`exec node ${ASTRO_CLI} dev --host 0.0.0.0; fi`,
-		"exec pnpm dev --host 0.0.0.0",
+			`exec node ${ASTRO_CLI} dev --host 0.0.0.0 $config; fi`,
+		"exec pnpm dev --host 0.0.0.0 $config",
 	].join("\n");
 }
