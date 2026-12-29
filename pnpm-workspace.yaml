@@ -4,3 +4,10 @@ allowBuilds:
   sharp: true
   workerd: true
   protobufjs: false
+overrides:
+  # This Miniflare's own workerd fails the next request on a container connection whose first
+  # answer had no body, such as a 304: a preview reloaded in `pnpm dev` lost pictures and
+  # scripts. 1.20261223.1 is the first fixed release. Only local tools run it (`pnpm dev`, tests,
+  # `wrangler types`), never a deploy. Drop this once Miniflare brings that or later;
+  # test/dev-runtime.test.ts fails while the one it brings is older.
+  "miniflare@5.20261117.0-beta>workerd": 1.20261223.1
