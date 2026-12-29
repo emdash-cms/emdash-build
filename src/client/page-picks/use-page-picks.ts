@@ -15,8 +15,8 @@ export type PageSelection = ReturnType<typeof usePagePicks>;
 export interface OpenComment {
 	pick: PagePick;
 	text: string;
-	/** Where its thing is in the preview. */
-	rect: ThingRect;
+	/** Where its thing is in the preview, once the page has said so. */
+	rect?: ThingRect;
 	width: number;
 }
 
@@ -93,6 +93,12 @@ export function usePagePicks(projectId: string) {
 				return;
 			}
 			setOpen({ pick, rect, width, text: known?.comment ?? "" });
+		},
+		/** Back to a comment from its chip in the message box. */
+		reopen: (pick: PagePick) => {
+			setPicks(all);
+			setOpen({ pick, text: pick.comment ?? "", width: picks?.width ?? 0 });
+			setOn(true);
 		},
 		place: (rect: ThingRect) => setOpen((now) => now && { ...now, rect }),
 		write: (text: string) => setOpen((now) => now && { ...now, text }),

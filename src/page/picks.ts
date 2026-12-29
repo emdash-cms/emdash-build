@@ -150,7 +150,9 @@ function openPicks(post: (event: PicksEvent) => void) {
 
 	function drawShapes() {
 		const shapes: Shape[] = [];
-		const chosen = inSight([...found.keys()]);
+		// What is commented on again is picked already.
+		const byElement = new Map(inSight([...found.keys()]).map((named) => [named.el, named]));
+		const chosen = [...byElement.values()];
 		for (const named of chosen) shapes.push({ look: "picked", style: boxStyle(outlineOf(named)) });
 		if (lit && current?.el.isConnected && isInSight(current)) {
 			const { el } = current;
@@ -190,6 +192,7 @@ function openPicks(post: (event: PicksEvent) => void) {
 	function placeOpen() {
 		const named = view.open && found.get(view.open);
 		if (!named?.el.getClientRects().length) return;
+		if (view.reveal && !placed) bringIntoView(named);
 		const rect = inWindow(named);
 		const place = JSON.stringify(rect);
 		if (place !== placed) post({ type: "place", rect });
@@ -286,6 +289,7 @@ function openPicks(post: (event: PicksEvent) => void) {
 	return {
 		show(next: PicksView) {
 			view = next;
+			if (view.reveal) placed = "";
 			look();
 		},
 		close() {

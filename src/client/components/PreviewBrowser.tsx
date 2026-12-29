@@ -4,7 +4,7 @@ import { CaretDown } from "@phosphor-icons/react/CaretDown";
 import { CaretLeft } from "@phosphor-icons/react/CaretLeft";
 import { CaretRight } from "@phosphor-icons/react/CaretRight";
 import { Check } from "@phosphor-icons/react/Check";
-import { CursorClick } from "@phosphor-icons/react/CursorClick";
+import { Cursor } from "@phosphor-icons/react/Cursor";
 import { Desktop } from "@phosphor-icons/react/Desktop";
 import { DeviceMobile } from "@phosphor-icons/react/DeviceMobile";
 import { DeviceTablet } from "@phosphor-icons/react/DeviceTablet";
@@ -835,8 +835,15 @@ export function PreviewBrowser({
 	const picksView: PicksView = {
 		on: Boolean(picking?.on),
 		picked: (picking?.picks?.things ?? []).filter((pick) => pick.path === pagePath).map(asSeen),
-		...(comment ? { open: asSeen(comment.pick) } : {}),
+		...(comment ? { open: asSeen(comment.pick), reveal: !comment.rect } : {}),
 	};
+	// Asked for from the chat, it may be on another page.
+	const asked = selection?.open && !selection.open.rect ? selection.open.pick : undefined;
+	useEffect(() => {
+		if (!asked) return;
+		if (target === "live") setTarget("draft");
+		else if (asked.path !== pagePath) navigate(asked.path);
+	}, [asked, target]);
 	const picksShown = useRef(false);
 	useEffect(() => {
 		if (!frameOrigin || (!picksView.on && !picksShown.current)) return;
@@ -1028,17 +1035,17 @@ export function PreviewBrowser({
 					<button
 						type="button"
 						aria-pressed={picking.on}
-						title="Pick things on the page and say what to change"
+						aria-label="Point and comment"
+						title={picking.on ? "Stop commenting" : "Point at anything on the page to change it"}
 						disabled={!picking.on && (!buildComplete || !reportCount || previewBlocked)}
 						onClick={() => {
 							if (picking.on) return picking.turnOff();
 							picking.turnOn();
 							iframeRef.current?.focus();
 						}}
-						className="select-toggle"
+						className="icon-button point-toggle"
 					>
-						<CursorClick size={16} aria-hidden="true" />
-						Select
+						<Cursor size={17} weight={picking.on ? "fill" : "regular"} aria-hidden="true" />
 					</button>
 				) : null}
 

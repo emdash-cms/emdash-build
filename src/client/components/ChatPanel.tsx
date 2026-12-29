@@ -45,6 +45,7 @@ import {
 	readPicks,
 	withComments,
 	withoutComments,
+	type PagePick,
 	type PagePicks,
 } from "../../shared/page-picks.js";
 import { PickChips, SentPicks } from "../page-picks/PickChips.js";
@@ -134,6 +135,7 @@ export function ChatPanel({
 	onOpenDetails,
 	selectedDetailsId,
 	selection,
+	onOpenComment,
 }: {
 	chat: Chat;
 	status?: string;
@@ -157,6 +159,8 @@ export function ChatPanel({
 	selectedDetailsId?: string | null;
 	/** What is picked on the page for the next message. */
 	selection?: PageSelection;
+	/** Back to a comment on the page, where the page is beside the chat. */
+	onOpenComment?: (pick: PagePick) => void;
 }) {
 	const messages = useMemo(
 		() => withoutEmptyReplies(chat.messages, chat.isStreaming),
@@ -954,6 +958,7 @@ export function ChatPanel({
 							selection?.picks ? (
 								<PickChips
 									things={selection.picks.things}
+									onOpen={onOpenComment}
 									onRemove={(thing) => {
 										selection.remove(thing);
 										inputRef.current?.focus();

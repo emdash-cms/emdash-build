@@ -231,6 +231,21 @@ describe("pointing and pressing", () => {
 		expect(reported).toHaveLength(places + 1);
 	});
 
+	it("brings what the owner came back to into view, and outlines it once", async () => {
+		const thing = await pickAt(bunPrice);
+		const el = document.querySelector("#bun-price")!;
+		el.setAttribute("data-box", "860 5000 60 20");
+		const scrolled = vi.fn(() => el.setAttribute("data-box", "860 300 60 20"));
+		el.scrollIntoView = scrolled;
+		await show({ on: true, picked: [thing], open: thing });
+		expect(scrolled).not.toHaveBeenCalled();
+		await show({ on: true, picked: [thing], open: thing, reveal: true });
+		await frame();
+		expect(scrolled).toHaveBeenCalledOnce();
+		expect(reported.at(-1)).toMatchObject({ type: "place", rect: { top: 295 } });
+		expect(drawn("picked")).toHaveLength(1);
+	});
+
 	it("draws nothing for a thing that is scrolled out of its box", async () => {
 		const picked = [await pickAt(bunPrice)];
 		document.querySelector("#menu ul")!.setAttribute("style", "overflow:auto");

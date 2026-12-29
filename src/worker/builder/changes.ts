@@ -9,7 +9,7 @@ interface Change {
 }
 
 const BRIEF = "What you changed for the owner's last messages, oldest first.";
-const HOW_TO_PUT_BACK = `If they want something back as it was, use the exact old values: "was", or oldText. "No, not that" starts from the old values and tries something else. Otherwise leave these changes as they are.`;
+const HOW_TO_USE = `If they want something back as it was, use the exact old values: "was", or oldText. "No, not that" starts from the old values and tries something else. Otherwise leave these changes as they are. These are done already: the message above is a new request. When it asks for the same again, such as "a bit smaller", the last change was not enough, so go further from how it is now.`;
 const MAX_TURNS = 2;
 const MAX_SHOWN_CHARS = 30_000;
 const MAX_KEPT_CHARS = 50_000;
@@ -123,6 +123,6 @@ export class ChangeLog {
 				...(finished ? [] : ["You were stopped there, so it may be half done."]),
 			].join("\n");
 		});
-		return [BRIEF, HOW_TO_PUT_BACK, ...blocks.reverse()].join("\n\n");
+		return [BRIEF, HOW_TO_USE, ...blocks.reverse()].join("\n\n");
 	}
 }

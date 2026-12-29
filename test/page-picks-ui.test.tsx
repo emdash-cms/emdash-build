@@ -130,7 +130,7 @@ function pageLoads(path = "/") {
 	hear({ source: "emdash-preview", type: "state", path, title: "", links: [], doc: path });
 }
 
-const select = () => screen.findByRole("button", { name: "Select" });
+const pointer = () => screen.findByRole("button", { name: "Point and comment" });
 const box = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message EmDash" });
 const comment = () => screen.queryByRole<HTMLTextAreaElement>("textbox", { name: /^Comment on/ });
 /** What waits in the message box, each with what was said about it. */
@@ -153,21 +153,21 @@ async function openBuilder() {
 	pageLoads();
 	return user;
 }
-async function startSelecting() {
+async function startPointing() {
 	const user = await openBuilder();
-	await user.click(await select());
+	await user.click(await pointer());
 	return user;
 }
 
-describe("the Select button", () => {
+describe("the pointer button", () => {
 	it("waits for the first page, then gives the page the keyboard", async () => {
 		const user = userEvent.setup();
 		render(<App />);
-		expect(await select()).toHaveProperty("disabled", true);
+		expect(await pointer()).toHaveProperty("disabled", true);
 		await act(async () => {});
 		pageLoads();
-		await user.click(await select());
-		expect((await select()).getAttribute("aria-pressed")).toBe("true");
+		await user.click(await pointer());
+		expect((await pointer()).getAttribute("aria-pressed")).toBe("true");
 		expect(document.activeElement).toBe(frame());
 	});
 
@@ -175,9 +175,9 @@ describe("the Select button", () => {
 		const user = await openBuilder();
 		pageLoads("/about");
 		expect(posted).toEqual([]);
-		await user.click(await select());
+		await user.click(await pointer());
 		expect(posted).toEqual([{ on: true, picked: [] }]);
-		await user.click(await select());
+		await user.click(await pointer());
 		expect(posted.at(-1)).toEqual({ on: false, picked: [] });
 		const told = posted.length;
 		pageLoads("/");
@@ -188,7 +188,7 @@ describe("the Select button", () => {
 		narrow = true;
 		render(<App />);
 		await act(async () => {});
-		expect(screen.queryByRole("button", { name: "Select" })).toBeNull();
+		expect(screen.queryByRole("button", { name: "Point and comment" })).toBeNull();
 	});
 });
 
@@ -200,10 +200,10 @@ async function say(user: ReturnType<typeof userEvent.setup>, thing: PageThing, w
 
 describe("commenting on the page", () => {
 	it("opens a box beside what was pressed, and Enter attaches the comment", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		press(price);
 		expect(document.activeElement).toBe(comment());
-		expect(posted.at(-1)).toEqual({ on: true, picked: [], open: price });
+		expect(posted.at(-1)).toEqual({ on: true, picked: [], open: price, reveal: false });
 		await user.keyboard("Make it £4{Enter}");
 		expect(comment()).toBeNull();
 		expect(attached()).toEqual([["Cardamom bun, price", "Make it £4"]]);
@@ -212,11 +212,11 @@ describe("commenting on the page", () => {
 	});
 
 	it("takes as many as you like, and never tells the page what was said", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		await say(user, price, "Make it £4");
 		press(headline);
 		await user.type(comment()!, "Shorter");
-		await user.click(screen.getByRole("button", { name: "Add" }));
+		await user.click(screen.getByRole("button", { name: "Add to chat" }));
 		expect(attached()).toEqual([
 			["Cardamom bun, price", "Make it £4"],
 			["Headline", "Shorter"],
@@ -227,7 +227,7 @@ describe("commenting on the page", () => {
 	});
 
 	it("keeps what was typed when the next thing is pressed, and drops an empty box", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		press(price);
 		await user.type(comment()!, "Make it £4");
 		press(headline);
@@ -237,7 +237,7 @@ describe("commenting on the page", () => {
 	});
 
 	it("shows what was said when a thing is pressed again, to change it", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		await say(user, price, "Make it £4");
 		press(price);
 		expect(comment()!.value).toBe("Make it £4");
@@ -247,7 +247,7 @@ describe("commenting on the page", () => {
 	});
 
 	it("attaches a thing without a comment, for words in the message box", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		press(price);
 		await user.keyboard("{Enter}");
 		expect(attached()).toEqual([["Cardamom bun, price"]]);
@@ -256,21 +256,50 @@ describe("commenting on the page", () => {
 		expect(sent()).toEqual([["Make this £4", [undefined]]]);
 	});
 
-	it("closes the box with Escape, then stops selecting, and keeps what is attached", async () => {
-		const user = await startSelecting();
+	it("closes the box with Escape, then stops pointing, and keeps what is attached", async () => {
+		const user = await startPointing();
 		await say(user, price, "Make it £4");
 		press(headline);
 		await user.type(comment()!, "Never mind{Escape}");
 		expect(comment()).toBeNull();
 		expect(document.activeElement).toBe(frame());
-		expect((await select()).getAttribute("aria-pressed")).toBe("true");
+		expect((await pointer()).getAttribute("aria-pressed")).toBe("true");
 		page({ type: "escape" });
-		expect((await select()).getAttribute("aria-pressed")).toBe("false");
+		expect((await pointer()).getAttribute("aria-pressed")).toBe("false");
 		expect(attached()).toEqual([["Cardamom bun, price", "Make it £4"]]);
 	});
 
+	it("goes back to a comment from its chip, on whichever page it is", async () => {
+		const user = await startPointing();
+		await say(user, price, "Make it £4");
+		await say(user, headline, "Shorter");
+		await user.click(await pointer());
+		await user.click(
+			screen.getByRole("button", { name: "Change your comment on Cardamom bun, price" }),
+		);
+		expect(comment()!.value).toBe("Make it £4");
+		expect(document.activeElement).toBe(comment());
+		expect(posted.at(-1)).toEqual({
+			on: true,
+			picked: [price, headline],
+			open: price,
+			reveal: true,
+		});
+		hear(picksEvent({ type: "place", rect }));
+		expect(posted.at(-1)).toMatchObject({ open: price, reveal: false });
+		await user.type(comment()!, "!{Enter}");
+		expect(attached()[0]).toEqual(["Cardamom bun, price", "Make it £4!"]);
+
+		pageLoads("/about");
+		expect(posted.at(-1)).toEqual({ on: true, picked: [] });
+		await user.click(screen.getByRole("button", { name: "Change your comment on Headline" }));
+		expect(comment()!.value).toBe("Shorter");
+		pageLoads("/");
+		expect(posted.at(-1)).toMatchObject({ open: headline, reveal: true });
+	});
+
 	it("ignores what nobody pressed", async () => {
-		await startSelecting();
+		await startPointing();
 		act(() => box().focus());
 		hear(picksEvent({ type: "pick", thing: price, rect }));
 		expect(comment()).toBeNull();
@@ -280,7 +309,7 @@ describe("commenting on the page", () => {
 	});
 
 	it("keeps comments from more than one page, and over a reload of the builder", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		await say(user, price, "Make it £4");
 		pageLoads("/about");
 		expect(posted.at(-1)).toEqual({ on: true, picked: [] });
@@ -293,7 +322,7 @@ describe("commenting on the page", () => {
 
 describe("sending", () => {
 	it("sends every comment with one Enter, and shows them in the chat", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		await say(user, price, "Make it £4");
 		await say(user, headline, "Shorter");
 		await user.keyboard("{Enter}");
@@ -319,7 +348,7 @@ describe("sending", () => {
 	});
 
 	it("takes along what is still in the open box, and the words in the message box", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		await user.type(box(), "Thanks!");
 		press(price);
 		await user.type(comment()!, "Make it £4");
@@ -330,7 +359,7 @@ describe("sending", () => {
 	});
 
 	it("keeps each message with comments apart while a turn runs, and joins plain ones", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		await user.type(box(), "Warmer colours{Enter}");
 		await say(user, price, "Make it £4");
 		await user.keyboard("{Enter}");
@@ -349,7 +378,7 @@ describe("sending", () => {
 	});
 
 	it("gives back the words and the comments when the message is refused", async () => {
-		const user = await startSelecting();
+		const user = await startPointing();
 		builder.refuse = "This project is being restored.";
 		await say(user, price, "Make it £4");
 		await user.type(box(), "Thanks!{Enter}");

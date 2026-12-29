@@ -1809,6 +1809,15 @@ function AppInner({
 										onOpenDetails={selectDetails}
 										selectedDetailsId={detailsMessage?.id ?? detailsId}
 										selection={selection}
+										onOpenComment={
+											compact
+												? undefined
+												: (pick) => {
+														if (previewCollapsed) showPreview();
+														selectPreviewTab("site");
+														selection.reopen(pick);
+													}
+										}
 									/>
 								</div>
 							)}

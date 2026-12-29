@@ -1,5 +1,5 @@
 /**
- * Picking things on the page: with Select on, the owner presses something in the preview and
+ * Picking things on the page: with the pointer on, the owner presses something in the preview and
  * comments on it there. Each one waits in the message box, and their next message carries them all.
  */
 import { PREVIEW_BRIDGE_SOURCE, PREVIEW_COMMAND_SOURCE } from "./preview-navigation.js";
@@ -56,6 +56,8 @@ export interface PicksView {
 	picked: PageThing[];
 	/** What the owner is commenting on. The page says where it is, and again when it moves. */
 	open?: PageThing;
+	/** Bring it into view: the owner came back to it from the chat. */
+	reveal?: boolean;
 }
 
 export type PicksEvent =

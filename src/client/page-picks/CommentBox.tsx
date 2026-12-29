@@ -1,3 +1,4 @@
+import { Check } from "@phosphor-icons/react/Check";
 import { useLayoutEffect, useRef, type KeyboardEvent } from "react";
 import { MAX_COMMENT_LENGTH, type ThingRect } from "../../shared/page-picks.js";
 import type { OpenComment, PageSelection } from "./use-page-picks.js";
@@ -46,10 +47,12 @@ export function CommentBox({
 		const card = box.current;
 		const view = card?.offsetParent;
 		if (!card || !view) return;
+		const size = { width: view.clientWidth, height: view.clientHeight };
+		const nowhere = { left: (size.width - card.offsetWidth) / 2, top: size.height };
 		const at = placeBox(
-			rect,
+			rect ?? { ...nowhere, width: 0, height: 0 },
 			{ width: card.offsetWidth, height: card.offsetHeight },
-			{ width: view.clientWidth, height: view.clientHeight },
+			size,
 		);
 		card.style.translate = `${at.left}px ${at.top}px`;
 	};
@@ -88,6 +91,7 @@ export function CommentBox({
 			role="dialog"
 			aria-label={`Comment on ${pick.name}`}
 			className="comment-box"
+			data-placed={Boolean(rect)}
 			onKeyDown={onKeyDown}
 		>
 			<textarea
@@ -99,8 +103,15 @@ export function CommentBox({
 				aria-label={`Comment on ${pick.name}`}
 				onChange={(event) => selection.write(event.target.value)}
 			/>
-			<button type="button" className="ink-button" onClick={selection.attach}>
-				Add
+			<button
+				type="button"
+				className="comment-done"
+				data-ready={Boolean(text.trim())}
+				onClick={selection.attach}
+				aria-label="Add to chat"
+				title="Add to chat"
+			>
+				<Check size={17} weight="bold" aria-hidden="true" />
 			</button>
 		</div>
 	);

@@ -1,13 +1,16 @@
-import { CursorClick } from "@phosphor-icons/react/CursorClick";
+import { Cursor } from "@phosphor-icons/react/Cursor";
 import { X } from "@phosphor-icons/react/X";
 import type { PagePick } from "../../shared/page-picks.js";
 
 /** What is picked on the page, waiting in the message box. */
 export function PickChips({
 	things,
+	onOpen,
 	onRemove,
 }: {
 	things: readonly PagePick[];
+	/** Left out where the page is not beside the chat. */
+	onOpen?: (thing: PagePick) => void;
 	onRemove: (thing: PagePick) => void;
 }) {
 	return (
@@ -17,17 +20,21 @@ export function PickChips({
 		>
 			{things.map((thing, index) => (
 				<li key={index} className="pick-chip">
-					<CursorClick size={13} className="shrink-0" aria-hidden="true" />
-					<span className="pick-name" title={thing.name}>
-						{thing.name}
-					</span>
-					{thing.comment ? (
-						<span className="pick-comment" title={thing.comment}>
-							{thing.comment}
-						</span>
-					) : null}
 					<button
 						type="button"
+						className="pick-open"
+						disabled={!onOpen}
+						onClick={() => onOpen?.(thing)}
+						aria-label={`Change your comment on ${thing.name}`}
+						title={[thing.name, thing.comment].filter(Boolean).join("\n")}
+					>
+						<Cursor size={13} weight="fill" className="shrink-0" aria-hidden="true" />
+						<span className="pick-name">{thing.name}</span>
+						{thing.comment ? <span className="pick-comment">{thing.comment}</span> : null}
+					</button>
+					<button
+						type="button"
+						className="pick-remove"
 						onClick={() => onRemove(thing)}
 						aria-label={`Remove ${thing.name}`}
 						title="Remove"
@@ -47,7 +54,7 @@ export function SentPicks({ things }: { things: readonly PagePick[] }) {
 			{things.map(({ name, comment }, index) => (
 				<li key={index} className="min-w-0">
 					<span className="flex min-w-0 items-center gap-1 text-xs text-text-tertiary">
-						<CursorClick size={12} className="shrink-0" aria-hidden="true" />
+						<Cursor size={12} className="shrink-0" aria-hidden="true" />
 						<span className="truncate" title={name}>
 							{name}
 						</span>
