@@ -92,7 +92,15 @@ function site() {
 			callTool: async ({ name, arguments: args }: { name: string; arguments: any }) => {
 				if (broken.has(name)) return { isError: true, content: [{ type: "text", text: "No." }] };
 				if (name === "content_update") Object.assign(bun, args.data);
-				const item = { id: "bun", status: "published", data: { ...bun } };
+				const item = {
+					id: "bun",
+					status: "published",
+					data: { ...bun },
+					// Its new version waits to be published.
+					...(broken.has("content_publish") && name === "content_update"
+						? { liveRevisionId: "live", draftRevisionId: "draft" }
+						: {}),
+				};
 				const reply = name.startsWith("content_") ? { item, _rev: "rev-1" } : { items: [] };
 				return { content: [{ type: "text", text: JSON.stringify(reply) }] };
 			},
@@ -312,6 +320,23 @@ describe("putting something back from the chat", () => {
 			expect(brief).toContain("You did: write_file (too long to show)");
 			expect(brief.length).toBeLessThan(35_000);
 			expect(brief).toMatch(/run_cms_script","failed":true/);
+		});
+	});
+
+	it("says an update was saved when only publishing it failed", async () => {
+		const bodies = gateway(setPrice("3.80"), validate, looked, "It is saved.", "Nothing to do.");
+		const world = site();
+		world.broken.add("content_publish");
+		await runInDurableObject(await builder(), async (agent) => {
+			world.open(agent);
+			await sendTurn(agent, guest, message("a", "Make the bun cheaper"));
+			await settled(agent);
+			await sendTurn(agent, guest, message("b", "Thanks"));
+			await settled(agent);
+			const brief = lastText(bodies.at(-1));
+			expect(brief).toContain('"was":{"data":{"price":"4.20"}}');
+			expect(brief).toContain("not confirmed live");
+			expect(brief).not.toContain('"failed":true');
 		});
 	});
 });

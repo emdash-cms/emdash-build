@@ -1,5 +1,5 @@
 import { jsonSchema, type ToolSet } from "ai";
-import { mutationKey, type MutationScope } from "../../build-convergence.js";
+import { mutationKey, UnsentWriteError, type MutationScope } from "../../build-convergence.js";
 import type { SiteSync } from "../../cms-script.js";
 import type { Replacing } from "../../tools.js";
 import {
@@ -114,7 +114,6 @@ export function buildMcpTools(
 				const key = mutates ? mutationKey(t.name, normalized.args) : undefined;
 				const entityFailureKey = contentMutationFailureKey(t.name, normalized.args);
 				const executeCall = async () => {
-					if (replacing) await keepOld(cms, t.name, normalized.args, replacing, abortSignal);
 					if (t.name === "content_update") {
 						const unsafe = await checkUpdateDraft(cms, normalized.args, abortSignal);
 						if (unsafe) {
@@ -128,6 +127,7 @@ export function buildMcpTools(
 							return unsafe.result;
 						}
 					}
+					if (replacing) await keepOld(cms, t.name, normalized.args, replacing, abortSignal);
 					const currentMeta = cms.find(t.name);
 					if (!currentMeta) {
 						return { success: false, error: `${t.name} is reconnecting. Try again shortly.` };
@@ -324,6 +324,7 @@ const READS_OLD: Record<string, readonly [tool: string, ...args: string[]]> = {
 	byline_update: ["byline_get", "id"],
 };
 
+/** Reports what a write replaces. A read that fails never holds up the write. */
 async function keepOld(
 	cms: CmsClient,
 	name: string,
@@ -335,10 +336,11 @@ async function keepOld(
 	const get = cms.find(tool);
 	if (!get) return;
 	const where = Object.fromEntries(keys.flatMap((key) => (args[key] ? [[key, args[key]]] : [])));
-	const read = await cms.call(get, where, abortSignal);
-	if (read.status !== "ok") return;
-	const old = mcpResultJson(read.result);
 	const at = [name.split("_")[0], ...Object.values(where)].join("/");
+	const read = await cms.call(get, where, abortSignal, 1).catch(() => undefined);
+	if (abortSignal?.aborted) throw new UnsentWriteError(abortSignal.reason);
+	if (read?.status !== "ok") return replacing(at, "not known");
+	const old = mcpResultJson(read.result);
 	replacing(at, name === "content_update" ? oldValues(args, old) : old);
 }
 

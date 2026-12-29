@@ -1715,6 +1715,7 @@ export function createTools(
 						} catch (error) {
 							if (isSandboxInterruption(error)) throw error;
 							// A missing/unreadable destination is handled by the write below.
+							callbacks.replacing?.(path, isSandboxFileNotFound(error) ? null : "not known");
 						}
 						return {
 							changed: true as const,

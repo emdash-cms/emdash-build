@@ -410,6 +410,27 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		expect(result.stderr).toContain("Unable to render RichText because it is undefined!");
 	});
 
+	it.each([
+		["that a new file was not there", "FileNotFoundError: File not found: about.md", null],
+		["that the old text is not known", "Permission denied", "not known"],
+	])("reports %s before writing it", async (_, reason, was) => {
+		const seen: unknown[] = [];
+		const sandbox = {
+			readFile: async () => Promise.reject(new Error(reason)),
+			writeFile: async () => {
+				seen.push("written");
+				return { success: true };
+			},
+		};
+		const tools = createTools(
+			sandbox as never,
+			{ ...toolCallbacks(), replacing: (...old: unknown[]) => seen.push(old) } as never,
+		);
+		const write = tools.write_file.execute as (input: object) => Promise<unknown>;
+		void write({ path: "src/pages/about.astro", content: "About" });
+		await vi.waitFor(() => expect(seen).toEqual([["src/pages/about.astro", was], "written"]));
+	});
+
 	it("retries a safe read once the stopped container is restored", async () => {
 		const interrupted = new Error(NOT_RUNNING);
 		const oldSandbox = { readFile: vi.fn(async () => Promise.reject(interrupted)) };

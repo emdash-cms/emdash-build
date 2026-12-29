@@ -13,7 +13,7 @@ import { schemaPlanInput } from "../src/worker/builder/cms/schema-contract.js";
 import { buildSchemaPlanTool, regenerateSiteTypes } from "../src/worker/builder/cms/schema-plan.js";
 import type { RunSandboxRead, TypegenSandbox } from "../src/worker/builder/cms/site.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { BuildConvergence } from "../src/worker/build-convergence.js";
+import { BuildConvergence, UnsentWriteError } from "../src/worker/build-convergence.js";
 import { McpToolFailureGuard } from "../src/worker/mcp-tool-guard.js";
 import type { BuilderAgent } from "../src/worker/agent.js";
 
@@ -1763,6 +1763,42 @@ describe("content_update follow-ups", () => {
 		await tools[write]!.execute(input, toolOptions);
 		expect(seen).toEqual([[at, { title: "before" }]]);
 		expect(state).toEqual({ title: "after" });
+	});
+
+	it("still makes a change when what it replaces cannot be read", async () => {
+		const harness = createCmsHarness(["settings_update", "settings_get"]);
+		const calls: string[] = [];
+		harness.respond = async (name) => {
+			calls.push(name);
+			if (name === "settings_get") throw new Error("The site is restarting.");
+			return mcpJson({ tagline: "Bread" });
+		};
+		const seen: unknown[] = [];
+		const tools = harness.direct(new McpToolFailureGuard(), new BuildConvergence(), (...old) =>
+			seen.push(old),
+		);
+		await tools.settings_update!.execute({ tagline: "Bread" }, toolOptions);
+		expect(calls).toEqual(["settings_get", "settings_update"]);
+		expect(seen).toEqual([["settings", "not known"]]);
+	});
+
+	it("says a change was not sent when it is stopped while reading what it replaces", async () => {
+		const harness = createCmsHarness(["settings_update", "settings_get"]);
+		const stop = new AbortController();
+		const calls: string[] = [];
+		harness.respond = async (name) => {
+			calls.push(name);
+			stop.abort(new Error("Stopped"));
+			throw stop.signal.reason;
+		};
+		const tools = harness.direct(new McpToolFailureGuard(), new BuildConvergence(), () => {});
+		await expect(
+			tools.settings_update!.execute(
+				{ tagline: "Bread" },
+				{ ...toolOptions, abortSignal: stop.signal },
+			),
+		).rejects.toBeInstanceOf(UnsentWriteError);
+		expect(calls).toEqual(["settings_get"]);
 	});
 
 	it("refuses to edit a published entry with a pending draft or schedule", async () => {

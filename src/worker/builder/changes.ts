@@ -9,7 +9,7 @@ interface Change {
 }
 
 const BRIEF = "What you changed for the owner's last messages, oldest first.";
-const HOW_TO_USE = `If they want something back as it was, use the exact old values: "was", or oldText. "No, not that" starts from the old values and tries something else. Otherwise leave these changes as they are. These are done already: the message above is a new request. When it asks for the same again, such as "a bit smaller", the last change was not enough, so go further from how it is now.`;
+const HOW_TO_USE = `If they want something back as it was, use the exact old values: "was", or oldText. Where that is "not known", say so instead of guessing. "No, not that" starts from the old values and tries something else. Otherwise leave these changes as they are. These are done already: the message above is a new request. When it asks for the same again, such as "a bit smaller", the last change was not enough, so go further from how it is now.`;
 const MAX_TURNS = 2;
 const MAX_SHOWN_CHARS = 30_000;
 const MAX_KEPT_CHARS = 50_000;
@@ -54,8 +54,14 @@ export class ChangeLog {
 	changed(tool: string, input: unknown, output: unknown) {
 		if (CHANGES_NO_PAGE.has(tool)) return;
 		// A script fails as a whole when one of its calls does, and logs the ones that worked.
-		const { success, log = [] } = (output ?? {}) as { success?: boolean; log?: { ok: boolean }[] };
-		const failed = success === false && !log.some(({ ok }) => ok);
+		const {
+			success,
+			changed,
+			log = [],
+		} = (output ?? {}) as { success?: boolean; changed?: boolean; log?: { ok: boolean }[] };
+		// An update can be saved and still not be live.
+		const isSaved = tool === "content_update" && changed;
+		const failed = success === false && !isSaved && !log.some(({ ok }) => ok);
 		const call: Change = { tool, ...(failed ? { failed } : {}) };
 		const isWrite = tool.startsWith("write_");
 		const change: Change = {
@@ -65,7 +71,7 @@ export class ChangeLog {
 			...(this.old.length ? { replaced: this.old } : {}),
 			...(tool === "exec"
 				? { result: "What this changed, if anything, is not known." }
-				: isWrite || tool.startsWith("edit_") || tool === "content_update"
+				: success !== false && (isWrite || tool.startsWith("edit_") || tool === "content_update")
 					? {}
 					: { result: output }),
 		};
