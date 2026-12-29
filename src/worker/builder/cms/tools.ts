@@ -12,7 +12,7 @@ import {
 } from "../../cms-script.js";
 import type { ImageSources } from "../../image-sources.js";
 import { McpToolFailureGuard } from "../../mcp-tool-guard.js";
-import { createMediaTools } from "../../tools.js";
+import { createMediaTools, type Replacing } from "../../tools.js";
 import type { TurnMetrics } from "../../turn-metrics.js";
 import { buildBlockEvolutionTools } from "./blocks.js";
 import { buildContentBatchTool } from "./content-batch.js";
@@ -23,6 +23,7 @@ import type { CmsToolContext, RunSandboxRead } from "./site.js";
 export { validateLiveBlockContracts } from "./blocks.js";
 
 interface ScriptOptions extends CmsToolContext {
+	replacing?: Replacing;
 	metrics?: TurnMetrics;
 	abortSignal: AbortSignal;
 	unsplashAccessKey?: string;
@@ -43,7 +44,7 @@ export async function createCmsTools(options: CmsToolOptions): Promise<ToolSet> 
 	const { cms, convergence, sync, log, loader, scriptsEnabled } = options;
 	const failureGuard = new McpToolFailureGuard();
 	const direct = {
-		...buildMcpTools(cms, failureGuard, convergence, sync, log),
+		...buildMcpTools(cms, failureGuard, convergence, sync, log, { replacing: options.replacing }),
 		...buildSchemaPlanTool(options),
 		...buildBlockEvolutionTools(options),
 		...buildContentBatchTool(options),
@@ -82,7 +83,10 @@ export function buildCmsScriptTool(
 						onActivity: () => progress.set("Updating content..."),
 					});
 					const inner: ToolSet = {
-						...buildMcpTools(cms, failureGuard, scope, deferred, log, { quiet: true }),
+						...buildMcpTools(cms, failureGuard, scope, deferred, log, {
+							quiet: true,
+							replacing: options.replacing,
+						}),
 						...createMediaTools({
 							mutations: {
 								...scope,

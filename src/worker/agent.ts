@@ -1,7 +1,9 @@
 import { Sessions } from "agents/sessions";
-import type { UIMessage } from "ai";
+import type { ToolSet, UIMessage } from "ai";
 import { BuilderHarness, BUILD_STEP_CAP } from "./builder/harness.js";
 import { BuilderInbox, digest, type Turn, type Phase } from "./builder/inbox.js";
+import { NoteTurn } from "./builder/notes.js";
+import { ANSWER_NOTE_TOOL, readSentNotes } from "../shared/page-notes.js";
 import {
 	createBuilderReplyUpdate,
 	finishInterruptedReply,
@@ -45,6 +47,7 @@ import {
 	stripR2FromWrangler,
 	ensureBuilderViteConfig,
 	previewScreenshotCommand,
+	type PreviewView,
 	readFilesFromSandbox,
 	type DeployResult,
 } from "./tools.js";
@@ -2539,13 +2542,13 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	 * loopback so external fonts or services cannot stall `Page.navigate`; set
 	 * the viewport after launch so that network containment remains available.
 	 */
-	private async capturePreview(signal?: AbortSignal): Promise<PreviewShot> {
+	private async capturePreview(signal?: AbortSignal, view?: PreviewView): Promise<PreviewShot> {
 		if (!this.state.siteReady) return { ok: false, error: "The preview isn't ready yet." };
 		const outPath = "/tmp/emdash-preview.png";
 		try {
 			const shot = await this.runSandboxRead((sandbox) => {
 				const browserSession = `preview-${crypto.randomUUID().slice(0, 8)}`;
-				return sandbox.exec(previewScreenshotCommand(browserSession, outPath), {
+				return sandbox.exec(previewScreenshotCommand(browserSession, outPath, view), {
 					timeout: 90000,
 					signal,
 				});
@@ -4606,12 +4609,15 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			this.setState({ ...this.state, buildStarted: true, initialBuildInFlight: true });
 			this.markMilestone("buildStarting");
 		}
-		const content =
+		const opening =
 			turn.step.kind === "setup" ||
-			(turn.userId === turn.generationId && turn.step.kind === "running")
-				? "Build the site from the opening brief."
-				: userContent(input);
-		const result = await this.runPhase(turn, phase, content, signal, gate);
+			(turn.userId === turn.generationId && turn.step.kind === "running");
+		const sent = opening ? undefined : readSentNotes(input.metadata);
+		const notes = sent && new NoteTurn(this.ctx.storage.sql, turn.id, sent.items);
+		const content = opening
+			? "Build the site from the opening brief."
+			: [...userContent(input), ...(notes ? [{ type: "text" as const, text: notes.brief() }] : [])];
+		const result = await this.runPhase(turn, phase, content, signal, gate, notes);
 		return this.finishBuild(turn, phase, {
 			...result,
 			text: result.result.text ?? "",
@@ -4711,6 +4717,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		input: Parameters<BuilderHarness["run"]>[0],
 		signal: AbortSignal,
 		gate?: SiteGate,
+		notes?: NoteTurn,
 	) {
 		const resuming = turn.step.kind === "running";
 		const id = turn.id + "." + phase;
@@ -4729,7 +4736,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						instructions: buildInterviewPrompt(),
 						tools: { ask_questions: createAskQuestionsTool() },
 					}
-				: await this.buildActions(metrics, convergence, signal, phase === "initial-build");
+				: await this.buildActions(metrics, convergence, signal, phase === "initial-build", notes);
 		const cursor =
 			turn.step.kind === "running"
 				? turn.step.afterEntryId
@@ -4746,6 +4753,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					phase,
 					metrics,
 					convergence,
+					notes,
 					signal,
 					generationId: turn.generationId,
 					enter: async (signal) => {
@@ -4776,7 +4784,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 							this.setInitialGenerationStatus(checked ? "checking" : "building");
 					},
 
-					capture: (signal) => this.capturePreview(signal),
+					capture: (signal) => this.capturePreview(signal, notes?.items[0]),
 					planningContext: () =>
 						this.messages
 							.filter((m) => m.role === "user")
@@ -4875,6 +4883,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		convergence: BuildConvergence,
 		buildAbortSignal: AbortSignal,
 		tracksInitialBuild: boolean,
+		notes?: NoteTurn,
 	) {
 		const live = this.getMcpServers().tools;
 		if (live.length) {
@@ -4908,7 +4917,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						),
 					].slice(-3),
 				offerClone: () => this.offerClone(),
-				capturePreview: () => this.capturePreview(buildAbortSignal),
+				capturePreview: () => this.capturePreview(buildAbortSignal, notes?.items[0]),
+				replacing: notes?.replacing,
 				savePreviewThumbnail: (shotId, shot) =>
 					this.preview.saveThumbnail(shotId, shot, this.state.initialGeneration?.previewShotId),
 				runSandboxRead: (operation) => this.runSandboxRead(operation, buildAbortSignal),
@@ -4934,6 +4944,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			cms,
 			convergence,
 			metrics,
+			replacing: notes?.replacing,
 			abortSignal: buildAbortSignal,
 			sync: {
 				refreshPreview: () =>
@@ -4954,7 +4965,12 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			availableToolNames: Object.keys(sandboxTools),
 			log: (text) => this.sendConsole(text),
 		});
-		const tools = { ...sandboxTools, ...cmsTools };
+		const tools: ToolSet = { ...sandboxTools, ...cmsTools };
+		if (notes) {
+			tools[ANSWER_NOTE_TOOL] = notes.tool();
+			// What a shell command changed cannot be put back.
+			delete tools.exec;
+		}
 		const initialScaffoldContext = tracksInitialBuild
 			? await this.loadInitialScaffoldContext()
 			: undefined;

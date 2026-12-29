@@ -23,6 +23,8 @@ import { SerialTaskQueue } from "./serial-task-queue.js";
 import type { BlockRendererValidationResult } from "./block-renderer-validation.js";
 import type { PublicSiteAuditResult } from "./public-site-audit.js";
 import { isSandboxInterruption, RESTORED, type SandboxOps } from "./sandbox-ops.js";
+import { siteRoutePath } from "./site-dev-routes.js";
+import { normalizePreviewPath, previewDocumentPath } from "../shared/preview-navigation.js";
 
 /** Base path for the scaffolded site inside the sandbox */
 export const SITE_PATH = "/home/user/site";
@@ -828,7 +830,12 @@ export function stripWorkerEntry(src: string): string {
 	return src.replace(/export\s*{\s*default\s*,\s*PluginBridge\s*}/, "export { default }");
 }
 
+/** Told what a change replaces, just before it does: a file's text, or an entry's old values. */
+export type Replacing = (at: string, was: unknown) => void;
+
 interface ToolCallbacks {
+	/** Kept while the owner may ask for a change back. Edits need none: the call holds the old text. */
+	replacing?: Replacing;
 	/** Refresh the durable HTML snapshot, then reload the preview iframe. */
 	reloadPreview: () => Promise<void>;
 	/** Persist the site after a successful mutation, before another tool runs. */
@@ -1108,14 +1115,38 @@ const IN_VIEW_IMAGES_SETTLED =
 	"[...document.images].every((image) => image.complete || !image.getClientRects().length || " +
 	"image.getBoundingClientRect().top >= innerHeight || image.getBoundingClientRect().left >= innerWidth))";
 
-/** Screenshot the dev server's home page from inside the container, in a session of its own. */
-export function previewScreenshotCommand(session: string, outPath: string): string {
+/** As many pixels as 1024 by 640, whatever the width. */
+const SHOT_PIXELS = 1024 * 640;
+
+export interface PreviewView {
+	path: string;
+	width: number;
+}
+
+/** Screenshot a page of the dev server from inside the container, in a session of its own. */
+export function previewScreenshotCommand(
+	session: string,
+	outPath: string,
+	view: PreviewView = { path: "/", width: 1024 },
+): string {
+	const width = Math.min(1280, Math.max(320, Math.round(view.width)));
+	const height = Math.min(900, Math.floor(SHOT_PIXELS / width));
 	return (
 		`AGENT_BROWSER_DEFAULT_TIMEOUT=45000 AGENT_BROWSER_ARGS=--disable-dev-shm-usage agent-browser --session ${session} ` +
 		`--allowed-domains localhost,127.0.0.1 ` +
-		`batch 'open http://127.0.0.1:4321/' 'set viewport 1024 640' 'wait --fn "${IN_VIEW_IMAGES_SETTLED}"' ` +
+		`batch 'open http://127.0.0.1:4321${shotPath(view.path)}' 'set viewport ${width} ${height}' 'wait --fn "${IN_VIEW_IMAGES_SETTLED}"' ` +
 		`'screenshot ${outPath}' 'close'`
 	);
+}
+
+/**
+ * A page's path as the screenshot's shell command can hold it. The browser sent
+ * it, and from inside the container EmDash's own routes can reset the site.
+ */
+function shotPath(path: string): string {
+	const page = previewDocumentPath(normalizePreviewPath(path) ?? "/");
+	const route = siteRoutePath(new URL(`http://localhost${page}`));
+	return !route || route.toLowerCase().startsWith("/_emdash") ? "/" : page.replaceAll("'", "%27");
 }
 
 /** Undefined when the digest cannot be computed. */
@@ -1669,6 +1700,7 @@ export function createTools(
 					async () => {
 						try {
 							const existing = await currentSandbox().readFile(fullPath, { encoding: "utf-8" });
+							callbacks.replacing?.(path, existing.success ? existing.content : null);
 							if (existing.success && existing.content === content) {
 								return {
 									changed: false as const,
@@ -1808,6 +1840,7 @@ export function createTools(
 							};
 						}
 
+						for (const file of changed) callbacks.replacing?.(file.path, file.original ?? null);
 						return {
 							changed: true as const,
 							operation: async () => {
