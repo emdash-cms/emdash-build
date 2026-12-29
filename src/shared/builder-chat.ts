@@ -1,4 +1,5 @@
 import type { FileUIPart, ReasoningUIPart, TextUIPart, UIMessage } from "ai";
+import { readPicks } from "./page-picks.js";
 
 export const MAX_CHAT_PHOTOS = 4;
 export const MAX_CHAT_PHOTO_URL_LENGTH = 1_200_000;
@@ -108,14 +109,21 @@ function readUserMessage(value: unknown): BuilderUserMessage | undefined {
 		}
 	}
 	if (!hasText || parts.length > MAX_CHAT_PHOTOS + 1) return;
-	const questionnaire = object(message.metadata)?.questionnaire;
+	const metadata = object(message.metadata);
+	const questionnaire = metadata?.questionnaire;
+	const picks = readPicks(metadata);
+	if (metadata?.picks !== undefined && !picks) return;
+	const saved = {
+		...(object(questionnaire) && JSON.stringify(questionnaire).length <= 32_000
+			? { questionnaire }
+			: {}),
+		...(picks ? { picks } : {}),
+	};
 	return {
 		id: message.id,
 		role: "user",
 		parts,
-		...(object(questionnaire) && JSON.stringify(questionnaire).length <= 32_000
-			? { metadata: { questionnaire } }
-			: {}),
+		...(Object.keys(saved).length ? { metadata: saved } : {}),
 	};
 }
 

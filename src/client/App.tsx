@@ -41,6 +41,7 @@ import {
 	type ProjectSummary,
 } from "./components/ProjectSidebar.js";
 import { PublishPanel } from "./components/PublishPanel.js";
+import { usePagePicks } from "./page-picks/use-page-picks.js";
 import { AccountControl } from "./components/AccountControl.js";
 import { AppearanceControl } from "./components/AppearanceControl.js";
 import { AuthComplete } from "./components/AuthComplete.js";
@@ -954,6 +955,7 @@ function AppInner({
 		historyUrl: `/agents/builder-agent/${sessionId}/get-messages`,
 		appHost: window.location.host,
 	});
+	const selection = usePagePicks(sessionId);
 	const loadRecoveryState = useCallback(
 		() => agent.call<ClientRecoveryState>("getClientRecoveryState"),
 		[agent],
@@ -1806,6 +1808,16 @@ function AppInner({
 										}}
 										onOpenDetails={selectDetails}
 										selectedDetailsId={detailsMessage?.id ?? detailsId}
+										selection={selection}
+										onOpenComment={
+											compact
+												? undefined
+												: (pick) => {
+														if (previewCollapsed) showPreview();
+														selectPreviewTab("site");
+														selection.reopen(pick);
+													}
+										}
 									/>
 								</div>
 							)}
@@ -1867,6 +1879,7 @@ function AppInner({
 									onCheckRouteSnapshot={checkPreviewRoute}
 									slotWait={slotWait}
 									paused={sandboxPaused && !resumingPreview && !provisionError}
+									selection={selection}
 								/>
 							</div>
 						</div>

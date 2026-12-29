@@ -8,11 +8,12 @@ import {
 	fetchCollectionFieldSlugs,
 } from "../src/worker/builder/cms/content-batch.js";
 import { buildMcpTools } from "../src/worker/builder/cms/direct.js";
+import type { Replacing } from "../src/worker/tools.js";
 import { schemaPlanInput } from "../src/worker/builder/cms/schema-contract.js";
 import { buildSchemaPlanTool, regenerateSiteTypes } from "../src/worker/builder/cms/schema-plan.js";
 import type { RunSandboxRead, TypegenSandbox } from "../src/worker/builder/cms/site.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { BuildConvergence } from "../src/worker/build-convergence.js";
+import { BuildConvergence, UnsentWriteError } from "../src/worker/build-convergence.js";
 import { McpToolFailureGuard } from "../src/worker/mcp-tool-guard.js";
 import type { BuilderAgent } from "../src/worker/agent.js";
 
@@ -141,8 +142,8 @@ function createCmsHarness(names: string[]) {
 		},
 		evolution: (convergence: BuildConvergence) =>
 			asExecutable(buildBlockEvolutionTools(context(convergence))),
-		direct: (guard: McpToolFailureGuard, convergence: BuildConvergence) =>
-			asExecutable(buildMcpTools(cms, guard, convergence, harness.sync, log)),
+		direct: (guard: McpToolFailureGuard, convergence: BuildConvergence, replacing?: Replacing) =>
+			asExecutable(buildMcpTools(cms, guard, convergence, harness.sync, log, { replacing })),
 		contentBatch: (convergence: BuildConvergence) =>
 			buildContentBatchTool({
 				...context(convergence),
@@ -1700,6 +1701,104 @@ describe("content_update follow-ups", () => {
 			]);
 			expect(result).toEqual(updateResult.result);
 		}
+	});
+
+	it("reports an entry's old values before any update, whatever the update sets", async () => {
+		for (const [input, was] of [
+			[
+				{ ...priceEdit, data: { price: "4.80", crust: "dark" } },
+				{ data: { price: "5.20", crust: null } },
+			],
+			[
+				{ ...priceEdit, status: "draft", slug: "rye" },
+				{ status: "published", slug: "country-sourdough", data: { price: "5.20" } },
+			],
+			[
+				{ collection: "menu_items", id: "country-sourdough", _rev: "rev_before", slug: "rye" },
+				{ slug: "country-sourdough" },
+			],
+			[
+				{
+					collection: "menu_items",
+					id: "country-sourdough",
+					_rev: "rev_before",
+					taxonomies: { category: ["rye"] },
+				},
+				{ taxonomies: "not known" },
+			],
+		] as const) {
+			const calls: McpCall[] = [];
+			const { harness } = contentUpdateTool(calls, contentItem("published", null, "rev_after"));
+			const seen: unknown[] = [];
+			const tools = harness.direct(new McpToolFailureGuard(), new BuildConvergence(), (at, old) =>
+				seen.push([at, old, calls.at(-1)?.name]),
+			);
+			await tools.content_update!.execute(input, toolOptions);
+			expect(seen).toEqual([["content/menu_items/country-sourdough", was, "content_get"]]);
+			expect(calls.map((call) => call.name)).toContain("content_update");
+		}
+	});
+
+	it.each([
+		["menu_set_items", { name: "primary", items: [] }, "menu_get", "menu/primary"],
+		["settings_update", { tagline: "Bread" }, "settings_get", "settings"],
+		["content_delete", { collection: "menu", id: "rye" }, "content_get", "content/menu/rye"],
+		[
+			"taxonomy_update_term",
+			{ taxonomy: "category", termSlug: "buns", label: "Rolls" },
+			"taxonomy_list_terms",
+			"taxonomy/category",
+		],
+	])("reports what %s is about to replace", async (write, input, read, at) => {
+		const harness = createCmsHarness([write, read]);
+		let state = { title: "before" };
+		harness.respond = async (name) => {
+			if (name === write) state = { title: "after" };
+			return mcpJson(state);
+		};
+		const seen: unknown[] = [];
+		const tools = harness.direct(new McpToolFailureGuard(), new BuildConvergence(), (...old) =>
+			seen.push(old),
+		);
+		await tools[write]!.execute(input, toolOptions);
+		expect(seen).toEqual([[at, { title: "before" }]]);
+		expect(state).toEqual({ title: "after" });
+	});
+
+	it("still makes a change when what it replaces cannot be read", async () => {
+		const harness = createCmsHarness(["settings_update", "settings_get"]);
+		const calls: string[] = [];
+		harness.respond = async (name) => {
+			calls.push(name);
+			if (name === "settings_get") throw new Error("The site is restarting.");
+			return mcpJson({ tagline: "Bread" });
+		};
+		const seen: unknown[] = [];
+		const tools = harness.direct(new McpToolFailureGuard(), new BuildConvergence(), (...old) =>
+			seen.push(old),
+		);
+		await tools.settings_update!.execute({ tagline: "Bread" }, toolOptions);
+		expect(calls).toEqual(["settings_get", "settings_update"]);
+		expect(seen).toEqual([["settings", "not known"]]);
+	});
+
+	it("says a change was not sent when it is stopped while reading what it replaces", async () => {
+		const harness = createCmsHarness(["settings_update", "settings_get"]);
+		const stop = new AbortController();
+		const calls: string[] = [];
+		harness.respond = async (name) => {
+			calls.push(name);
+			stop.abort(new Error("Stopped"));
+			throw stop.signal.reason;
+		};
+		const tools = harness.direct(new McpToolFailureGuard(), new BuildConvergence(), () => {});
+		await expect(
+			tools.settings_update!.execute(
+				{ tagline: "Bread" },
+				{ ...toolOptions, abortSignal: stop.signal },
+			),
+		).rejects.toBeInstanceOf(UnsentWriteError);
+		expect(calls).toEqual(["settings_get"]);
 	});
 
 	it("refuses to edit a published entry with a pending draft or schedule", async () => {

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	mkdirSync,
@@ -102,6 +102,40 @@ describe("preview screenshot", () => {
 		expect(settled([{ complete: false, top: 120, left: 1100 }])).toBe(true);
 		// An image that never loads holds the shot five seconds at most.
 		expect(settled([{ complete: false, top: 120 }], 5_001)).toBe(true);
+	});
+
+	/** What the command hands to agent-browser once a shell has read it. */
+	function steps(view?: { path: string; width: number }) {
+		const command = previewScreenshotCommand("preview-1", "/tmp/shot.png", view);
+		const script = `agent-browser() { printf '%s\\n' "$@"; }\n${command}`;
+		return execFileSync("bash", ["-c", script], { encoding: "utf8" }).split("\n");
+	}
+
+	it("opens the page it is asked for, at its width, and never with more pixels", () => {
+		expect(steps()).toEqual(
+			expect.arrayContaining(["open http://127.0.0.1:4321/", "set viewport 1024 640"]),
+		);
+		expect(steps({ path: "/menu?day=mon#top", width: 390 })).toEqual(
+			expect.arrayContaining(["open http://127.0.0.1:4321/menu?day=mon", "set viewport 390 900"]),
+		);
+		expect(steps({ path: "/", width: 4000 })).toContain("set viewport 1280 512");
+	});
+
+	it("keeps a path inside its one argument, and away from other hosts and EmDash's routes", () => {
+		const opened = (path: string) =>
+			steps({ path, width: 1024 }).filter((step) => step.startsWith("open "));
+		expect(opened("/it's' 'screenshot /etc/x' $(id) `id`;\"")).toEqual([
+			"open http://127.0.0.1:4321/it%27s%27%20%27screenshot%20/etc/x%27%20$(id)%20%60id%60;%22",
+		]);
+		for (const path of [
+			"//example.com/",
+			"/\\example.com",
+			"/_emdash/api/setup/dev-reset",
+			"/%5FEMDASH/api/setup/dev-reset",
+			"/a/..//_emdash/api/setup/dev-reset",
+			"/a\nb",
+		])
+			expect(opened(path)).toEqual(["open http://127.0.0.1:4321/"]);
 	});
 });
 
@@ -374,6 +408,27 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		)();
 		expect(result.stderr).toContain("/: returned an empty HTML document");
 		expect(result.stderr).toContain("Unable to render RichText because it is undefined!");
+	});
+
+	it.each([
+		["that a new file was not there", "FileNotFoundError: File not found: about.md", null],
+		["that the old text is not known", "Permission denied", "not known"],
+	])("reports %s before writing it", async (_, reason, was) => {
+		const seen: unknown[] = [];
+		const sandbox = {
+			readFile: async () => Promise.reject(new Error(reason)),
+			writeFile: async () => {
+				seen.push("written");
+				return { success: true };
+			},
+		};
+		const tools = createTools(
+			sandbox as never,
+			{ ...toolCallbacks(), replacing: (...old: unknown[]) => seen.push(old) } as never,
+		);
+		const write = tools.write_file.execute as (input: object) => Promise<unknown>;
+		void write({ path: "src/pages/about.astro", content: "About" });
+		await vi.waitFor(() => expect(seen).toEqual([["src/pages/about.astro", was], "written"]));
 	});
 
 	it("retries a safe read once the stopped container is restored", async () => {

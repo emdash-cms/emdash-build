@@ -37,6 +37,9 @@ site resize a component class such as .secondary-button. */
 	--color-warning: oklch(0.48 0.11 70);
 	--color-warning-light: oklch(0.97 0.02 70);
 	--color-success: oklch(0.46 0.11 160);
+	/* What is picked on the page; the preview outlines it in the same blue. */
+	--color-pick: oklch(0.47 0.17 260);
+	--color-pick-light: oklch(0.955 0.02 260);
 }
 
 :root {
@@ -92,6 +95,8 @@ site resize a component class such as .secondary-button. */
 	--color-warning: oklch(0.8 0.095 70);
 	--color-warning-light: oklch(0.35 0.04 70);
 	--color-success: oklch(0.78 0.1 160);
+	--color-pick: oklch(0.82 0.09 255);
+	--color-pick-light: oklch(0.34 0.055 260);
 }
 
 .activity-code-token {
@@ -266,6 +271,168 @@ body {
 .icon-button:hover {
 	background: var(--color-surface-sunken);
 	color: var(--color-text-primary);
+}
+
+.point-toggle[aria-pressed="true"]:not(:disabled) {
+	background: var(--color-pick-light);
+	color: var(--color-pick);
+}
+
+.point-toggle:disabled {
+	pointer-events: none;
+	opacity: 0.35;
+}
+
+:is(.pick-chip button, .comment-done):focus-visible {
+	outline: 2px solid var(--color-accent);
+	outline-offset: 1px;
+}
+
+.pick-chip {
+	display: inline-flex;
+	max-width: 100%;
+	height: 1.625rem;
+	align-items: center;
+	padding-inline-end: 0.25rem;
+	border-radius: 0.5rem;
+	background: var(--color-pick-light);
+	color: var(--color-pick);
+	font-size: 0.75rem;
+	font-weight: 500;
+}
+
+.pick-open {
+	display: flex;
+	min-width: 0;
+	height: 100%;
+	align-items: center;
+	gap: 0.3125rem;
+	padding-inline: 0.5rem 0.25rem;
+	border-radius: inherit;
+}
+
+:is(.pick-name, .pick-comment) {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.pick-name {
+	max-width: 11rem;
+}
+
+.pick-name:has(+ .pick-comment) {
+	max-width: 8rem;
+	flex: none;
+}
+
+.pick-comment {
+	min-width: 0;
+	color: var(--color-text-primary);
+	font-weight: 400;
+}
+
+.pick-remove {
+	display: grid;
+	place-items: center;
+	width: 1.125rem;
+	height: 1.125rem;
+	flex: none;
+	border-radius: 0.3125rem;
+	opacity: 0.7;
+}
+
+.pick-remove:hover {
+	background: color-mix(in oklch, currentColor 14%, transparent);
+	opacity: 1;
+}
+
+/* Lies over the preview, beside what was pressed. */
+.comment-box {
+	position: absolute;
+	top: 0;
+	left: 0;
+	display: flex;
+	width: 19rem;
+	max-width: calc(100% - 1.25rem);
+	align-items: flex-end;
+	gap: 0.25rem;
+	padding: 0.5rem;
+	border-radius: 1rem;
+	background: var(--color-surface-raised);
+	box-shadow:
+		0 0 0 1px oklch(0 0 0 / 0.08),
+		0 12px 32px -10px oklch(0 0 0 / 0.35);
+	animation: comment-in 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+:root[data-mode="dark"] .comment-box {
+	box-shadow:
+		0 0 0 1px oklch(1 0 0 / 0.14),
+		0 12px 32px -10px oklch(0 0 0 / 0.7);
+}
+
+/* Unseen until the page says where its thing is, or for a moment when it cannot find it. */
+.comment-box[data-placed="false"] {
+	/* Its own name, or a box already shown would not start over. */
+	animation: comment-late 140ms 1.5s both;
+}
+
+.comment-done {
+	display: grid;
+	place-items: center;
+	width: 2rem;
+	height: 2rem;
+	flex: none;
+	border-radius: 0.625rem;
+	color: var(--color-text-tertiary);
+	transition:
+		background-color 150ms ease,
+		color 150ms ease;
+}
+
+.comment-done[data-ready="true"] {
+	color: var(--color-pick);
+}
+
+.comment-done:hover {
+	background: var(--color-surface-sunken);
+}
+
+.comment-box textarea {
+	min-width: 0;
+	flex: 1;
+	resize: none;
+	padding: 0.3125rem 0.5rem;
+	outline: 0;
+	background: none;
+	color: var(--color-text-primary);
+	font-size: 0.875rem;
+	line-height: 1.375rem;
+	scrollbar-width: none;
+}
+
+.comment-box textarea::placeholder {
+	color: var(--color-text-tertiary);
+}
+
+@keyframes comment-late {
+	from {
+		opacity: 0;
+	}
+}
+
+@keyframes comment-in {
+	from {
+		opacity: 0;
+		scale: 0.97;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.comment-box {
+		animation: none;
+	}
 }
 
 /* Workspace tabs over the preview. A tab's width comes from its label, never

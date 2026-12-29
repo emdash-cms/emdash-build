@@ -1,10 +1,12 @@
 import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
+import { pageScript } from "./scripts/page-script.js";
 
 const migrations = await readD1Migrations("migrations");
 
 export default defineConfig({
 	plugins: [
+		pageScript(),
 		cloudflareTest({
 			main: "./src/worker/index.ts",
 			miniflare: {

@@ -57,7 +57,13 @@ export interface CmsClient {
 	listTools(): readonly CmsTool[];
 	find(name: string): CmsTool | undefined;
 	assertWritable(): void;
-	call(tool: CmsTool, args: Record<string, unknown>, signal?: AbortSignal): Promise<CmsCallResult>;
+	call(
+		tool: CmsTool,
+		args: Record<string, unknown>,
+		signal?: AbortSignal,
+		/** How often a read is tried while the site restarts. */
+		maxAttempts?: number,
+	): Promise<CmsCallResult>;
 	confirmWrite(error: unknown): void;
 }
 
@@ -90,14 +96,13 @@ export function createCmsClient(transport: CmsTransport): CmsClient {
 			transport.onReconciledWrite?.(uncertainWrite.toolName);
 			uncertainWrite = undefined;
 		},
-		async call({ name, serverId, inputSchema }, args, signal) {
+		async call({ name, serverId, inputSchema }, args, signal, maxAttempts = 6) {
 			const writes = MUTATING_MCP_TOOLS.has(name);
 			if (writes) assertWritable();
 			const { args: repairedArgs, repaired } = coerceJsonArgs(args, inputSchema);
 			if (repaired.length > 0) {
 				transport.log(`Repaired stringified ${name} args: ${repaired.join(", ")}`);
 			}
-			const maxAttempts = 6;
 			for (let attempt = 1; ; attempt++) {
 				let result: unknown;
 				let dispatched = false;

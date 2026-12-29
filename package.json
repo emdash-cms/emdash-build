@@ -60,6 +60,7 @@
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
+		"@astrojs/compiler-rs": "0.5.3",
 		"@babel/core": "^8.1.7",
 		"@cloudflare/vite-plugin": "^1.70.1",
 		"@cloudflare/vitest-plugin": "1.8.4",

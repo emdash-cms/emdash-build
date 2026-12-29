@@ -18,6 +18,7 @@ import {
 	type KeyboardEvent,
 	type ReactNode,
 } from "react";
+import type { PageSelection } from "../page-picks/use-page-picks.js";
 import { ConsolePanel, isProblemLine } from "./ConsolePanel.js";
 import {
 	ADMIN_HOME_PATH,
@@ -85,6 +86,7 @@ export function PreviewPanel({
 	onCheckRouteSnapshot,
 	slotWait,
 	paused = false,
+	selection,
 }: {
 	tabs: ReturnType<typeof usePreviewTabs>;
 	logLines?: string[];
@@ -114,6 +116,8 @@ export function PreviewPanel({
 	slotWait?: { ahead?: number; gaveUp?: boolean };
 	/** The idle editor was stopped; `onRetryRecovery` resumes it. */
 	paused?: boolean;
+	/** Picking things on the page for the next message. */
+	selection?: PageSelection;
 }) {
 	const id = useId();
 	const lines = logLines ?? NO_LINES;
@@ -374,6 +378,8 @@ export function PreviewPanel({
 					onPreviewPathChange={onPreviewPathChange}
 					onRefreshRoute={onRefreshRoute}
 					onCheckRouteSnapshot={onCheckRouteSnapshot}
+					// Without the chat beside it there is no message box to pick for.
+					selection={compact || expanded || shown !== "site" ? undefined : selection}
 				/>
 			</div>
 			{adminMounted ? (

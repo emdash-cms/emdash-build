@@ -15,7 +15,7 @@ import {
 import { encodeBuilderChatRequest } from "../src/shared/builder-chat.js";
 import { NOT_RESTORED, NOT_SET_UP } from "../src/worker/sandbox-ops.js";
 import { SNAPSHOT_PATH } from "../src/worker/session-snapshot.js";
-import { sendTurn, settled } from "./builder-turn.js";
+import { gateway, readyWorkspace, sendTurn, settled } from "./builder-turn.js";
 
 const testEnv = env as typeof env & {
 	BuilderAgent: DurableObjectNamespace<BuilderAgent>;
@@ -34,98 +34,6 @@ const question = {
 		questions: [{ question: "Which tone?", options: [{ label: "Warm" }, { label: "Playful" }] }],
 	},
 };
-
-type Reply = string | { name: string; args: object } | ((signal: AbortSignal) => Promise<Response>);
-function gateway(...replies: Reply[]) {
-	const bodies: {
-		model: string;
-		tools: { name: string }[];
-		input: unknown[];
-		store: boolean;
-		tool_choice: unknown;
-	}[] = [];
-	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-		const request = new Request(input, init);
-		if (!request.url.endsWith("/accounts/fixture/ai/v1/responses"))
-			throw new Error("Unexpected provider");
-		const body = await request.json<(typeof bodies)[number]>();
-		bodies.push(body);
-		const i = bodies.length;
-		const reply = replies.shift();
-		if (typeof reply === "function") return reply(request.signal);
-		if (!reply) return new Response("No scripted reply", { status: 400 });
-		const item =
-			typeof reply === "string"
-				? {
-						type: "message",
-						role: "assistant",
-						id: "msg_" + i,
-						status: "completed",
-						content: [{ type: "output_text", text: reply }],
-					}
-				: {
-						type: "function_call",
-						id: "fc_" + i,
-						call_id: "call_" + i,
-						arguments: JSON.stringify(reply.args),
-						name: reply.name,
-						status: "completed",
-					};
-		const response = {
-			id: "resp_" + i,
-			model: body.model,
-			output: [item],
-			status: "completed",
-			usage: { input_tokens: 9, output_tokens: 2, total_tokens: 11 },
-		};
-		const events = [
-			{ type: "response.created", response: { ...response, status: "in_progress", output: [] } },
-			{ type: "response.output_item.done", output_index: 0, item },
-			{ type: "response.completed", response },
-		];
-		return new Response(events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join(""), {
-			headers: { "Content-Type": "text/event-stream" },
-		});
-	});
-	return bodies;
-}
-
-function readyWorkspace(agent: BuilderAgent) {
-	Object.assign(agent, {
-		provisionSite: async () => {
-			agent.setState({ ...agent.state, siteReady: true });
-			return { ready: true };
-		},
-		backupSite: async () => undefined,
-		loadInitialScaffoldContext: async () => undefined,
-		loadTemplateGuidance: async () => undefined,
-		refreshSuggestions: async () => {},
-		capturePreview: async () => ({
-			ok: true,
-			mediaType: "image/png",
-			base64:
-				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aXcAAAAASUVORK5CYII=",
-		}),
-		getMcpServers: () => ({
-			servers: {},
-			tools: ["schema_list_collections", "schema_get_collection"].map((name) => ({
-				name,
-				serverId: "cms",
-				inputSchema: { type: "object", properties: {} },
-			})),
-		}),
-		sandboxOps: () => ({
-			exec: async () => ({ success: true, exitCode: 0, stdout: "validated", stderr: "" }),
-			fetchPort: async () =>
-				new Response("<!doctype html><html><body><h1>Bonnie Bakes</h1></body></html>", {
-					headers: { "Content-Type": "text/html" },
-				}),
-		}),
-	});
-	Object.assign(agent.mcp, {
-		callTool: async () => ({ content: [{ type: "text", text: '{"items":[]}' }] }),
-	});
-}
 
 function withCmsTool(agent: BuilderAgent, name: string) {
 	const { tools } = agent.getMcpServers();

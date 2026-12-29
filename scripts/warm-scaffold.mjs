@@ -14,11 +14,19 @@ const origin = "http://localhost:4321";
 const deadline = Date.now() + 4 * 60_000;
 
 // The command new projects start with (devServerCommand in src/worker/provisioning.ts).
-const server = spawn("node", ["node_modules/astro/bin/astro.mjs", "dev", "--host", "0.0.0.0"], {
-	cwd: site,
-	detached: true,
-	stdio: "inherit",
-});
+// Vite only reuses the cache when the config is the same.
+const server = spawn(
+	"node",
+	[
+		"node_modules/astro/bin/astro.mjs",
+		"dev",
+		"--host",
+		"0.0.0.0",
+		"--config",
+		"../.emdash-build/astro.config.mjs",
+	],
+	{ cwd: site, detached: true, stdio: "inherit" },
+);
 let exited = false;
 server.once("exit", () => (exited = true));
 

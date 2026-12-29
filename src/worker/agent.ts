@@ -2,6 +2,9 @@ import { Sessions } from "agents/sessions";
 import type { UIMessage } from "ai";
 import { BuilderHarness, BUILD_STEP_CAP } from "./builder/harness.js";
 import { BuilderInbox, digest, type Turn, type Phase } from "./builder/inbox.js";
+import { ChangeLog } from "./builder/changes.js";
+import { picksBrief, viewOfPicks } from "./builder/picks.js";
+import { readPicks, type PagePicks } from "../shared/page-picks.js";
 import {
 	createBuilderReplyUpdate,
 	finishInterruptedReply,
@@ -45,6 +48,7 @@ import {
 	stripR2FromWrangler,
 	ensureBuilderViteConfig,
 	previewScreenshotCommand,
+	type PreviewView,
 	readFilesFromSandbox,
 	type DeployResult,
 } from "./tools.js";
@@ -2539,13 +2543,13 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	 * loopback so external fonts or services cannot stall `Page.navigate`; set
 	 * the viewport after launch so that network containment remains available.
 	 */
-	private async capturePreview(signal?: AbortSignal): Promise<PreviewShot> {
+	private async capturePreview(signal?: AbortSignal, view?: PreviewView): Promise<PreviewShot> {
 		if (!this.state.siteReady) return { ok: false, error: "The preview isn't ready yet." };
 		const outPath = "/tmp/emdash-preview.png";
 		try {
 			const shot = await this.runSandboxRead((sandbox) => {
 				const browserSession = `preview-${crypto.randomUUID().slice(0, 8)}`;
-				return sandbox.exec(previewScreenshotCommand(browserSession, outPath), {
+				return sandbox.exec(previewScreenshotCommand(browserSession, outPath, view), {
 					timeout: 90000,
 					signal,
 				});
@@ -4606,12 +4610,21 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			this.setState({ ...this.state, buildStarted: true, initialBuildInFlight: true });
 			this.markMilestone("buildStarting");
 		}
-		const content =
+		const opening =
 			turn.step.kind === "setup" ||
-			(turn.userId === turn.generationId && turn.step.kind === "running")
-				? "Build the site from the opening brief."
-				: userContent(input);
-		const result = await this.runPhase(turn, phase, content, signal, gate);
+			(turn.userId === turn.generationId && turn.step.kind === "running");
+		const picks = opening ? undefined : readPicks(input.metadata);
+		const said = input.parts.map((part) => (part.type === "text" ? part.text : "")).join(" ");
+		const changes =
+			phase === "follow-up" ? new ChangeLog(this.ctx.storage.sql, turn.id, said) : undefined;
+		const briefs = [picks && picksBrief(picks), changes?.brief()].filter(
+			(text) => text !== undefined,
+		);
+		const content = opening
+			? "Build the site from the opening brief."
+			: [...userContent(input), ...briefs.map((text) => ({ type: "text" as const, text }))];
+		const result = await this.runPhase(turn, phase, content, signal, gate, { picks, changes });
+		changes?.finished();
 		return this.finishBuild(turn, phase, {
 			...result,
 			text: result.result.text ?? "",
@@ -4711,6 +4724,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		input: Parameters<BuilderHarness["run"]>[0],
 		signal: AbortSignal,
 		gate?: SiteGate,
+		{ picks, changes }: { picks?: PagePicks; changes?: ChangeLog } = {},
 	) {
 		const resuming = turn.step.kind === "running";
 		const id = turn.id + "." + phase;
@@ -4729,7 +4743,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						instructions: buildInterviewPrompt(),
 						tools: { ask_questions: createAskQuestionsTool() },
 					}
-				: await this.buildActions(metrics, convergence, signal, phase === "initial-build");
+				: await this.buildActions(metrics, convergence, signal, phase === "initial-build", {
+						picks,
+						changes,
+					});
 		const cursor =
 			turn.step.kind === "running"
 				? turn.step.afterEntryId
@@ -4746,6 +4763,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					phase,
 					metrics,
 					convergence,
+					changes,
 					signal,
 					generationId: turn.generationId,
 					enter: async (signal) => {
@@ -4776,7 +4794,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 							this.setInitialGenerationStatus(checked ? "checking" : "building");
 					},
 
-					capture: (signal) => this.capturePreview(signal),
+					capture: (signal) => this.capturePreview(signal, viewOfPicks(picks)),
 					planningContext: () =>
 						this.messages
 							.filter((m) => m.role === "user")
@@ -4875,6 +4893,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		convergence: BuildConvergence,
 		buildAbortSignal: AbortSignal,
 		tracksInitialBuild: boolean,
+		{ picks, changes }: { picks?: PagePicks; changes?: ChangeLog },
 	) {
 		const live = this.getMcpServers().tools;
 		if (live.length) {
@@ -4908,7 +4927,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						),
 					].slice(-3),
 				offerClone: () => this.offerClone(),
-				capturePreview: () => this.capturePreview(buildAbortSignal),
+				capturePreview: () => this.capturePreview(buildAbortSignal, viewOfPicks(picks)),
+				replacing: changes?.replacing,
 				savePreviewThumbnail: (shotId, shot) =>
 					this.preview.saveThumbnail(shotId, shot, this.state.initialGeneration?.previewShotId),
 				runSandboxRead: (operation) => this.runSandboxRead(operation, buildAbortSignal),
@@ -4934,6 +4954,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			cms,
 			convergence,
 			metrics,
+			replacing: changes?.replacing,
 			abortSignal: buildAbortSignal,
 			sync: {
 				refreshPreview: () =>

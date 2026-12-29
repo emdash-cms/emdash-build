@@ -41,10 +41,28 @@ import {
 	stopDeliveryStatus,
 	type ClientRecoveryState,
 } from "../../shared/client-recovery.js";
+import {
+	readPicks,
+	withComments,
+	withoutComments,
+	type PagePick,
+	type PagePicks,
+} from "../../shared/page-picks.js";
+import { PickChips, SentPicks } from "../page-picks/PickChips.js";
+import type { PageSelection } from "../page-picks/use-page-picks.js";
 import { toasts } from "../toasts.js";
 
 const withPhotos = (text: string, photos: FileUIPart[]) =>
 	photos.length ? { text, files: photos } : { text };
+
+/** A message written while a turn runs, sent once it is over. */
+interface QueuedMessage {
+	text: string;
+	photos: FileUIPart[];
+	picks?: PagePicks;
+}
+
+const aboutPicks = (picks?: PagePicks) => (picks ? { metadata: { picks } } : {});
 
 function scrollSuggestionsHorizontally(row: HTMLDivElement, event: WheelEvent) {
 	if (Math.abs(event.deltaX) >= Math.abs(event.deltaY) || event.deltaY === 0) return;
@@ -75,27 +93,26 @@ function storedActivityStart(key: string | undefined, now: number): number | und
 }
 
 function readComposerDraft(key: string | undefined) {
-	const draft = {
-		input: "",
-		queued: null as string | null,
-		photos: [] as FileUIPart[],
-		queuedPhotos: [] as FileUIPart[],
-	};
+	const draft = { input: "", photos: [] as FileUIPart[], queue: [] as QueuedMessage[] };
 	if (!key) return draft;
 	try {
 		const value = JSON.parse(sessionStorage.getItem(key) ?? "null") as {
 			input?: unknown;
-			queued?: unknown;
+			queue?: { text?: unknown; picks?: unknown }[];
 		} | null;
 		const stored = JSON.parse(sessionStorage.getItem(photosKey(key)) ?? "null") as {
 			photos?: unknown;
-			queuedPhotos?: unknown;
+			queued?: unknown[];
 		} | null;
 		if (typeof value?.input === "string") draft.input = value.input;
-		if (typeof value?.queued === "string") draft.queued = value.queued;
 		draft.photos = storedPhotos(stored?.photos);
-		// Queued photos only mean something alongside their queued text.
-		if (draft.queued) draft.queuedPhotos = storedPhotos(stored?.queuedPhotos);
+		for (const [index, item] of (value?.queue ?? []).entries())
+			if (typeof item.text === "string")
+				draft.queue.push({
+					text: item.text,
+					photos: storedPhotos(stored?.queued?.[index]),
+					picks: readPicks({ picks: item.picks }),
+				});
 	} catch {}
 	return draft;
 }
@@ -117,6 +134,8 @@ export function ChatPanel({
 	onPreviewSite,
 	onOpenDetails,
 	selectedDetailsId,
+	selection,
+	onOpenComment,
 }: {
 	chat: Chat;
 	status?: string;
@@ -138,6 +157,10 @@ export function ChatPanel({
 	onPreviewSite?: () => void;
 	onOpenDetails?: (messageId: string) => void;
 	selectedDetailsId?: string | null;
+	/** What is picked on the page for the next message. */
+	selection?: PageSelection;
+	/** Back to a comment on the page, where the page is beside the chat. */
+	onOpenComment?: (pick: PagePick) => void;
 }) {
 	const messages = useMemo(
 		() => withoutEmptyReplies(chat.messages, chat.isStreaming),
@@ -165,9 +188,8 @@ export function ChatPanel({
 	const [stopping, setStopping] = useState(false);
 	const [acknowledgingChange, setAcknowledgingChange] = useState(false);
 	const [changeReviewError, setChangeReviewError] = useState<string>();
-	const [queued, setQueued] = useState<string | null>(initialDraft.queued);
+	const [queue, setQueue] = useState(initialDraft.queue);
 	const [photos, setPhotos] = useState(initialDraft.photos);
-	const [queuedPhotos, setQueuedPhotos] = useState(initialDraft.queuedPhotos);
 	const [photosPending, setPhotosPending] = useState(false);
 	const [queueAcknowledged, setQueueAcknowledged] = useState(false);
 	const [queuedQuestionnaireToolCallId, setQueuedQuestionnaireToolCallId] = useState<string>();
@@ -193,7 +215,7 @@ export function ChatPanel({
 	type SendPayload = {
 		text: string;
 		files?: FileUIPart[];
-		metadata?: { questionnaire: QuestionnaireSubmission };
+		metadata?: { questionnaire: QuestionnaireSubmission } | { picks: PagePicks };
 	};
 	type RecoverableSend = {
 		messageId: string;
@@ -295,8 +317,15 @@ export function ChatPanel({
 				if (!(error instanceof ChatRejection)) return reconcileMessage(pending);
 				if (pending.recoveryEpoch !== recoveryEpochRef.current) return;
 				pending.onNotReceived?.();
-				if (!pending.payload.metadata) {
-					setInput((draft) => [pending.payload.text, draft].filter(Boolean).join("\n"));
+				const { metadata } = pending.payload;
+				if (!metadata || "picks" in metadata) {
+					const { text } = pending.payload;
+					// Without room for its comments, they stay in the words.
+					const words =
+						metadata && selection?.takeBack(metadata.picks)
+							? withoutComments(text, metadata.picks)
+							: text;
+					setInput((draft) => [words, draft].filter(Boolean).join("\n"));
 					setPhotos((draft) => [...(pending.payload.files ?? []), ...draft]);
 					inputRef.current?.focus();
 				}
@@ -386,48 +415,53 @@ export function ChatPanel({
 	useLayoutEffect(() => {
 		if (!draftStorageKey) return;
 		try {
-			if (input || queued)
-				sessionStorage.setItem(draftStorageKey, JSON.stringify({ input, queued }));
+			if (input || queue.length)
+				sessionStorage.setItem(
+					draftStorageKey,
+					JSON.stringify({ input, queue: queue.map(({ text, picks }) => ({ text, picks })) }),
+				);
 			else sessionStorage.removeItem(draftStorageKey);
 		} catch {}
-	}, [draftStorageKey, input, queued]);
+	}, [draftStorageKey, input, queue]);
 
 	useLayoutEffect(() => {
 		if (!draftStorageKey) return;
 		try {
 			// Remove first so a write that fails on quota can't leave old photos to restore.
 			sessionStorage.removeItem(photosKey(draftStorageKey));
-			if (photos.length || queuedPhotos.length)
-				sessionStorage.setItem(
-					photosKey(draftStorageKey),
-					JSON.stringify({ photos, queuedPhotos }),
-				);
+			const queued = queue.map((message) => message.photos);
+			if (photos.length || queued.some((list) => list.length))
+				sessionStorage.setItem(photosKey(draftStorageKey), JSON.stringify({ photos, queued }));
 		} catch {}
-	}, [draftStorageKey, photos, queuedPhotos]);
+	}, [draftStorageKey, photos, queue]);
+
+	// A comment that was attached brings the owner here: Enter again sends it.
+	const attachments = selection?.attachments;
+	useEffect(() => {
+		if (attachments) inputRef.current?.focus();
+	}, [attachments]);
+	const canSend = Boolean(input.trim() || selection?.all?.things.some(({ comment }) => comment));
 
 	// A sent request is busy before its first chunk: queue behind it and offer Stop.
 	const composerBusy = isTurnActive(chat);
 
 	// Flush a queued message once the current turn finishes.
 	useEffect(() => {
-		if (!composerBusy && chat.status === "ready" && queued && !onAcknowledgeInterruptedChange) {
-			const text = queued;
-			const files = queuedPhotos;
+		const [next, ...rest] = queue;
+		if (!composerBusy && chat.status === "ready" && next && !onAcknowledgeInterruptedChange) {
 			const questionnaireToolCallId =
 				queuedQuestionnaireToolCallId ?? pendingQuestionnaire?.toolCallId;
-			setQueued(null);
-			setQueuedPhotos([]);
+			setQueue(rest);
 			setQueuedQuestionnaireToolCallId(undefined);
 			if (questionnaireToolCallId) {
-				beginQuestionnaireSend(questionnaireToolCallId, text, undefined, files);
+				beginQuestionnaireSend(questionnaireToolCallId, next.text, undefined, next.photos);
 			} else {
-				sendMessage(withPhotos(text, files));
+				sendMessage({ ...withPhotos(next.text, next.photos), ...aboutPicks(next.picks) });
 			}
 		}
 	}, [
 		composerBusy,
-		queued,
-		queuedPhotos,
+		queue,
 		queuedQuestionnaireToolCallId,
 		pendingQuestionnaire,
 		chat,
@@ -463,7 +497,7 @@ export function ChatPanel({
 			chat.isStreaming ||
 			chat.status !== "ready" ||
 			onAcknowledgeInterruptedChange ||
-			queued
+			queue.length
 		) {
 			return;
 		}
@@ -485,7 +519,7 @@ export function ChatPanel({
 			chat.isStreaming ||
 			chat.status !== "ready" ||
 			onAcknowledgeInterruptedChange ||
-			queued
+			queue.length
 		) {
 			return;
 		}
@@ -501,8 +535,7 @@ export function ChatPanel({
 		if (stopping) return;
 		toasts.close(stopToastId);
 		setStopping(true);
-		setQueued(null);
-		setQueuedPhotos([]);
+		setQueue([]);
 		setQueuedQuestionnaireToolCallId(undefined);
 		window.clearTimeout(queueFeedbackTimeoutRef.current);
 		setQueueAcknowledged(false);
@@ -564,18 +597,25 @@ export function ChatPanel({
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
 		if (photosPending || onAcknowledgeInterruptedChange) return;
-		const text = input.trim();
-		if (!text) return;
+		if (!canSend) return;
+		const picks = selection?.all;
+		const text = withComments(input.trim(), picks);
 		const files = photos;
 		setInput("");
 		setPhotos([]);
+		selection?.clear();
 		// Pin to bottom: the user just acted, so follow the new output.
 		stickRef.current = true;
 		if (composerBusy) {
 			// A turn is in flight -- queue this message and send it when the
 			// current turn ends, rather than dropping or interleaving it.
-			setQueued((q) => (q ? `${q}\n${text}` : text));
-			setQueuedPhotos((queuedFiles) => [...queuedFiles, ...files]);
+			// Plain messages join into one; what was picked stays with its own words.
+			setQueue((waiting) => {
+				const last = waiting.at(-1);
+				if (!last || last.picks || picks) return [...waiting, { text, photos: files, picks }];
+				const joined = { text: `${last.text}\n${text}`, photos: [...last.photos, ...files] };
+				return [...waiting.slice(0, -1), joined];
+			});
 			window.clearTimeout(queueFeedbackTimeoutRef.current);
 			setQueueAcknowledged(true);
 			queueFeedbackTimeoutRef.current = window.setTimeout(() => setQueueAcknowledged(false), 500);
@@ -585,7 +625,7 @@ export function ChatPanel({
 		} else if (pendingQuestionnaire) {
 			beginQuestionnaireSend(pendingQuestionnaire.toolCallId, text, undefined, files);
 		} else {
-			sendMessage(withPhotos(text, files));
+			sendMessage({ ...withPhotos(text, files), ...aboutPicks(picks) });
 		}
 		inputRef.current?.focus();
 	};
@@ -594,6 +634,9 @@ export function ChatPanel({
 		if (e.key === "Enter" && !e.shiftKey) {
 			e.preventDefault();
 			handleSubmit(e);
+		} else if (e.key === "Escape" && selection?.on) {
+			e.stopPropagation();
+			selection.turnOff();
 		}
 	};
 
@@ -618,7 +661,7 @@ export function ChatPanel({
 	const turnStatus = turnActive ? status : undefined;
 	const isThinking = turnActive && !turnStatus && !assistantHasContent;
 	const latestAssistantId = last?.role === "assistant" ? last.id : undefined;
-	const showQueueFeedback = queueAcknowledged && !input.trim();
+	const showQueueFeedback = queueAcknowledged && !canSend;
 	const generationActive = Boolean(
 		initialView &&
 		displayedInitialGeneration &&
@@ -660,8 +703,7 @@ export function ChatPanel({
 			}
 		} catch {}
 	}, [activityStartedAt, activityStorageKey]);
-	const showSendAction =
-		(!composerBusy && !generationActive) || Boolean(input.trim()) || showQueueFeedback;
+	const showSendAction = (!composerBusy && !generationActive) || canSend || showQueueFeedback;
 	const actionLabel = showQueueFeedback
 		? "Message queued"
 		: !showSendAction
@@ -673,7 +715,8 @@ export function ChatPanel({
 		buildComplete &&
 		suggestions.length > 0 &&
 		!input.trim() &&
-		!queued &&
+		!selection?.all &&
+		!queue.length &&
 		!displayedQuestionnaire &&
 		!composerBusy &&
 		chat.status === "ready";
@@ -712,7 +755,7 @@ export function ChatPanel({
 			<div
 				ref={scrollRef}
 				onScroll={onScroll}
-				className="chat-messages-scroll flex-1 overflow-y-auto py-4 ps-4 pe-2 [scrollbar-gutter:stable]"
+				className="chat-messages-scroll relative flex-1 overflow-y-auto py-4 ps-4 pe-2 [scrollbar-gutter:stable]"
 			>
 				{messages.length === 0 && (
 					<div className="flex h-full items-center justify-center">
@@ -826,7 +869,7 @@ export function ChatPanel({
 						disabled={
 							chat.isStreaming ||
 							chat.status !== "ready" ||
-							Boolean(queued) ||
+							Boolean(queue.length) ||
 							Boolean(onAcknowledgeInterruptedChange)
 						}
 						submitting={questionnaireSubmitting}
@@ -854,24 +897,24 @@ export function ChatPanel({
 							</button>
 						</div>
 					) : null}
-					{queued ? (
+					{queue.map((message, index) => (
 						<div
+							key={index}
 							role="status"
 							className="mb-2 flex items-center gap-2 rounded-[20px] bg-surface-sunken px-2.5 py-1.5 text-xs text-text-secondary"
 						>
 							<span className="shrink-0 font-medium">Queued</span>
-							<span className="truncate">{queued}</span>
-							{queuedPhotos.length ? (
+							<span className="truncate">{message.text}</span>
+							{message.photos.length ? (
 								<span className="shrink-0 text-text-tertiary">
-									+ {queuedPhotos.length} {queuedPhotos.length === 1 ? "photo" : "photos"}
+									+ {message.photos.length} {message.photos.length === 1 ? "photo" : "photos"}
 								</span>
 							) : null}
 							<button
 								type="button"
 								onClick={() => {
-									setQueued(null);
-									setQueuedPhotos([]);
-									setQueuedQuestionnaireToolCallId(undefined);
+									setQueue(queue.filter((other) => other !== message));
+									if (queue.length === 1) setQueuedQuestionnaireToolCallId(undefined);
 									window.clearTimeout(queueFeedbackTimeoutRef.current);
 									setQueueAcknowledged(false);
 								}}
@@ -882,7 +925,7 @@ export function ChatPanel({
 								&times;
 							</button>
 						</div>
-					) : null}
+					))}
 					{showSuggestions ? (
 						<div
 							ref={suggestionsRef}
@@ -914,8 +957,28 @@ export function ChatPanel({
 						photos={photos}
 						onPhotosChange={setPhotos}
 						onPhotosPendingChange={setPhotosPending}
-						photosDisabled={queuedPhotos.length > 0}
-						placeholder={composerBusy ? "Queue a change..." : "Ask EmDash to change the site…"}
+						photosDisabled={queue.some((message) => message.photos.length > 0)}
+						attached={
+							selection?.picks ? (
+								<PickChips
+									things={selection.picks.things}
+									onOpen={onOpenComment}
+									onRemove={(thing) => {
+										selection.remove(thing);
+										inputRef.current?.focus();
+									}}
+								/>
+							) : undefined
+						}
+						placeholder={
+							selection?.picks
+								? canSend
+									? "Add anything else, or send"
+									: "Describe the change…"
+								: composerBusy
+									? "Queue a change..."
+									: "Ask EmDash to change the site…"
+						}
 						label="Message EmDash"
 						describedBy="chat-composer-hint"
 						actions={
@@ -945,7 +1008,7 @@ export function ChatPanel({
 										stopping ||
 										showQueueFeedback ||
 										(showSendAction &&
-											(photosPending || !input.trim() || Boolean(onAcknowledgeInterruptedChange)))
+											(photosPending || !canSend || Boolean(onAcknowledgeInterruptedChange)))
 									}
 									className={
 										showSendAction && !showQueueFeedback
@@ -1000,6 +1063,7 @@ function MessageBubble({
 				(part): part is FileUIPart => part.type === "file" && part.mediaType.startsWith("image/"),
 			)
 		: [];
+	const picks = isUser ? readPicks(message.metadata) : undefined;
 	const finalIndex = finalTextIndex(parts);
 	const finalText = finalIndex >= 0 ? parts[finalIndex] : undefined;
 	const active = streaming || Boolean(status);
@@ -1022,9 +1086,15 @@ function MessageBubble({
 					) : null}
 					{parts.some((part) => part.type === "text") ? (
 						<div className="rounded-2xl rounded-br-sm border border-border bg-surface-raised px-3.5 py-2 text-sm leading-relaxed">
-							{parts.map((part, i) =>
-								part.type === "text" ? <span key={i}>{part.text}</span> : null,
-							)}
+							{picks ? <SentPicks things={picks.things} /> : null}
+							{parts.map((part, i) => {
+								const words = part.type === "text" ? withoutComments(part.text, picks) : "";
+								return words ? (
+									<span key={i} className={picks ? "mt-2 block" : undefined}>
+										{words}
+									</span>
+								) : null;
+							})}
 						</div>
 					) : null}
 				</div>

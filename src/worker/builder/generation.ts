@@ -10,11 +10,14 @@ import { formatDeferredRepairs, type BuildConvergence } from "../build-convergen
 import type { BuildStepLike } from "../readiness.js";
 import type { TurnMetrics } from "../turn-metrics.js";
 import type { SiteActions } from "./actions.js";
+import type { ChangeLog } from "./changes.js";
 import { addPreview, builderContext, nextCheck, usageForMetrics } from "./context.js";
 import type { Phase } from "./inbox.js";
 
 const MAX_COMPLETION_RETRIES = 3;
 const MAX_FINAL_PREVIEW_ATTEMPTS = 2;
+const CLOSE_FOLLOW_UP =
+	"Close with a short plain reply to the owner: one or two sentences on what changed on their site, in their own words, or what you still need from them. Use a list only for several separate changes. Say only what did change, and name anything they asked for that is not done or looks wrong in the screenshot. No file names, and nothing about the checks or a deployment.";
 
 export interface RunScope {
 	id: string;
@@ -24,6 +27,8 @@ export interface RunScope {
 	tools: ToolSet;
 	metrics: TurnMetrics;
 	convergence: BuildConvergence;
+	/** What a follow-up message changes and replaces, for the next ones. */
+	changes?: ChangeLog;
 	signal: AbortSignal;
 	/** Wait for the site to be restored and its CMS connected; throws when it was not. */
 	enter(signal: AbortSignal): Promise<void>;
@@ -165,7 +170,9 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 					role: "user",
 					content: scope.previewUnavailable
 						? "The final screenshot is unavailable. Summarize the changes and tell the user that visual verification could not be completed."
-						: "Review the validated screenshot and summarize the changes and any remaining limitations. Do not claim a deployment.",
+						: scope.phase === "follow-up"
+							? CLOSE_FOLLOW_UP
+							: "Review the validated screenshot and summarize the changes and any remaining limitations. Do not claim a deployment.",
 					timestamp: Date.now(),
 				});
 			else if (preview && !check)
@@ -270,7 +277,13 @@ export function generationHooks(host: GenerationHost): Partial<GenerationHooks> 
 					return;
 				}
 				scope.reviewed = stamp;
-				return { kind: "continue", continue: "Summarize the reviewed site for the user." };
+				return {
+					kind: "continue",
+					continue:
+						scope.phase === "follow-up"
+							? CLOSE_FOLLOW_UP
+							: "Summarize the reviewed site for the user.",
+				};
 			}
 			if (scope.validated && stamp !== scope.validated) convergence.noteSiteReplaced();
 			if (
