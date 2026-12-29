@@ -20,6 +20,8 @@ import {
 	guardProtectedFiles,
 	MODEL_COMMAND_TIMEOUT_MS,
 	modelCommand,
+	modelCommandTimeout,
+	PACKAGE_COMMAND_TIMEOUT_MS,
 	previewScreenshotCommand,
 	typecheckInputsFingerprintCommand,
 } from "../src/worker/tools.js";
@@ -2195,6 +2197,42 @@ describe("protected site files", () => {
 		expect(command).toBe(modelCommand("sed -i s/a/b/ wrangler.jsonc"));
 		expect(command.startsWith("{ guard=$(mktemp -d")).toBe(true);
 		expect(options.timeout).toBe(MODEL_COMMAND_TIMEOUT_MS);
+	});
+
+	it("gives commands that change packages time to resolve and download them", async () => {
+		const exec = vi.fn(async () => ({ success: true, exitCode: 0, stdout: "", stderr: "" }));
+		const tools = createTools({ exec } as never, toolCallbacks() as never);
+		const run = tools.exec.execute as unknown as (input: { command: string }) => Promise<unknown>;
+
+		await run({ command: "pnpm add nanoid" });
+
+		expect(exec).toHaveBeenCalledWith(
+			modelCommand("pnpm add nanoid"),
+			expect.objectContaining({ timeout: PACKAGE_COMMAND_TIMEOUT_MS }),
+		);
+		for (const command of [
+			"pnpm add -D three",
+			"cd . && pnpm -s install",
+			"pnpm --dir /home/user/site add three",
+			"pnpm approve-builds --all",
+			"pnpm astro add mdx --yes",
+			"npx astro add mdx",
+			"(pnpm install)",
+			'bash -c "pnpm install"',
+			"pnpm install>/tmp/install.log",
+			"pnpm \\\n  add three",
+		]) {
+			expect(modelCommandTimeout(command), command).toBe(PACKAGE_COMMAND_TIMEOUT_MS);
+		}
+		for (const command of [
+			"pnpm validate",
+			"pnpm exec emdash types",
+			"pnpm update:check",
+			"pnpm typecheck; git add .",
+			"cat pnpm-lock.yaml",
+		]) {
+			expect(modelCommandTimeout(command), command).toBe(MODEL_COMMAND_TIMEOUT_MS);
+		}
 	});
 
 	it("refuses shell commands while validation is current, so a diagnostic cannot void it", async () => {

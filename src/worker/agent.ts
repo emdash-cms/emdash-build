@@ -2374,8 +2374,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	/**
 	 * Dependencies for a site cloned from its snapshot, which excludes
 	 * `node_modules`. The image keeps the scaffold's installed in the site
-	 * directory, and has no package store, so `pnpm install` would download all
-	 * of them again; keep them while the site still depends on the same ones.
+	 * directory; keep them while the site still depends on the same ones, and
+	 * otherwise let pnpm link them again from the image's store.
 	 */
 	private async restoreDependencies(): Promise<number> {
 		this.sendStatus("Restoring dependencies...");

@@ -39,6 +39,12 @@ export const BASE_ENV: Readonly<Record<string, string>> = {
 	GIT_SSL_CAINFO: CA_BUNDLE,
 	NODE_EXTRA_CA_CERTS: CA_BUNDLE,
 	COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+	// The store the image linked node_modules from: pnpm refuses to add to it from another.
+	PNPM_CONFIG_STORE_DIR: `${SANDBOX_HOME}/.local/share/pnpm/store`,
+	// A package whose build script is not allowed is added without running it. As an
+	// error, pnpm's default, it also fails every later install: the site could neither
+	// restart nor be restored.
+	PNPM_CONFIG_STRICT_DEP_BUILDS: "false",
 };
 /** A backstop only: the Sandbox's idle policy stops the container long before this. */
 export const SAFETY_INACTIVITY_MS = 15 * 60_000;

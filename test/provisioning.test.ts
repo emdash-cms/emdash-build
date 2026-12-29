@@ -51,7 +51,6 @@ beforeEach(() => {
 	write(join(scaffold, "src/pages/index.astro"), "blank");
 	write(join(site, ASTRO_CLI), 'console.log("astro", ...process.argv.slice(2))');
 	write(join(site, "node_modules/.pnpm/lock.yaml"), LOCKFILE);
-	write(join(site, "node_modules/.modules.yaml"), "storeDir: /tmp/pnpm-store/v10\n");
 });
 
 afterEach(() => {
@@ -114,10 +113,7 @@ describe("laying down the blank site", () => {
 describe("starting the dev server", () => {
 	beforeEach(() => {
 		cpSync(scaffold, site, { recursive: true });
-		write(
-			join(root, "bin/pnpm"),
-			'#!/bin/bash\necho "pnpm $* store=$PNPM_CONFIG_STORE_DIR url=$EMDASH_PREVIEW_URL"\n',
-		);
+		write(join(root, "bin/pnpm"), '#!/bin/bash\necho "pnpm $* url=$EMDASH_PREVIEW_URL"\n');
 		chmodSync(join(root, "bin/pnpm"), 0o755);
 	});
 	const start = (env?: Record<string, string>) =>
@@ -182,7 +178,7 @@ describe("starting the dev server", () => {
 		write(join(site, "package.json"), '{"name":"scaffold","dependencies":{"sharp":"1"}}');
 
 		expect(start({ EMDASH_PREVIEW_URL: "http://a'b" })).toBe(
-			"pnpm dev --host 0.0.0.0 store=/tmp/pnpm-store url=http://a'b",
+			"pnpm dev --host 0.0.0.0 url=http://a'b",
 		);
 	});
 
@@ -190,13 +186,6 @@ describe("starting the dev server", () => {
 		rmSync(join(site, "node_modules/.pnpm/lock.yaml"));
 
 		expect(start()).toMatch(/^pnpm dev/);
-	});
-
-	it("gives pnpm no store when it installed the dependencies from its own", () => {
-		write(join(site, "package.json"), "{}");
-		write(join(site, "node_modules/.modules.yaml"), "storeDir: /home/user/.local/share/pnpm\n");
-
-		expect(start()).toBe("pnpm dev --host 0.0.0.0 store= url=");
 	});
 });
 

@@ -67,19 +67,37 @@ RUN corepack prepare pnpm@11.9.0 --activate
 COPY --from=browser --chown=user:user /home/user/.agent-browser /home/user/.agent-browser
 COPY --from=browser --chown=user:user /tmp/agent-browser-browsers/ /home/user/.agent-browser/browsers/
 
-# The single local blank-builder scaffold is the source for all new sites. Its
-# dependencies are installed where a site lives and stay there: laying a site
-# down then copies only the scaffold's few source files beside them. The site
-# directory must hold nothing else, because a package.json in it is how the
-# builder knows that a project's site is in place.
+# pnpm refuses to add a package to a node_modules linked from another store than
+# the one it would use, so the store has one fixed path: here, and in the
+# environment of every command the builder runs (BASE_ENV in
+# src/worker/sandbox-runtime.ts).
+ENV PNPM_CONFIG_STORE_DIR=/home/user/.local/share/pnpm/store
+
+# The blank scaffold's dependencies are installed where a site lives and stay
+# there. The store ships with them: without it, `pnpm add` downloads every
+# package again, far past the exec tool's deadline. It costs almost no space,
+# as its files are hard links to those in node_modules while one layer makes
+# both. An edit to the scaffold's source does not rebuild that layer.
+COPY --chown=user:user prototype/builder-cloudflare/package.json prototype/builder-cloudflare/pnpm-lock.yaml prototype/builder-cloudflare/pnpm-workspace.yaml /home/user/.prepared/dependencies/
+RUN set -eu; \
+	site=/home/user/site; \
+	cp -a /home/user/.prepared/dependencies "$site"; \
+	pnpm --dir "$site" install --frozen-lockfile --ignore-scripts --package-import-method=hardlink --reporter=append-only; \
+	find "$site" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +; \
+	rm -rf /home/user/.prepared/dependencies
+
+# The single local blank-builder scaffold is the source for all new sites:
+# laying a site down copies only its few source files beside the dependencies.
+# The site directory must hold nothing else, because a package.json in it is how
+# the builder knows that a project's site is in place.
 COPY --chown=user:user prototype/builder-cloudflare /home/user/.prepared/builder-cloudflare
 COPY --chown=user:user scripts/warm-scaffold.mjs /tmp/warm-scaffold.mjs
 
-RUN --mount=type=cache,id=emdash-template-deps,target=/tmp/pnpm-store,uid=1001,gid=1001 set -eu; \
+RUN set -eu; \
 	site=/home/user/site; \
-	cp -a /home/user/.prepared/builder-cloudflare "$site"; \
-	pnpm --dir "$site" install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store --reporter=append-only; \
+	cp -a /home/user/.prepared/builder-cloudflare/. "$site"; \
 	node /tmp/warm-scaffold.mjs "$site" /home/user/.prepared/cms-tools.json; \
+	{ [ -d "$PNPM_CONFIG_STORE_DIR" ] && [ -n "$(find "$site/node_modules/.pnpm" -type f -links +1 -print -quit)" ]; } || { echo "The pnpm store is missing or not linked to node_modules." >&2; exit 1; }; \
 	find "$site" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +; \
 	rm -rf /tmp/warm-scaffold.mjs "$site/node_modules/.astro" "$site/node_modules/.mf" /home/user/.config/.wrangler
 
