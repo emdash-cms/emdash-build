@@ -2,6 +2,7 @@ import { cloudflare } from "@cloudflare/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
+import { pageScript } from "./scripts/page-script.js";
 
 /**
  * Keep the dev server alive through host-side unhandled rejections.
@@ -42,6 +43,7 @@ function devKeepAlive(): Plugin {
 
 export default defineConfig({
 	plugins: [
+		pageScript(),
 		react(),
 		tailwindcss(),
 		cloudflare({

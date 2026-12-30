@@ -49,6 +49,7 @@ export function Composer({
 	onPhotosChange,
 	onPhotosPendingChange,
 	photosDisabled = false,
+	attached,
 	label,
 	placeholder,
 	describedBy,
@@ -65,6 +66,8 @@ export function Composer({
 	/** Photos are still being prepared; the parent should hold off sending. */
 	onPhotosPendingChange?: (pending: boolean) => void;
 	photosDisabled?: boolean;
+	/** Shown above the words: what the message is about. */
+	attached?: ReactNode;
 	label?: string;
 	placeholder: string;
 	describedBy?: string;
@@ -161,6 +164,7 @@ export function Composer({
 
 	return (
 		<div className={`chat-composer flex flex-col ${sizing.card}`}>
+			{attached}
 			{photos.length ? (
 				<ul aria-label="Attached photos" className="flex flex-wrap gap-2 px-1 pt-1 pb-1.5">
 					{photos.map((photo, index) => (

@@ -660,6 +660,38 @@ describe("Sandbox lifetime", () => {
 		});
 	});
 
+	it("counts the owner's changes in Admin apart from the builder's own", async () => {
+		await runInDurableObject(stub(), async (instance) => {
+			install(instance, fakeContainer());
+			await instance.ensureRunning();
+			await instance.exposePort(4321, { hostname: "build.emdashcms.com", token: "tok" });
+			let status = 201;
+			const host = Reflect.get(Reflect.get(instance, "previews") as object, "host") as object;
+			Object.assign(host, { forwardLive: async () => new Response("{}", { status }) });
+			const write = (headers: Record<string, string>, path = "content/posts") =>
+				instance.fetch(new Request(preview(`/_emdash/api/${path}`, headers), { method: "POST" }));
+
+			const generation = instance.getPreviewGeneration();
+			await write({ Authorization: "Bearer builder" });
+			expect(instance.getOwnerEdits()).toBe(0);
+			await write({ Cookie: "astro-session=s" });
+			expect(instance.getOwnerEdits()).toBe(1);
+			expect(instance.getPreviewGeneration()).toBe(generation + 2);
+			// Looking at an entry.
+			await write({ Cookie: "astro-session=s" }, "content/posts/1/lock");
+			await write({ Cookie: "astro-session=s" }, "visual-editing/action-token");
+			expect(instance.getOwnerEdits()).toBe(1);
+			// A menu named "lock".
+			await write({ Cookie: "astro-session=s" }, "menus/lock");
+			expect(instance.getOwnerEdits()).toBe(2);
+
+			await instance.invalidatePreviewSnapshots();
+			status = 403;
+			await write({ Cookie: "astro-session=s" });
+			expect(instance.getOwnerEdits()).toBe(2);
+		});
+	});
+
 	it("keeps a container while BuilderAgent says the owner's tab is in use, however long", async () => {
 		await runInDurableObject(stub(), async (instance) => {
 			vi.useFakeTimers({ toFake: ["Date"] });

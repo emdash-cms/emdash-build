@@ -1,6 +1,7 @@
 import { jsonSchema, type ToolSet } from "ai";
-import { mutationKey, type MutationScope } from "../../build-convergence.js";
+import { mutationKey, UnsentWriteError, type MutationScope } from "../../build-convergence.js";
 import type { SiteSync } from "../../cms-script.js";
+import type { Replacing } from "../../tools.js";
 import {
 	McpToolFailureGuard,
 	adaptMcpToolSchema,
@@ -82,7 +83,7 @@ export function buildMcpTools(
 	convergence: MutationScope,
 	sync: SiteSync,
 	log: (text: string) => void,
-	{ quiet = false }: { quiet?: boolean } = {},
+	{ quiet = false, replacing }: { quiet?: boolean; replacing?: Replacing } = {},
 ): ToolSet {
 	const cmsTools = cms.listTools();
 	const mcpToolEntries: ToolSet = {};
@@ -126,6 +127,7 @@ export function buildMcpTools(
 							return unsafe.result;
 						}
 					}
+					if (replacing) await keepOld(cms, t.name, normalized.args, replacing, abortSignal);
 					const currentMeta = cms.find(t.name);
 					if (!currentMeta) {
 						return { success: false, error: `${t.name} is reconnecting. Try again shortly.` };
@@ -310,6 +312,52 @@ async function checkUpdateDraft(
 	}
 }
 
+/** The tool that shows what a write is about to replace, and the arguments that say where. */
+const READS_OLD: Record<string, readonly [tool: string, ...args: string[]]> = {
+	content_update: ["content_get", "collection", "id", "locale"],
+	content_delete: ["content_get", "collection", "id"],
+	menu_update: ["menu_get", "name", "locale"],
+	menu_set_items: ["menu_get", "name", "locale"],
+	settings_update: ["settings_get"],
+	taxonomy_update_term: ["taxonomy_list_terms", "taxonomy", "locale"],
+	taxonomy_delete_term: ["taxonomy_list_terms", "taxonomy", "locale"],
+	byline_update: ["byline_get", "id"],
+};
+
+/** Reports what a write replaces. A read that fails never holds up the write. */
+async function keepOld(
+	cms: CmsClient,
+	name: string,
+	args: Record<string, unknown>,
+	replacing: Replacing,
+	abortSignal?: AbortSignal,
+): Promise<void> {
+	const [tool = "", ...keys] = READS_OLD[name] ?? [];
+	const get = cms.find(tool);
+	if (!get) return;
+	const where = Object.fromEntries(keys.flatMap((key) => (args[key] ? [[key, args[key]]] : [])));
+	const at = [name.split("_")[0], ...Object.values(where)].join("/");
+	const read = await cms.call(get, where, abortSignal, 1).catch(() => undefined);
+	if (abortSignal?.aborted) throw new UnsentWriteError(abortSignal.reason);
+	if (read?.status !== "ok") return replacing(at, "not known");
+	const old = mcpResultJson(read.result);
+	replacing(at, name === "content_update" ? oldValues(args, old) : old);
+}
+
+/** What an entry holds for everything an update is about to set, as the update would write it. */
+function oldValues({ data, ...args }: Record<string, unknown>, entry: unknown) {
+	const item = (entry as { item?: Record<string, unknown> } | undefined)?.item ?? {};
+	const pick = (from: Record<string, unknown>, keys: object) =>
+		Object.fromEntries(Object.keys(keys).map((key) => [key, from[key] ?? null]));
+	const { collection: _collection, id: _id, _rev, locale: _locale, ...own } = args;
+	return {
+		...pick(item, own),
+		// No CMS tool reads an entry's terms.
+		...(own.taxonomies ? { taxonomies: "not known" } : {}),
+		...(data ? { data: pick((item.data ?? {}) as Record<string, unknown>, data) } : {}),
+	};
+}
+
 async function publishStagedUpdate(
 	cms: CmsClient,
 	log: (text: string) => void,
@@ -327,6 +375,7 @@ async function publishStagedUpdate(
 		return {
 			...(result as Record<string, unknown>),
 			success: false,
+			changed: true,
 			error: `The change was saved, but is not confirmed live: ${reason}. Read the entry before retrying content_publish; it may already be live.`,
 		};
 	};

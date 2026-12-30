@@ -467,12 +467,9 @@ describe("chat transcript", () => {
 			{ id: "empty-reply", role: "assistant", parts: [] },
 		];
 		const view = render(<ChatPanel chat={chat([], { messages })} serverTurnActive />);
-		expect(screen.getByText("Working for").parentElement?.textContent).toBe(
-			"Working for 0s· Thinking…",
-		);
 		const rows = [...view.container.querySelector(".chat-messages-scroll")!.children];
 		expect(rows).toHaveLength(4);
-		expect(rows.at(-1)?.textContent).toContain("Working for");
+		expect(rows.at(-1)?.textContent).toBe("Thinking…0s");
 	});
 
 	it("returns focus to the composer after sending", async () => {
@@ -499,7 +496,7 @@ describe("follow-up turn activity", () => {
 	const rowLabels = () =>
 		[...document.querySelectorAll(".chat-messages-scroll ol button")].map((row) => row.textContent);
 
-	it("folds finished steps under the recorded duration and reopens them on click", async () => {
+	it("keeps the steps folded behind one line, and opens them on click", async () => {
 		const user = userEvent.setup();
 		const parts = [tool(1), { type: "text", text: "Done. The contact form has its own page." }];
 		const view = render(
@@ -507,8 +504,8 @@ describe("follow-up turn activity", () => {
 				chat={chat([], { messages: [reply(parts)], isStreaming: true, status: "streaming" })}
 			/>,
 		);
-		const working = screen.getByRole("button", { name: /^Working for \d+s$/ });
-		expect(working.getAttribute("aria-expanded")).toBe("true");
+		const working = screen.getByRole("button", { name: /^Finishing up…/ });
+		expect(working.getAttribute("aria-expanded")).toBe("false");
 		expect(screen.queryByRole("button", { name: "Copy reply" })).toBeNull();
 
 		view.rerender(
@@ -606,7 +603,7 @@ describe("follow-up turn activity", () => {
 		render(<ChatPanel chat={chat([{ type: "text", text: "The menu has four links." }])} />);
 		expect(screen.getByText("The menu has four links.")).toBeTruthy();
 		expect(screen.queryByRole("button", { name: /^Worked/ })).toBeNull();
-		expect(screen.queryByText(/^Working for/)).toBeNull();
+		expect(document.querySelector(".thinking-state")).toBeNull();
 		expect(screen.getByRole("button", { name: "Copy reply" })).toBeTruthy();
 	});
 

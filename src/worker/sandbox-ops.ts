@@ -21,6 +21,8 @@ export const RESTORED =
 /** What a tool's container call throws when the restore it waited on failed, before why. */
 export const NOT_RESTORED =
 	"The site's container had stopped and the site could not be restored from its last checkpoint.";
+/** A new project's first setup failed, so there is no site for a tool to use. */
+export const NOT_SET_UP = "The new site could not be set up.";
 
 /**
  * The site under the call is gone, was just replaced by its last checkpoint,

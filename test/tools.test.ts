@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	mkdirSync,
@@ -20,6 +20,8 @@ import {
 	guardProtectedFiles,
 	MODEL_COMMAND_TIMEOUT_MS,
 	modelCommand,
+	modelCommandTimeout,
+	PACKAGE_COMMAND_TIMEOUT_MS,
 	previewScreenshotCommand,
 	shapedPhotoUrl,
 	typecheckInputsFingerprintCommand,
@@ -107,6 +109,40 @@ describe("preview screenshot", () => {
 		// An image that never loads holds the shot five seconds at most.
 		expect(settled([{ complete: false, top: 120 }], 5_001)).toBe(true);
 	});
+
+	/** What the command hands to agent-browser once a shell has read it. */
+	function steps(view?: { path: string; width: number }) {
+		const command = previewScreenshotCommand("preview-1", "/tmp/shot.png", view);
+		const script = `agent-browser() { printf '%s\\n' "$@"; }\n${command}`;
+		return execFileSync("bash", ["-c", script], { encoding: "utf8" }).split("\n");
+	}
+
+	it("opens the page it is asked for, at its width, and never with more pixels", () => {
+		expect(steps()).toEqual(
+			expect.arrayContaining(["open http://127.0.0.1:4321/", "set viewport 1024 640"]),
+		);
+		expect(steps({ path: "/menu?day=mon#top", width: 390 })).toEqual(
+			expect.arrayContaining(["open http://127.0.0.1:4321/menu?day=mon", "set viewport 390 900"]),
+		);
+		expect(steps({ path: "/", width: 4000 })).toContain("set viewport 1280 512");
+	});
+
+	it("keeps a path inside its one argument, and away from other hosts and EmDash's routes", () => {
+		const opened = (path: string) =>
+			steps({ path, width: 1024 }).filter((step) => step.startsWith("open "));
+		expect(opened("/it's' 'screenshot /etc/x' $(id) `id`;\"")).toEqual([
+			"open http://127.0.0.1:4321/it%27s%27%20%27screenshot%20/etc/x%27%20$(id)%20%60id%60;%22",
+		]);
+		for (const path of [
+			"//example.com/",
+			"/\\example.com",
+			"/_emdash/api/setup/dev-reset",
+			"/%5FEMDASH/api/setup/dev-reset",
+			"/a/..//_emdash/api/setup/dev-reset",
+			"/a\nb",
+		])
+			expect(opened(path)).toEqual(["open http://127.0.0.1:4321/"]);
+	});
 });
 
 describe("builder Vite configuration", () => {
@@ -169,7 +205,13 @@ export default defineConfig({
 		return new Function("process", [...stubs, body].join("\n"))({ env }).vite;
 	}
 
-	function expectBuilderSettings(vite: { server?: unknown; ssr?: unknown }) {
+	const isDateLocale = (dep: string) =>
+		/^emdash > @emdash-cms\/admin > react-day-picker\/locale\/[a-zA-Z-]+$/.test(dep);
+
+	function expectBuilderSettings(vite: {
+		server?: unknown;
+		ssr?: { optimizeDeps: { include: string[] } };
+	}) {
 		expect(vite.server).toEqual({
 			hmr: { protocol: "wss", host: "4321-project-token.build.example.com", clientPort: 443 },
 		});
@@ -178,7 +220,7 @@ export default defineConfig({
 				noDiscovery: true,
 				ignoreOutdatedRequests: true,
 				exclude: excludes,
-				include: deps,
+				include: [...deps, ...vite.ssr!.optimizeDeps.include.filter((dep) => isDateLocale(dep))],
 			},
 		});
 	}
@@ -187,6 +229,12 @@ export default defineConfig({
 		const vite = loadViteConfig(ensureBuilderViteConfig(scaffold, deps, excludes));
 		expectBuilderSettings(vite);
 		expect(vite.plugins).toEqual([{ tailwindcss: [] }]);
+	});
+
+	it("leaves the scaffold's dependency settings alone, which the image's Vite cache was built from", () => {
+		const shipped = loadViteConfig(scaffold).ssr;
+		expect(shipped.optimizeDeps.include.filter(isDateLocale)).toHaveLength(34);
+		expect(loadViteConfig(ensureBuilderViteConfig(scaffold, deps, excludes)).ssr).toEqual(shipped);
 	});
 
 	it("repairs a saved config whose builder settings sit in a second vite key", () => {
@@ -366,6 +414,27 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 		)();
 		expect(result.stderr).toContain("/: returned an empty HTML document");
 		expect(result.stderr).toContain("Unable to render RichText because it is undefined!");
+	});
+
+	it.each([
+		["that a new file was not there", "FileNotFoundError: File not found: about.md", null],
+		["that the old text is not known", "Permission denied", "not known"],
+	])("reports %s before writing it", async (_, reason, was) => {
+		const seen: unknown[] = [];
+		const sandbox = {
+			readFile: async () => Promise.reject(new Error(reason)),
+			writeFile: async () => {
+				seen.push("written");
+				return { success: true };
+			},
+		};
+		const tools = createTools(
+			sandbox as never,
+			{ ...toolCallbacks(), replacing: (...old: unknown[]) => seen.push(old) } as never,
+		);
+		const write = tools.write_file.execute as (input: object) => Promise<unknown>;
+		void write({ path: "src/pages/about.astro", content: "About" });
+		await vi.waitFor(() => expect(seen).toEqual([["src/pages/about.astro", was], "written"]));
 	});
 
 	it("retries a safe read once the stopped container is restored", async () => {
@@ -1158,7 +1227,7 @@ declare module "emdash" { interface EmDashCollections { pages: { layout?: PageLa
 
 describe("photo search", () => {
 	it("is offered only with an Unsplash key, since every search fails without one", () => {
-		const options = { apiToken: "test-token", cmsBaseUrl: () => "https://site.example/" };
+		const options = { apiToken: () => "test-token", cmsBaseUrl: () => "https://site.example/" };
 		const keyless = createTools({} as never, toolCallbacks() as never, options);
 		const keyed = createTools({} as never, toolCallbacks() as never, {
 			...options,
@@ -1232,7 +1301,7 @@ describe("image uploads", () => {
 		const raw = "https://images.unsplash.com/photo-basalt?ixid=1";
 		const fetchMock = serveImages([raw]);
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			unsplashAccessKey: "key",
 		}) as unknown as Record<
@@ -1282,7 +1351,7 @@ describe("image uploads", () => {
 	it("sends each image's alt text with its upload", async () => {
 		const fetchMock = serveImages();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			imageSources: new ImageSources(),
 		});
@@ -1309,7 +1378,7 @@ describe("image uploads", () => {
 		const fetchMock = serveImages();
 		const convergence = new BuildConvergence();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
@@ -1346,7 +1415,7 @@ describe("image uploads", () => {
 		const convergence = new BuildConvergence();
 		const page = "https://unsplash.com/photos/green-trees-abc123XYZ01";
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			unsplashAccessKey: "unsplash-key",
@@ -1377,7 +1446,7 @@ describe("image uploads", () => {
 	it("accepts a photo this turn's search returned, at any size", async () => {
 		serveImages(["https://images.unsplash.com/photo-found?ixid=abc"]);
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			unsplashAccessKey: "unsplash-key",
 			imageSources: new ImageSources(),
@@ -1413,7 +1482,7 @@ describe("image uploads", () => {
 		const convergence = new BuildConvergence();
 		const checkpointSite = vi.fn(async () => {});
 		const tools = createTools({} as never, { ...toolCallbacks(), checkpointSite } as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
@@ -1440,7 +1509,7 @@ describe("image uploads", () => {
 		);
 		const convergence = new BuildConvergence();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 			imageSources: new ImageSources(),
@@ -1458,7 +1527,7 @@ describe("image uploads", () => {
 	it("refuses stock photos without a source when the turn names none", async () => {
 		const fetchMock = serveImages();
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 		});
 
@@ -1493,7 +1562,7 @@ describe("stopped media batch", () => {
 		vi.stubGlobal("fetch", fetchMock);
 		const checkpointSite = vi.fn(async () => {});
 		const tools = createTools({} as never, { ...toolCallbacks(), checkpointSite } as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			abortSignal: controller.signal,
 		});
@@ -1528,7 +1597,7 @@ describe("stopped media batch", () => {
 		});
 		vi.stubGlobal("fetch", fetchMock);
 		const tools = createTools({} as never, toolCallbacks() as never, {
-			apiToken: "test-token",
+			apiToken: () => "test-token",
 			cmsBaseUrl: () => "https://site.example/",
 			convergence,
 		});
@@ -2269,6 +2338,42 @@ describe("protected site files", () => {
 		expect(command).toBe(modelCommand("sed -i s/a/b/ wrangler.jsonc"));
 		expect(command.startsWith("{ guard=$(mktemp -d")).toBe(true);
 		expect(options.timeout).toBe(MODEL_COMMAND_TIMEOUT_MS);
+	});
+
+	it("gives commands that change packages time to resolve and download them", async () => {
+		const exec = vi.fn(async () => ({ success: true, exitCode: 0, stdout: "", stderr: "" }));
+		const tools = createTools({ exec } as never, toolCallbacks() as never);
+		const run = tools.exec.execute as unknown as (input: { command: string }) => Promise<unknown>;
+
+		await run({ command: "pnpm add nanoid" });
+
+		expect(exec).toHaveBeenCalledWith(
+			modelCommand("pnpm add nanoid"),
+			expect.objectContaining({ timeout: PACKAGE_COMMAND_TIMEOUT_MS }),
+		);
+		for (const command of [
+			"pnpm add -D three",
+			"cd . && pnpm -s install",
+			"pnpm --dir /home/user/site add three",
+			"pnpm approve-builds --all",
+			"pnpm astro add mdx --yes",
+			"npx astro add mdx",
+			"(pnpm install)",
+			'bash -c "pnpm install"',
+			"pnpm install>/tmp/install.log",
+			"pnpm \\\n  add three",
+		]) {
+			expect(modelCommandTimeout(command), command).toBe(PACKAGE_COMMAND_TIMEOUT_MS);
+		}
+		for (const command of [
+			"pnpm validate",
+			"pnpm exec emdash types",
+			"pnpm update:check",
+			"pnpm typecheck; git add .",
+			"cat pnpm-lock.yaml",
+		]) {
+			expect(modelCommandTimeout(command), command).toBe(MODEL_COMMAND_TIMEOUT_MS);
+		}
 	});
 
 	it("refuses shell commands while validation is current, so a diagnostic cannot void it", async () => {

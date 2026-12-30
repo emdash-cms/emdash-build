@@ -31,10 +31,20 @@ const STEP_ICONS: Record<StepKind, Icon> = {
 	refresh: ArrowClockwise,
 };
 
+/** What the agent is doing, in the owner's words. The steps themselves are a press away. */
+const DOING: Record<StepKind, string> = {
+	search: "Looking around the site…",
+	read: "Looking around the site…",
+	edit: "Making the change…",
+	run: "Running a command…",
+	check: "Checking it works…",
+	screenshot: "Checking how it looks…",
+	media: "Adding photos…",
+	refresh: "Updating the preview…",
+};
+
 /** How long the old status line takes to leave: `--think-swap` plus `--think-gap`. */
 const THINK_SWAP_MS = 200;
-/** A pause shorter than this between steps is not called thinking, so the line does not flicker. */
-const THINKING_AFTER_MS = 500;
 
 const ROW_CLASS =
 	"flex h-7 w-full min-w-0 items-center gap-2 rounded-md text-left text-sm text-text-tertiary";
@@ -52,18 +62,16 @@ export function TurnActivity({
 	startedAt?: number;
 	onOpenDetails?: () => void;
 }) {
-	// Undefined until the reader toggles: open while working, folded once done.
-	const [toggled, setToggled] = useState<boolean>();
+	const [open, setOpen] = useState(false);
 	const listId = useId();
 	const elapsed = useElapsedTime(active, startedAt);
 	const parts = message?.parts ?? [];
 	const steps = parts.filter(isActivityTool);
-	const quiet =
-		active && !status && !steps.some((part) => !isToolDone(part)) && finalTextIndex(parts) < 0;
-	const thinking = useSettled(quiet, THINKING_AFTER_MS);
-	// A step can be waiting on the site's restore, so the agent's status stays beside the timer.
-	const phase =
-		active && status ? status.replace(/\.{3}$/, "…") : thinking ? "Thinking…" : undefined;
+	const last = steps.at(-1);
+	const doing =
+		finalTextIndex(parts) >= 0 ? "Finishing up…" : last ? DOING[toolStep(last).kind] : "Thinking…";
+	// A step can be waiting on the site's restore, which the agent's status says.
+	const phase = active ? status?.replace(/\.{3}$/, "…") || doing : undefined;
 	const statusLines = useStatusLines(phase);
 	const durationMs = (message?.metadata as { durationMs?: unknown } | undefined)?.durationMs;
 	const worked =
@@ -74,12 +82,10 @@ export function TurnActivity({
 	if (!active && steps.length === 0) return null;
 
 	const toggleable = steps.length > 0;
-	const open = toggleable ? (toggled ?? active) : true;
 	const heading = active ? (
 		<>
-			{phase ? <span>Working for</span> : <ShimmerText>Working for</ShimmerText>}{" "}
-			{elapsed ? <span className="tabular-nums">{elapsed}</span> : null}
 			<ThinkingState {...statusLines} />
+			{elapsed ? <span className="ms-1 tabular-nums">{elapsed}</span> : null}
 		</>
 	) : (
 		<span>{worked}</span>
@@ -92,7 +98,7 @@ export function TurnActivity({
 					type="button"
 					aria-expanded={open}
 					aria-controls={listId}
-					onClick={() => setToggled(!open)}
+					onClick={() => setOpen(!open)}
 					className="inline-flex h-7 max-w-full items-center gap-1 rounded-md text-sm text-text-tertiary hover:text-text-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
 				>
 					{heading}
@@ -151,20 +157,6 @@ export function TurnActivity({
 	);
 }
 
-/** True once `value` has held for `delayMs`; true at once if it already held when mounted. */
-function useSettled(value: boolean, delayMs: number) {
-	const [settled, setSettled] = useState(value);
-	useEffect(() => {
-		if (!value) {
-			setSettled(false);
-			return;
-		}
-		const timer = window.setTimeout(() => setSettled(true), delayMs);
-		return () => window.clearTimeout(timer);
-	}, [value, delayMs]);
-	return value && settled;
-}
-
 type StatusLine = { text: string; key: number };
 
 /**
@@ -196,7 +188,7 @@ function ThinkingState({ shown, leaving }: ReturnType<typeof useStatusLines>) {
 		<span className="thinking-state">
 			{leaving.map((line) => (
 				<span key={line.key} aria-hidden="true" className="thinking-line thinking-line-exit">
-					<ShimmerText className="truncate">{`· ${line.text}`}</ShimmerText>
+					<ShimmerText className="truncate">{line.text}</ShimmerText>
 				</span>
 			))}
 			{shown.text ? (
@@ -204,7 +196,7 @@ function ThinkingState({ shown, leaving }: ReturnType<typeof useStatusLines>) {
 					key={shown.key}
 					className={`thinking-line ${shown.entering ? "thinking-line-enter" : ""}`}
 				>
-					<ShimmerText className="truncate">{`· ${shown.text}`}</ShimmerText>
+					<ShimmerText className="truncate">{shown.text}</ShimmerText>
 				</span>
 			) : null}
 		</span>

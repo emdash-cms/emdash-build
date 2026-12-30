@@ -4,6 +4,7 @@ import { CaretDown } from "@phosphor-icons/react/CaretDown";
 import { CaretLeft } from "@phosphor-icons/react/CaretLeft";
 import { CaretRight } from "@phosphor-icons/react/CaretRight";
 import { Check } from "@phosphor-icons/react/Check";
+import { Cursor } from "@phosphor-icons/react/Cursor";
 import { Desktop } from "@phosphor-icons/react/Desktop";
 import { DeviceMobile } from "@phosphor-icons/react/DeviceMobile";
 import { DeviceTablet } from "@phosphor-icons/react/DeviceTablet";
@@ -11,6 +12,14 @@ import { DotsThree } from "@phosphor-icons/react/DotsThree";
 import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { Menu } from "@base-ui/react/menu";
 import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
+import {
+	picksCommand,
+	readPicksEvent,
+	type PagePick,
+	type PageThing,
+	type PicksEvent,
+	type PicksView,
+} from "../../shared/page-picks.js";
 import {
 	isAdminPreviewPath,
 	mergePreviewRoutes,
@@ -34,6 +43,8 @@ import {
 	stepPreviewHistory,
 	type PreviewHistory,
 } from "../preview-history.js";
+import { CommentBox } from "../page-picks/CommentBox.js";
+import type { PageSelection } from "../page-picks/use-page-picks.js";
 import { PreviewAddressBar } from "./PreviewAddressBar.js";
 import { PreviewIllustration, type PreviewIllustrationState } from "./PreviewIllustration.js";
 
@@ -186,6 +197,7 @@ export function PreviewBrowser({
 	onCheckRouteSnapshot,
 	slotWait,
 	paused = false,
+	selection,
 }: {
 	kind: "site" | "admin";
 	url?: string;
@@ -201,6 +213,8 @@ export function PreviewBrowser({
 	onCheckRouteSnapshot?: (path: string) => Promise<"current" | "stale" | "missing">;
 	slotWait?: { ahead?: number; gaveUp?: boolean };
 	paused?: boolean;
+	/** Left out while nothing on the page can be picked. */
+	selection?: PageSelection;
 }) {
 	const [target, setTarget] = useState<"draft" | "live">("draft");
 	const [viewport, setViewport] = useState<Viewport>("desktop");
@@ -210,6 +224,7 @@ export function PreviewBrowser({
 	const [snapshot, setSnapshot] = useState<PreviewSnapshot>("live");
 	/** Bumped on every bridge report so a repeated STALE schedules another retry. */
 	const [reportCount, setReportCount] = useState(0);
+	const onPicksEvent = useRef<((event: PicksEvent) => void) | undefined>(undefined);
 	const staleRetries = useRef({ path: "", count: 0 });
 	const [routes, setRoutes] = useState<Map<string, PreviewLink>>(() => new Map());
 	const [loading, setLoading] = useState(false);
@@ -546,6 +561,8 @@ export function PreviewBrowser({
 			const iframe = iframeRef.current;
 			if (!iframe || event.source !== iframe.contentWindow || replacingFrame.current) return;
 			if (event.origin !== frameOriginRef.current) return;
+			const picksEvent = readPicksEvent(event.data);
+			if (picksEvent) return onPicksEvent.current?.(picksEvent);
 			const message = parsePreviewBridgeMessage(event.data);
 			if (!message) return;
 			if (message.type === "navigating") {
@@ -773,7 +790,8 @@ export function PreviewBrowser({
 	// A draft page cannot load while the editor wakes or restarts, so that is no error.
 	const draftWaking =
 		kind === "site" && target === "draft" && editorWaking && frameStatus !== "ready";
-	const fallback =
+	const picking = kind === "site" && target === "draft" ? selection : undefined;
+	const screen =
 		pausedFrame && frameBase
 			? "paused"
 			: !draftFallback
@@ -787,6 +805,8 @@ export function PreviewBrowser({
 							: frameStatus === "error"
 								? "error"
 								: "loading";
+	// While picking, a reload changes the page in place instead of covering it.
+	const fallback = screen === "loading" && picking?.on && reportCount ? undefined : screen;
 	// The page shown while the editor is down is the saved one: its links and forms would fail
 	// and be lost, so it holds still until the editor is back. The address bar says why.
 	const savedPageOnly = kind === "site" && !fallback && editorWaking && frameStatus === "ready";
@@ -797,6 +817,42 @@ export function PreviewBrowser({
 		fallback === "signin" ||
 		fallback === "needsChat" ||
 		fallback === "paused";
+	const pagePath = previewDocumentPath(path);
+	const comment =
+		picking?.on && !fallback && picking.open?.pick.path === pagePath ? picking.open : undefined;
+	onPicksEvent.current = (event) => {
+		if (event.type === "place") return comment && picking?.place(event.rect);
+		// Pressing the page, or a key in it, gives it the keyboard. Without that nobody pressed
+		// anything: the site's own code can post here too.
+		if (!picking?.on || document.activeElement !== iframeRef.current) return;
+		if (event.type === "escape") {
+			if (comment) picking.cancel();
+			else picking.turnOff();
+		} else picking.press(event.thing, event.rect, pagePath, iframeRef.current?.clientWidth ?? 0);
+	};
+	// What the owner says about a thing is not the page's business.
+	const asSeen = ({ path: _path, comment: _comment, ...thing }: PagePick): PageThing => thing;
+	const picksView: PicksView = {
+		on: Boolean(picking?.on),
+		picked: (picking?.picks?.things ?? []).filter((pick) => pick.path === pagePath).map(asSeen),
+		...(comment ? { open: asSeen(comment.pick), reveal: comment.asked } : {}),
+	};
+	// Asked for from the chat, it may be on another page.
+	const asked = selection?.open?.asked;
+	const answered = useRef(asked);
+	useEffect(() => {
+		if (!selection?.open || asked === answered.current) return;
+		if (target === "live") return setTarget("draft");
+		answered.current = asked;
+		if (selection.open.pick.path !== pagePath) navigate(selection.open.pick.path);
+	}, [asked, target]);
+	const picksShown = useRef(false);
+	useEffect(() => {
+		if (!frameOrigin || (!picksView.on && !picksShown.current)) return;
+		picksShown.current = picksView.on;
+		iframeRef.current?.contentWindow?.postMessage(picksCommand(picksView), frameOrigin);
+	}, [reportCount, frameOrigin, JSON.stringify(picksView)]);
+
 	const addressLabel =
 		reopenState === "unknown" && needsEditor
 			? "Reconnecting…"
@@ -977,6 +1033,24 @@ export function PreviewBrowser({
 					</Menu.Portal>
 				</Menu.Root>
 
+				{picking ? (
+					<button
+						type="button"
+						aria-pressed={picking.on}
+						aria-label="Point and comment"
+						title={picking.on ? "Stop commenting" : "Point at anything on the page to change it"}
+						disabled={!picking.on && (!buildComplete || !reportCount || previewBlocked)}
+						onClick={() => {
+							if (picking.on) return picking.turnOff();
+							picking.turnOn();
+							iframeRef.current?.focus();
+						}}
+						className="icon-button point-toggle"
+					>
+						<Cursor size={17} weight={picking.on ? "fill" : "regular"} aria-hidden="true" />
+					</button>
+				) : null}
+
 				<Menu.Root>
 					<Menu.Trigger
 						disabled={!hasActions}
@@ -1037,6 +1111,13 @@ export function PreviewBrowser({
 								className="h-full w-full border-0 bg-surface-raised"
 							/>
 						</div>
+						{comment && picking ? (
+							<CommentBox
+								comment={comment}
+								selection={picking}
+								onCancel={() => iframeRef.current?.focus()}
+							/>
+						) : null}
 						{fallback ? (
 							<div
 								role={

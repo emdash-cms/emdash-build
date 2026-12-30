@@ -33,6 +33,8 @@ import { SerialTaskQueue } from "./serial-task-queue.js";
 import type { BlockRendererValidationResult } from "./block-renderer-validation.js";
 import type { PublicSiteAuditResult } from "./public-site-audit.js";
 import { isSandboxInterruption, RESTORED, type SandboxOps } from "./sandbox-ops.js";
+import { siteRoutePath } from "./site-dev-routes.js";
+import { normalizePreviewPath, previewDocumentPath } from "../shared/preview-navigation.js";
 
 /** Base path for the scaffolded site inside the sandbox */
 export const SITE_PATH = "/home/user/site";
@@ -379,6 +381,18 @@ export function guardProtectedFiles(command: string): string {
 
 /** How long the model's shell commands may run, so a hung one cannot block later tools. */
 export const MODEL_COMMAND_TIMEOUT_MS = 12_000;
+/**
+ * How long one may run when it changes the site's packages: pnpm resolves the
+ * whole tree again and downloads what is new, about 10 s for a small package.
+ */
+export const PACKAGE_COMMAND_TIMEOUT_MS = 60_000;
+/** pnpm or npx with one of these verbs, after any options or a tool's name (`pnpm astro add`). */
+const PACKAGE_COMMAND =
+	/\b(?:pnpm|npx)\s(?:(?:[^;&|\n]|\\\n)*\s)?(?:add|install|i|ci|remove|rm|uninstall|un|update|upgrade|up|dedupe|rebuild|approve-builds)(?![\w:.-])/;
+
+export function modelCommandTimeout(command: string): number {
+	return PACKAGE_COMMAND.test(command) ? PACKAGE_COMMAND_TIMEOUT_MS : MODEL_COMMAND_TIMEOUT_MS;
+}
 
 /**
  * The model's shell command as the exec tool runs it: in a login shell, with
@@ -832,7 +846,12 @@ export function stripWorkerEntry(src: string): string {
 	return src.replace(/export\s*{\s*default\s*,\s*PluginBridge\s*}/, "export { default }");
 }
 
+/** Told what a change replaces, just before it does: a file's text, or an entry's old values. */
+export type Replacing = (at: string, was: unknown) => void;
+
 interface ToolCallbacks {
+	/** Kept while the owner may ask for a change back. Edits need none: the call holds the old text. */
+	replacing?: Replacing;
 	/** Refresh the durable HTML snapshot, then reload the preview iframe. */
 	reloadPreview: () => Promise<void>;
 	/** Wait for the preview render under way, if any: the dev server holds a page asked for meanwhile. */
@@ -866,8 +885,8 @@ interface ToolOptions {
 	unsplashAccessKey?: string;
 	/** Stock and random photos this turn may upload; only searched ones when absent. */
 	imageSources?: ImageSources;
-	/** Full-scope API token for the site's EmDash instance (Worker-side only) */
-	apiToken?: string;
+	/** Full-scope API token for the site's EmDash instance (Worker-side only). Read at call time: a first build's tools exist before setup has made it. */
+	apiToken?: () => string | undefined;
 	/** Public preview URL of the site (ends with `/`), used to reach the CMS API. Read at call time: a restore can move a quick-tunnel preview. */
 	cmsBaseUrl?: () => string | undefined;
 	/** Set on a site's first build: what the user asked for, and the direction its page follows. */
@@ -1158,14 +1177,38 @@ const IN_VIEW_IMAGES_SETTLED =
 	"[...document.images].every((image) => image.complete || !image.getClientRects().length || " +
 	"image.getBoundingClientRect().top >= innerHeight || image.getBoundingClientRect().left >= innerWidth))";
 
-/** Screenshot the dev server's home page from inside the container, in a session of its own. */
-export function previewScreenshotCommand(session: string, outPath: string): string {
+/** As many pixels as 1024 by 640, whatever the width. */
+const SHOT_PIXELS = 1024 * 640;
+
+export interface PreviewView {
+	path: string;
+	width: number;
+}
+
+/** Screenshot a page of the dev server from inside the container, in a session of its own. */
+export function previewScreenshotCommand(
+	session: string,
+	outPath: string,
+	view: PreviewView = { path: "/", width: 1024 },
+): string {
+	const width = Math.min(1280, Math.max(320, Math.round(view.width)));
+	const height = Math.min(900, Math.floor(SHOT_PIXELS / width));
 	return (
 		`AGENT_BROWSER_DEFAULT_TIMEOUT=45000 AGENT_BROWSER_ARGS=--disable-dev-shm-usage agent-browser --session ${session} ` +
 		`--allowed-domains localhost,127.0.0.1 ` +
-		`batch 'open http://127.0.0.1:4321/' 'set viewport 1024 640' 'wait --fn "${IN_VIEW_IMAGES_SETTLED}"' ` +
+		`batch 'open http://127.0.0.1:4321${shotPath(view.path)}' 'set viewport ${width} ${height}' 'wait --fn "${IN_VIEW_IMAGES_SETTLED}"' ` +
 		`'screenshot ${outPath}' 'close'`
 	);
+}
+
+/**
+ * A page's path as the screenshot's shell command can hold it. The browser sent
+ * it, and from inside the container EmDash's own routes can reset the site.
+ */
+function shotPath(path: string): string {
+	const page = previewDocumentPath(normalizePreviewPath(path) ?? "/");
+	const route = siteRoutePath(new URL(`http://localhost${page}`));
+	return !route || route.toLowerCase().startsWith("/_emdash") ? "/" : page.replaceAll("'", "%27");
 }
 
 /** Undefined when the digest cannot be computed. */
@@ -1419,7 +1462,7 @@ export function createMediaTools(options: {
 	unsplashAccessKey?: string;
 	/** Searches add to it; uploads take stock and random photos only from it. */
 	imageSources: ImageSources;
-	apiToken?: string;
+	apiToken?: () => string | undefined;
 	cmsBaseUrl?: () => string | undefined;
 }) {
 	const unsourcedImage = options.unsplashAccessKey
@@ -1541,7 +1584,7 @@ export function createMediaTools(options: {
 					.describe("All images to upload in this call"),
 			}),
 			execute: async ({ images: requested }) => {
-				const token = options.apiToken;
+				const token = options.apiToken?.();
 				const base = options.cmsBaseUrl?.();
 				const images = requested.map(({ photo, ...image }) => ({
 					...image,
@@ -2019,6 +2062,7 @@ export function createTools(
 					async () => {
 						try {
 							const existing = await currentSandbox().readFile(fullPath, { encoding: "utf-8" });
+							callbacks.replacing?.(path, existing.success ? existing.content : null);
 							if (existing.success && existing.content === content) {
 								return {
 									changed: false as const,
@@ -2033,6 +2077,7 @@ export function createTools(
 						} catch (error) {
 							if (isSandboxInterruption(error)) throw error;
 							// A missing/unreadable destination is handled by the write below.
+							callbacks.replacing?.(path, isSandboxFileNotFound(error) ? null : "not known");
 						}
 						return {
 							changed: true as const,
@@ -2159,6 +2204,7 @@ export function createTools(
 							};
 						}
 
+						for (const file of changed) callbacks.replacing?.(file.path, file.original ?? null);
 						return {
 							changed: true as const,
 							operation: async () => {
@@ -2565,7 +2611,8 @@ export function createTools(
 			description:
 				"Run a shell command in the sandbox. Working directory is the site root. " +
 				"Use for: checking the site (curl localhost:4321), debugging, inspecting files, etc. " +
-				"Commands are terminated after 12 seconds so a hung process cannot block later tools. " +
+				"Commands are terminated after 12 seconds so a hung process cannot block later tools; " +
+				"`pnpm add` and other pnpm commands that change packages get 60 seconds. " +
 				"Builder-managed files are restored if a command changes them.",
 			inputSchema: z.object({
 				command: z.string().describe("The shell command to execute"),
@@ -2583,7 +2630,7 @@ export function createTools(
 				return trackedMutation(async () => {
 					const result = await currentSandbox().exec(modelCommand(command), {
 						cwd: SITE_PATH,
-						timeout: MODEL_COMMAND_TIMEOUT_MS,
+						timeout: modelCommandTimeout(command),
 						signal: options.abortSignal,
 					});
 					const notices = protectedFileNotices(result.stderr);

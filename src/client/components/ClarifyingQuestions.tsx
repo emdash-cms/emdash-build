@@ -156,7 +156,9 @@ export function ClarifyingQuestions({
 						))}
 					</div>
 
-					<div className="questionnaire-body -m-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain p-1">
+					{/* `relative` keeps the visually hidden inputs inside this scroller. Otherwise
+					focusing one scrolls the card, which has no scrollbar to bring it back. */}
+					<div className="questionnaire-body relative -m-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain p-1">
 						<fieldset
 							key={current}
 							onAnimationEnd={onQuestionAnimationEnd}

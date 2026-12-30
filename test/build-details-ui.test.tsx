@@ -55,12 +55,15 @@ function openLiveRow(root: { querySelector(selector: string): Element | null } =
 	return root.querySelector('[data-live-row][data-open="true"]')?.textContent ?? undefined;
 }
 
-/** What each working turn's header reads, such as "Working for 4s", leaving out a status line on its way out. */
-function workingHeaders() {
-	return screen.getAllByText("Working for").map((label) => {
-		const header = label.parentElement!.cloneNode(true) as HTMLElement;
-		for (const leaving of header.querySelectorAll('[aria-hidden="true"]')) leaving.remove();
-		return header.textContent;
+/** What each working turn's line reads, such as "Thinking… 4s", leaving out words on their way out. */
+function workingLines() {
+	return [...document.querySelectorAll(".thinking-state")].map((state) => {
+		const line = state.parentElement!.cloneNode(true) as HTMLElement;
+		for (const leaving of line.querySelectorAll('[aria-hidden="true"]')) leaving.remove();
+		return [...line.children]
+			.map((part) => part.textContent)
+			.filter(Boolean)
+			.join(" ");
 	});
 }
 
@@ -246,9 +249,9 @@ describe("initial generation activity", () => {
 					chatStatus="submitted"
 				/>,
 			);
-			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+			expect(workingLines()).toEqual(["Thinking… 0s"]);
 			act(() => vi.advanceTimersByTime(10_000));
-			expect(workingHeaders()).toEqual(["Working for 10s· Thinking…"]);
+			expect(workingLines()).toEqual(["Thinking… 10s"]);
 
 			view.rerender(
 				<Workspace
@@ -257,9 +260,10 @@ describe("initial generation activity", () => {
 					streaming
 				/>,
 			);
-			const header = screen.getByRole("button", { name: /^Working for 10s/ });
+			const header = screen.getByRole("button", { name: /10s$/ });
 			expect(header.textContent).toContain("Adjusting the layout…");
-			expect(header.getAttribute("aria-expanded")).toBe("true");
+			expect(header.getAttribute("aria-expanded")).toBe("false");
+			fireEvent.click(header);
 			const steps = document.getElementById(header.getAttribute("aria-controls")!)!;
 			expect(
 				within(steps)
@@ -299,7 +303,7 @@ describe("initial generation activity", () => {
 			);
 			expect(within(steps).getByRole("button", { name: "Take screenshot" })).toBeTruthy();
 			act(() => vi.advanceTimersByTime(64_000));
-			expect(workingHeaders()).toEqual(["Working for 1m 14s· Reviewing the preview…"]);
+			expect(workingLines()).toEqual(["Reviewing the preview… 1m 14s"]);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -326,19 +330,16 @@ describe("initial generation activity", () => {
 				draftStorageKey,
 			};
 			const firstTab = render(<ChatPanel {...props} />);
-			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+			expect(workingLines()).toEqual(["Thinking… 0s"]);
 			act(() => vi.advanceTimersByTime(10_000));
 
 			const secondTab = render(<ChatPanel {...props} />);
-			expect(workingHeaders()).toEqual([
-				"Working for 10s· Thinking…",
-				"Working for 10s· Thinking…",
-			]);
+			expect(workingLines()).toEqual(["Thinking… 10s", "Thinking… 10s"]);
 			firstTab.unmount();
 			secondTab.unmount();
 
 			render(<ChatPanel {...props} />);
-			expect(workingHeaders()).toEqual(["Working for 10s· Thinking…"]);
+			expect(workingLines()).toEqual(["Thinking… 10s"]);
 		} finally {
 			stored.delete(`${draftStorageKey}:activity-start:turn:user-running`);
 			vi.useRealTimers();
@@ -359,7 +360,7 @@ describe("initial generation activity", () => {
 		const view = render(
 			<Workspace messages={[firstMessage, buildMessage, request, review]} status="Reviewing…" />,
 		);
-		expect(workingHeaders()).toEqual(["Working for 0s· Reviewing…"]);
+		expect(workingLines()).toEqual(["Reviewing… 0s"]);
 
 		view.rerender(
 			<Workspace
@@ -383,11 +384,11 @@ describe("initial generation activity", () => {
 				status="Restoring session…"
 			/>,
 		);
-		expect(workingHeaders()).toEqual(["Working for 0s· Restoring session…"]);
+		expect(workingLines()).toEqual(["Restoring session… 0s"]);
 		expect(screen.getByRole("button", { name: "Read src/pages/about.astro" })).toBeTruthy();
 	});
 
-	it("swaps the status line, and calls a pause between steps thinking", () => {
+	it("swaps the status line with each kind of step, and keeps it in a pause between them", () => {
 		vi.useFakeTimers();
 		try {
 			const request = {
@@ -415,36 +416,29 @@ describe("initial generation activity", () => {
 			const reasoning = { type: "reasoning", text: "Checking the footer", state: "done" };
 			const done = { ...read, state: "output-available", output: { success: true } };
 			const view = render(turn([reasoning]));
-			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+			expect(workingLines()).toEqual(["Thinking… 0s"]);
 
 			view.rerender(turn([reasoning, { ...read, state: "input-available" }]));
-			expect(workingHeaders()).toEqual(["Working for 0s"]);
-			expect(screen.getByText("· Thinking…").parentElement?.className).toContain(
-				"thinking-line-exit",
-			);
-			act(() => vi.advanceTimersByTime(200));
-			expect(screen.queryByText("· Thinking…")).toBeNull();
-
-			view.rerender(turn([reasoning, done]));
-			act(() => vi.advanceTimersByTime(400));
-			expect(workingHeaders()).toEqual(["Working for 0s"]);
-			act(() => vi.advanceTimersByTime(100));
-			expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
-			expect(screen.getByText("· Thinking…").parentElement?.className).toContain(
-				"thinking-line-enter",
-			);
-
-			view.rerender(turn([reasoning, done], "Updating content…"));
-			expect(workingHeaders()).toEqual(["Working for 0s· Updating content…"]);
-			const leaving = screen.getByText("· Thinking…").parentElement!;
+			expect(workingLines()).toEqual(["Looking around the site… 0s"]);
+			const leaving = screen.getByText("Thinking…").parentElement!;
 			expect(leaving.getAttribute("aria-hidden")).toBe("true");
 			expect(leaving.className).toContain("thinking-line-exit");
 			act(() => vi.advanceTimersByTime(200));
-			expect(screen.queryByText("· Thinking…")).toBeNull();
+			expect(screen.queryByText("Thinking…")).toBeNull();
+
+			view.rerender(turn([reasoning, done]));
+			act(() => vi.advanceTimersByTime(600));
+			expect(workingLines()).toEqual(["Looking around the site… 0s"]);
+
+			view.rerender(turn([reasoning, done], "Updating content…"));
+			expect(workingLines()).toEqual(["Updating content… 0s"]);
+			expect(document.querySelector(".thinking-line:not([aria-hidden])")?.className).toContain(
+				"thinking-line-enter",
+			);
 
 			view.rerender(turn([reasoning, done, { type: "text", text: "Tidied the footer." }]));
 			act(() => vi.advanceTimersByTime(1_000));
-			expect(workingHeaders()).toEqual(["Working for 1s"]);
+			expect(workingLines()).toEqual(["Finishing up… 1s"]);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -1739,7 +1733,7 @@ describe("build details handoff", () => {
 			<Workspace messages={[firstMessage]} status="Opening a blank site canvas…" />,
 		);
 		const preview = screen.getByTitle("Site preview");
-		expect(workingHeaders()).toEqual(["Working for 0s· Opening a blank site canvas…"]);
+		expect(workingLines()).toEqual(["Opening a blank site canvas… 0s"]);
 
 		view.rerender(
 			<Workspace messages={[firstMessage, buildMessage]} status="Reviewing the preview…" />,
@@ -2028,7 +2022,7 @@ describe("live activity", () => {
 				chatStatus="submitted"
 			/>,
 		);
-		expect(workingHeaders()).toEqual(["Working for 0s· Thinking…"]);
+		expect(workingLines()).toEqual(["Thinking… 0s"]);
 		expect(screen.queryByRole("button", { name: /^Working for/ })).toBeNull();
 		view.rerender(
 			<Workspace
@@ -2038,7 +2032,7 @@ describe("live activity", () => {
 				chatStatus="submitted"
 			/>,
 		);
-		expect(workingHeaders()).toEqual(["Working for 0s· Restoring session…"]);
+		expect(workingLines()).toEqual(["Restoring session… 0s"]);
 		expect(screen.queryByText("Live")).toBeNull();
 	});
 
@@ -2056,7 +2050,7 @@ describe("live activity", () => {
 				serverTurnActive
 			/>,
 		);
-		expect(workingHeaders()).toEqual(["Working for 0s· Installing dependencies…"]);
+		expect(workingLines()).toEqual(["Installing dependencies… 0s"]);
 	});
 
 	it("follows the first build's phase while no chat turn is streaming", async () => {
@@ -2503,5 +2497,14 @@ describe("streamed rows in the first build", () => {
 		expect(
 			within(details).getByRole("button", { name: "Wrote src/pages/index.astro" }),
 		).toBeTruthy();
+	});
+
+	it("keeps its hidden status inside the scroller, so the page itself never scrolls", () => {
+		render(<BuildDetails message={buildMessage as never} streaming={false} />);
+		const details = screen.getByRole("region", { name: "Build activity" });
+		const scroller = details.querySelector(".overflow-y-auto");
+		expect(scroller).toBeTruthy();
+		// jsdom has no layout: the nearest `relative` is what the status is positioned against.
+		expect(within(details).getByRole("status").closest(".relative")).toBe(scroller);
 	});
 });

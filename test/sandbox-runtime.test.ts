@@ -574,14 +574,13 @@ describe("commands", { timeout: 30_000 }, () => {
 	it("runs a command in bash with the image environment restated", async () => {
 		const { container, runtime } = await running();
 
-		const result = await runtime.exec('echo "$HOME $GREETING"; echo oops >&2; exit 3', {
-			env: { GREETING: "hi" },
-		});
+		const command = 'echo "$HOME $PNPM_CONFIG_STORE_DIR $GREETING"; echo oops >&2; exit 3';
+		const result = await runtime.exec(command, { env: { GREETING: "hi" } });
 
 		expect(result).toEqual({
 			success: false,
 			exitCode: 3,
-			stdout: "/home/user hi\n",
+			stdout: "/home/user /home/user/.local/share/pnpm/store hi\n",
 			stderr: "oops\n",
 		});
 		// Even an untimed command runs under timeout, which passes Stop on to its children.
@@ -594,6 +593,8 @@ describe("commands", { timeout: 30_000 }, () => {
 			"-c",
 		]);
 		expect(BASE_ENV.NODE_EXTRA_CA_CERTS).toBe("/etc/ssl/certs/emdash-ca-bundle.pem");
+		// A package with a blocked build script must not fail every later install.
+		expect(BASE_ENV.PNPM_CONFIG_STRICT_DEP_BUILDS).toBe("false");
 	});
 
 	it("wraps a timed command in GNU timeout, keeping its exit status", async () => {

@@ -101,7 +101,7 @@ function install(programs: Record<string, Program>) {
 		metrics,
 		abortSignal: new AbortController().signal,
 		imageSources: new ImageSources(),
-		apiToken: "test-token",
+		apiToken: () => "test-token",
 		cmsBaseUrl: () => "https://preview.test/",
 		sync: { refreshPreview: refresh, checkpoint },
 		statusLine: () => ({ set: () => {}, clear: () => {} }),

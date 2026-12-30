@@ -60,6 +60,22 @@ export function isPreviewContentMutation(request: Request): boolean {
 }
 
 /**
+ * Whether a content mutation is the owner's own change in Admin. The builder's
+ * media uploads carry its token, where Admin sends the editor's cookie. Opening
+ * an entry takes a lock on it, and the visual editor renews a token: neither
+ * changes anything.
+ */
+export function isOwnerEdit(request: Request): boolean {
+	const { pathname } = new URL(request.url);
+	return (
+		isPreviewContentMutation(request) &&
+		!request.headers.has("Authorization") &&
+		!/^\/_emdash\/api\/content\/[^/]+\/[^/]+\/lock$/.test(pathname) &&
+		pathname !== "/_emdash/api/visual-editing/action-token"
+	);
+}
+
+/**
  * A response negotiated on request headers (anything beyond Accept-Encoding)
  * has no single correct body per path, so it must never become a snapshot,
  * however it was rendered. Such routes are always served live.

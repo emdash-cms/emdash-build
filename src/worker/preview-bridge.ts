@@ -1,4 +1,9 @@
-import { PREVIEW_EDITOR_RETURN_PARAM, type PreviewSnapshot } from "../shared/preview-navigation.js";
+import picksScript from "../page/main.ts?script";
+import {
+	PREVIEW_EDITOR_RETURN_PARAM,
+	type PreviewSnapshot,
+	isAdminPreviewPath,
+} from "../shared/preview-navigation.js";
 
 /**
  * The preview is cross-origin to the builder app, so the app cannot read the
@@ -156,7 +161,12 @@ export function previewBridgeScript(config: {
 	return `<script data-emdash-preview-bridge>${BRIDGE_SCRIPT.replace("__CONFIG__", json)}</script>`;
 }
 
-/** Add the navigation bridge to a proxied HTML document response. */
+/** What lets the builder point at things on the page. It does nothing until the builder asks. */
+function pagePicksScript(parentOrigin: string): string {
+	return `<script data-emdash-page-picks>(function(builderOrigin){${picksScript}})(${JSON.stringify(parentOrigin)})</script>`;
+}
+
+/** Add the navigation bridge, and on the site's own pages the pointing, to a proxied HTML document response. */
 export function injectPreviewBridge(
 	request: Request,
 	response: Response,
@@ -190,12 +200,13 @@ export function injectPreviewBridge(
 			headers,
 		});
 	}
-	const script = previewBridgeScript({
+	const bridge = previewBridgeScript({
 		parentOrigin,
 		snapshot: previewSnapshotState(response.headers.get("X-EmDash-Preview-Cache")),
 		localEditorCookies: url.protocol === "http:" && url.hostname.endsWith(".localhost"),
 		editorReturnUrl,
 	});
+	const script = isAdminPreviewPath(url.pathname) ? bridge : bridge + pagePicksScript(parentOrigin);
 	headers.delete("Content-Length");
 	let injected = false;
 	return new HTMLRewriter()

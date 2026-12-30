@@ -65,6 +65,7 @@ export class BuilderHarness {
 	) {
 		this.actions = new SiteActions(db, interrupt);
 		this.specialists = createBuilderSpecialists({
+			siteOpened: async () => (await this.scope()).opened(),
 			readRevision: async (signal) => {
 				const scope = await this.scope();
 				signal.throwIfAborted();

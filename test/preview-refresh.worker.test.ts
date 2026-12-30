@@ -294,11 +294,20 @@ describe("dependencies for a restored site", () => {
 
 			await expect(harness.restoreDependencies()).resolves.toBe(0);
 			expect(installDeps).not.toHaveBeenCalled();
-			expect(String(exec.mock.calls[0]?.[0])).toContain("builder-cloudflare.tgz");
+			expect(String(exec.mock.calls[0]?.[0])).toContain(
+				"/.prepared/builder-cloudflare/pnpm-lock.yaml",
+			);
 
 			preparedExit = 1;
 			await expect(harness.restoreDependencies()).resolves.toBe(0);
 			expect(installDeps).toHaveBeenCalledOnce();
+			expect(exec).toHaveBeenCalledTimes(2);
+
+			// Stopped while it removed them: pnpm must not build on what is left.
+			preparedExit = 124;
+			await expect(harness.restoreDependencies()).resolves.toBe(0);
+			expect(String(exec.mock.calls.at(-1)?.[0])).toMatch(/^rm -rf .*node_modules/);
+			expect(installDeps).toHaveBeenCalledTimes(2);
 		});
 	});
 });

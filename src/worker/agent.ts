@@ -2,6 +2,9 @@ import { Sessions } from "agents/sessions";
 import type { ToolSet, UIMessage } from "ai";
 import { BuilderHarness, BUILD_STEP_CAP } from "./builder/harness.js";
 import { BuilderInbox, digest, type Turn, type Phase } from "./builder/inbox.js";
+import { ChangeLog } from "./builder/changes.js";
+import { picksBrief, viewOfPicks } from "./builder/picks.js";
+import { readPicks, type PagePicks } from "../shared/page-picks.js";
 import {
 	createBuilderReplyUpdate,
 	finishInterruptedReply,
@@ -45,6 +48,7 @@ import {
 	stripR2FromWrangler,
 	ensureBuilderViteConfig,
 	previewScreenshotCommand,
+	type PreviewView,
 	readFilesFromSandbox,
 	type DeployResult,
 } from "./tools.js";
@@ -85,7 +89,13 @@ import {
 	emptyInitialScaffoldContext,
 	type InitialScaffoldContext,
 } from "./initial-scaffold.js";
-import { drainProvisionTasks, preparedDependenciesCommand } from "./provisioning.js";
+import {
+	devServerCommand,
+	drainProvisionTasks,
+	layDownScaffoldCommand,
+	preparedDependenciesCommand,
+	SCAFFOLD_WITHOUT_DEPENDENCIES,
+} from "./provisioning.js";
 import { CMS_SCRIPT_TOOL } from "./cms-script.js";
 import { BuildConvergence } from "./build-convergence.js";
 import { BUILDER_MODEL_ID, createBuilderModel } from "./model.js";
@@ -130,6 +140,8 @@ import {
 	isSandboxInterruption,
 	isSandboxNotRunning,
 	NOT_RESTORED,
+	NOT_RUNNING,
+	NOT_SET_UP,
 	RESTORED,
 	type SandboxOps,
 } from "./sandbox-ops.js";
@@ -188,8 +200,23 @@ interface CloneInfo {
 	expiresAt?: string;
 }
 
-const PREPARED_TEMPLATES_PATH = "/home/user/.prepared";
-const BUILDER_TEMPLATE_DIR = "builder-cloudflare";
+/** The blank scaffold's source in the image; its dependencies are in the site directory. */
+const PREPARED_SCAFFOLD_PATH = "/home/user/.prepared/builder-cloudflare";
+/**
+ * Set while no save of a newly set up site is known to have reached its
+ * repository: "untouched", then "used" once a tool call has reached the site,
+ * or "repeating" while setup runs again, when what is on disk is not yet a site.
+ */
+const UNSAVED_SETUP = "unsavedSetup";
+/** How many changes the owner had made in Admin when the blank site was last set up. */
+const SETUP_EDITS = "setupEdits";
+/**
+ * An unsaved site someone had used was replaced by a blank one, and the owner has
+ * not been told: "owner-<id>" when they had changed it, "agent-<id>" when only tools had.
+ */
+const SITE_RESET = "siteReset";
+/** The CMS tool definitions the image's build saved from the blank site. */
+const PREPARED_CMS_TOOLS_PATH = "/home/user/.prepared/cms-tools.json";
 const PUBLISH_PATH = "/tmp/emdash-build-publish";
 const DEPLOY_PATH = "/tmp/emdash-build-deploy";
 const DEPLOY_HOME = "/tmp/emdash-build-deploy-home";
@@ -201,6 +228,10 @@ const SANDBOX_WAIT_MAX_MS = 10 * 60_000;
 const FIRST_RENDER_WAIT_MS = 30_000;
 const SLOTS_BUSY = "Every build slot is still busy. Try again in a few minutes.";
 const SITE_BEING_DELETED = "The site is being deleted.";
+const SITE_NOT_CHECKED: SiteRecoveryResult = {
+	ready: false,
+	error: "The saved site could not be checked. Try again shortly.",
+};
 const PRODUCTION_SNAPSHOT_PORT = 4322;
 const SNAPSHOT_PREPARATION_TIMEOUT_MS = 6 * 60_000;
 type PublishRunPhase =
@@ -913,6 +944,9 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	 */
 	private provisionPromise: Promise<ProvisionResult> | null = null;
 	private activeProvisionPromise: Promise<ProvisionResult> | null = null;
+	/** Whether setup has read all a first build's model needs to start; false if it ended without. */
+	private scaffoldReady?: Promise<boolean>;
+	private onScaffoldReady?: (ready: boolean) => void;
 	private provisionController: AbortController | null = null;
 
 	private readonly checkpoints = new SessionCheckpoints({
@@ -923,7 +957,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			!this.isDeletionPending() &&
 			this.state.siteReady &&
 			!this.restoringSite &&
-			!this.siteGate?.failed,
+			!this.siteGate?.failed &&
+			!this.setupIsRepeating(),
 		mintWriteAccess: () => this.ensureArtifactsRepo(),
 		readPhase: () => this.readSecret("checkpointPhase"),
 		writePhase: (phase) => this.writeSecret("checkpointPhase", phase),
@@ -931,6 +966,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		setError: (persistenceError) => this.setState({ ...this.state, persistenceError }),
 		status: (status) => this.sendStatus(status),
 		log: (line) => this.sendConsole(line),
+		uploaded: () => this.deleteSecret(UNSAVED_SETUP),
 	});
 	private deletionPromise?: Promise<"deleted" | "retry">;
 
@@ -993,6 +1029,11 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			this.ensureSecretsTable();
 			this.sql`DELETE FROM builder_secrets WHERE k = 'restoreUnreported'`;
 		}
+	}
+
+	private deleteSecret(key: string): void {
+		this.ensureSecretsTable();
+		this.sql`DELETE FROM builder_secrets WHERE k = ${key}`;
 	}
 
 	/** A server-only value that is not broadcast with state. */
@@ -1906,6 +1947,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					// that caught it, would otherwise use it up unheard.
 					if (this.restoreUnreported) throw new Error(RESTORED);
 					try {
+						// A container that runs but holds a half set up site is as good as a stopped one.
+						if (this.setupIsRepeating()) throw new Error(NOT_RUNNING);
 						return await call(target, property, args);
 					} catch (error) {
 						if (!isSandboxNotRunning(error)) throw error;
@@ -2119,6 +2162,31 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		);
 	}
 
+	/** Read what the model's instructions need, then let a waiting first build start its model. */
+	private announceScaffold(sandbox: SandboxOps): void {
+		const announce = this.onScaffoldReady;
+		const context = this.startInitialScaffoldPrefetch(sandbox);
+		this.ctx.waitUntil(
+			Promise.all([context, this.pinPreparedCmsTools(sandbox)]).then(([{ templateGuidance }]) =>
+				announce?.(Boolean(templateGuidance) && this.cmsTools().length > 0),
+			),
+		);
+	}
+
+	/** Without the image's definitions the model waits for the CMS connection. */
+	private async pinPreparedCmsTools(sandbox: SandboxOps): Promise<void> {
+		if (this.readSecret("mcpTools")) return;
+		try {
+			const file = await sandbox.readFile(PREPARED_CMS_TOOLS_PATH, { encoding: "utf-8" });
+			if (!file.success) return;
+			const tools = JSON.parse(file.content) as unknown;
+			if (!Array.isArray(tools) || !tools.every((tool) => typeof tool?.name === "string")) return;
+			if (!this.readSecret("mcpTools")) this.writeSecret("mcpTools", file.content);
+		} catch {
+			// An older image has none.
+		}
+	}
+
 	/** Rebuild the bounded blank snapshot after eviction if the first build has not started. */
 	private async loadInitialScaffoldContext(): Promise<InitialScaffoldContext> {
 		const context = await (this.initialScaffoldPrefetch.current() ??
@@ -2157,40 +2225,21 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	 * API token in one call. Returns the token, or undefined if it could not
 	 * be obtained.
 	 *
-	 * The first hit to each EmDash route makes Vite lazily optimize its deps
-	 * (the `emdash/middleware/*` chain, then the `@emdash-cms/cloudflare`
-	 * sandbox + R2 storage adapters that the seed touches) and trigger a
-	 * "program reload" that tears down the in-flight request. A single call
-	 * stalls forever here. We warm the common routes to force most of those
-	 * optimizations up front, then retry the bypass past any remaining reloads.
-	 * Each curl is short so reload-killed requests fail fast and we churn
-	 * through the optimization rounds quickly, logging every attempt so the
-	 * progress is visible in the console.
+	 * It goes before the first page: both load EmDash's modules, and the model
+	 * needs the CMS, not the blank page. The image ships Vite's dependency
+	 * cache, so it normally succeeds at once. With a cold cache Vite bundles
+	 * dependencies during the first requests, and can answer them 500 with
+	 * "chunk does not exist" until it settles, so each attempt after the first
+	 * waits for the server and logs its outcome. The response shape is
+	 * { data: { token } }.
 	 */
 	private async runDevBypass(signal?: AbortSignal): Promise<string | undefined> {
 		signal?.throwIfAborted();
 		const sandbox = this.sandboxOps();
-		const base = "http://localhost:4321";
-		const bypassUrl = `${base}/_emdash/api/setup/dev-bypass?token=1&content=0`;
-
-		// Warm the base route so Vite runs its initial dep-optimize pass. The
-		// first hit to the dev-bypass route then triggers a final round of
-		// optimization (runtime, zod, seed/storage adapters), which on a cold
-		// cache makes Vite re-bundle and briefly 500 with "chunk does not
-		// exist" before it settles. That self-heals, so we health-gate each
-		// attempt and keep retrying past the churn until the endpoint returns
-		// its JSON token. The response shape is { data: { token } }.
-		await sandbox
-			.exec(`curl -s -o /dev/null --max-time 30 ${base}/`, { timeout: 35000, signal })
-			.catch(() => {});
-		signal?.throwIfAborted();
+		const bypassUrl = "http://localhost:4321/_emdash/api/setup/dev-bypass?token=1&content=0";
 
 		for (let attempt = 1; attempt <= 24; attempt++) {
 			signal?.throwIfAborted();
-			// The explicit warm-up above already proved the first request can run.
-			// Re-probing before attempt 1 used to queue twenty short-lived root
-			// renders behind Vite's optimizer, adding roughly 50 seconds locally.
-			// Health-gate only retries after an actual failed bypass request.
 			if (attempt > 1) await this.waitForDevServer(signal);
 			// curl -sS returns exit 0 even for HTTP 500, so capture the status
 			// code on its own trailing line to tell "still settling" (5xx) from
@@ -2200,7 +2249,11 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					timeout: 65000,
 					signal,
 				})
-				.catch(() => null);
+				.catch((error: unknown) => {
+					// A stopped container will not answer a later attempt either.
+					if (isSandboxNotRunning(error)) throw error;
+					return null;
+				});
 			signal?.throwIfAborted();
 			if (res?.success) {
 				const out = res.stdout;
@@ -2328,33 +2381,26 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 
 	/**
 	 * Dependencies for a site cloned from its snapshot, which excludes
-	 * `node_modules`. The image's prepared scaffold already has them installed,
-	 * and the image has no package store, so `pnpm install` would download all
-	 * of them again; reuse them while the lockfile is still the scaffold's.
+	 * `node_modules`. The image keeps the scaffold's installed in the site
+	 * directory; keep them while the site still depends on the same ones, and
+	 * otherwise let pnpm link them again from the image's store.
 	 */
-	private async restoreDependencies(signal?: AbortSignal): Promise<number> {
-		const archive = `${PREPARED_TEMPLATES_PATH}/${BUILDER_TEMPLATE_DIR}.tgz`;
-		const lockfile = `${PREPARED_TEMPLATES_PATH}/${BUILDER_TEMPLATE_DIR}/pnpm-lock.yaml`;
-		const sandbox = this.sandboxOps();
+	private async restoreDependencies(): Promise<number> {
 		this.sendStatus("Restoring dependencies...");
-		const reused = await sandbox
-			.exec(preparedDependenciesCommand(archive, SITE_PATH, lockfile), {
-				timeout: 180_000,
-				signal,
-			})
+		const reused = await this.sandboxOps()
+			.exec(preparedDependenciesCommand(PREPARED_SCAFFOLD_PATH, SITE_PATH), { timeout: 60_000 })
 			.catch(() => undefined);
-		signal?.throwIfAborted();
 		if (reused?.success) {
-			this.sendConsole("Restored dependencies from the prepared image.");
+			this.sendConsole("Using the dependencies installed in the image.");
 			return 0;
 		}
 		if (reused?.exitCode !== 1) {
-			// An interrupted extraction must not leave pnpm half a dependency tree.
-			await sandbox
+			// It may have stopped while removing them; pnpm must not build on what is left.
+			await this.sandboxOps()
 				.exec(`rm -rf ${shellQuote(`${SITE_PATH}/node_modules`)}`, { timeout: 60_000 })
 				.catch(() => undefined);
 		}
-		return this.installDeps(signal);
+		return this.installDeps();
 	}
 
 	/** Run `pnpm install` in the site dir, streaming logs. Returns the exit code. */
@@ -2397,9 +2443,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		if (patched !== cfg.content) await sandbox.writeFile(astroPath, patched);
 	}
 
-	/** Start `pnpm dev`, stream its logs, and block until port 4321 is up. */
+	/** Start the dev server, stream its logs, and block until port 4321 is up. */
 	private async startDevServer(
-		previewUrl = this.state.previewUrl,
+		/** Undefined for a quick tunnel, whose address is only known once the server is up. */
+		previewUrl: string | undefined,
 		configurationReady = false,
 		signal?: AbortSignal,
 	): Promise<void> {
@@ -2429,19 +2476,11 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		);
 		signal?.throwIfAborted();
 		this.sendStatus("Starting dev server...");
-		const archivedModules = await sandbox.exec(
-			`grep -q '/tmp/pnpm-store' ${SITE_PATH}/node_modules/.modules.yaml`,
-			{ timeout: 15_000, signal },
-		);
-		const previewVariables = [
-			...(previewUrl ? [`EMDASH_PREVIEW_URL=${shellQuote(previewUrl)}`] : []),
-			...(quickTunnel ? ["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=.trycloudflare.com"] : []),
-		];
-		const previewEnv = previewVariables.length > 0 ? `${previewVariables.join(" ")} ` : "";
-		const devCommand = archivedModules.success
-			? `mkdir -p /tmp/pnpm-store && ${previewEnv}PNPM_CONFIG_STORE_DIR=/tmp/pnpm-store pnpm dev --host 0.0.0.0`
-			: `${previewEnv}pnpm dev --host 0.0.0.0`;
-		this.sendConsole(archivedModules.success ? "$ pnpm dev (prepared archive)" : "$ pnpm dev");
+		const devCommand = devServerCommand(PREPARED_SCAFFOLD_PATH, {
+			...(previewUrl ? { EMDASH_PREVIEW_URL: previewUrl } : {}),
+			...(quickTunnel ? { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: ".trycloudflare.com" } : {}),
+		});
+		this.sendConsole("$ astro dev");
 		const devServer = `${DEV_SERVER_PROCESS_PREFIX}${crypto.randomUUID().slice(0, 8)}`;
 		await sandbox.startProcess(devServer, devCommand, { cwd: SITE_PATH });
 		const stopOnAbort = () => void sandbox.stopProcess(devServer);
@@ -2508,13 +2547,13 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	 * loopback so external fonts or services cannot stall `Page.navigate`; set
 	 * the viewport after launch so that network containment remains available.
 	 */
-	private async capturePreview(signal?: AbortSignal): Promise<PreviewShot> {
+	private async capturePreview(signal?: AbortSignal, view?: PreviewView): Promise<PreviewShot> {
 		if (!this.state.siteReady) return { ok: false, error: "The preview isn't ready yet." };
 		const outPath = "/tmp/emdash-preview.png";
 		try {
 			const shot = await this.runSandboxRead((sandbox) => {
 				const browserSession = `preview-${crypto.randomUUID().slice(0, 8)}`;
-				return sandbox.exec(previewScreenshotCommand(browserSession, outPath), {
+				return sandbox.exec(previewScreenshotCommand(browserSession, outPath, view), {
 					timeout: 90000,
 					signal,
 				});
@@ -2573,7 +2612,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		this.setState({ ...this.state, previewRestarting: true });
 		try {
 			await this.stopDevServer();
-			await this.startDevServer();
+			await this.startDevServer(this.state.previewUrl);
 			await timeSync(metrics, "previewRefresh", () => this.refreshPreviewSnapshots());
 			this.setState({ ...this.state, previewRestarting: false, provisionError: undefined });
 			this.broadcast(JSON.stringify({ type: "reload" }));
@@ -2679,13 +2718,18 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		if (reconnectMcp) this.recoveryReconnectMcp = true;
 		if (this.recoveryPromise) return this.recoveryPromise;
 		this.restoringSite = true;
-		const pending = this.doRecoverSite(hostname).finally(() => {
-			if (this.recoveryPromise === pending) {
-				this.recoveryPromise = null;
-				this.recoveryReconnectMcp = false;
-				this.restoringSite = false;
-			}
-		});
+		const pending = this.doRecoverSite(hostname)
+			.then(async (recovered) => {
+				if (recovered.ready) await this.tellOwnerOfReset();
+				return recovered;
+			})
+			.finally(() => {
+				if (this.recoveryPromise === pending) {
+					this.recoveryPromise = null;
+					this.recoveryReconnectMcp = false;
+					this.restoringSite = false;
+				}
+			});
 		this.recoveryPromise = pending;
 		return pending;
 	}
@@ -2706,6 +2750,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		if (!started.ok) return { ready: false, error: started.error };
 		// Deletion can end the wait just as a slot is granted: it destroys that container.
 		if (slotWait.signal.aborted) return { ready: false, error: SITE_BEING_DELETED };
+		// An earlier try ended part way, so neither its files nor its server count.
+		if (this.setupIsRepeating()) return this.repeatSetup(hostname, await this.ownerEdits());
 		let sandbox = this.sandboxOps();
 
 		// Probe the listening socket, not `/`. A warm Astro process can spend
@@ -2778,7 +2824,18 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		if (!hasSite.success) {
 			// Site dir is gone (sandbox slept). Restore from the Artifacts repo.
 			await this.checkpoints.drain();
+			const unsaved = this.readSecret(UNSAVED_SETUP);
+			const edits = unsaved ? await this.ownerEdits() : undefined;
+			// Nothing was added to the lost site, so any save of it is as blank as a new one.
+			if (unsaved === "untouched" && edits === this.setupEdits())
+				return this.repeatSetup(hostname, edits);
 			const repo = await this.getArtifactsRepoForRead();
+			if (unsaved) {
+				// An upload whose reply was lost can have landed: it holds what was added.
+				const saved = repo ? await this.repositoryHasSite(repo) : false;
+				if (saved === undefined) return SITE_NOT_CHECKED;
+				if (!saved) return this.repeatSetup(hostname, edits);
+			}
 			if (!repo) {
 				return {
 					ready: false,
@@ -2807,9 +2864,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			) {
 				this.restoreUnreported = true;
 			}
-			this.checkpoints.siteRestored();
-			this.writeSecret("checkout", crypto.randomUUID());
-			if (this.siteGate?.reached) this.activeBuild?.noteSiteReplaced();
+			this.noteSiteReplaced();
+			this.deleteSecret(UNSAVED_SETUP);
 			const installCode = await this.restoreDependencies();
 			if (installCode !== 0) {
 				this.sendConsole(`pnpm install failed during restore (exit ${installCode})`);
@@ -2835,6 +2891,120 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			if (await this.connectMcp(exposed.url, apiToken)) this.markMilestone("agentToolsReady");
 		}
 		return { ready: true, previewUrl: exposed.url, ...(hasSite.success ? {} : { restored: true }) };
+	}
+
+	/** The site on disk is another copy: what was saved or checked of the last one no longer holds. */
+	private noteSiteReplaced(): void {
+		this.checkpoints.siteRestored();
+		this.writeSecret("checkout", crypto.randomUUID());
+		if (this.siteGate?.reached) this.activeBuild?.noteSiteReplaced();
+	}
+
+	/** Setup is running again, or stopped part way: the files in the container are no site yet. */
+	private setupIsRepeating(): boolean {
+		return this.readSecret(UNSAVED_SETUP) === "repeating";
+	}
+
+	/**
+	 * How many changes the owner has made in Admin; undefined when the Sandbox did
+	 * not answer. A quick tunnel (Worker Previews) bypasses the Sandbox, so there it
+	 * stays 0 and such changes to an unsaved site are lost without a notice.
+	 */
+	private async ownerEdits(): Promise<number | undefined> {
+		return this.env.Sandbox.getByName(this.name)
+			.getOwnerEdits()
+			.catch(() => undefined);
+	}
+
+	private setupEdits(): number {
+		return Number(this.readSecret(SETUP_EDITS) ?? 0);
+	}
+
+	/**
+	 * Tell the owner in the chat that a site they had used was lost. During a turn
+	 * the reply being written must stay the latest message, so this waits for its end.
+	 */
+	private async tellOwnerOfReset(): Promise<void> {
+		const reset = this.readSecret(SITE_RESET);
+		if (!reset || this.controller || this.setupIsRepeating()) return;
+		try {
+			await this.appendMessage({
+				id: `site-reset-${reset}`,
+				// Not a reply: it joins no turn's activity.
+				role: "system",
+				parts: [
+					{
+						type: "text",
+						text:
+							"This site's editor stopped before its first save, so the site was started again from a blank one. Anything added before that may be missing" +
+							(reset.startsWith("owner") ? ", including your own changes in Admin." : "."),
+					},
+				],
+			});
+			this.deleteSecret(SITE_RESET);
+		} catch (error) {
+			// Still recorded, so the next recovery or turn tries again.
+			console.warn("[BuilderAgent] the owner could not be told of a lost site:", error);
+		}
+	}
+
+	/** Whether a save has reached the repository; undefined when it did not answer. */
+	private async repositoryHasSite(repo: {
+		remote: string;
+		token: string;
+	}): Promise<boolean | undefined> {
+		const branch = await this.sandboxOps()
+			.exec(`git ls-remote --exit-code ${shellQuote(repo.remote)} refs/heads/main`, {
+				timeout: 30_000,
+				env: artifactsGitEnv(repo.token),
+			})
+			.catch(() => undefined);
+		if (branch?.success) return true;
+		// git's exit code for a repository that answered without the branch.
+		return branch?.exitCode === 2 ? false : undefined;
+	}
+
+	/**
+	 * The container of a new site stopped before any save of it landed, so there
+	 * is nothing to restore: set the blank site up again. When the lost one had
+	 * been used the owner is told, and so is the model, as after a restore, if its
+	 * tools had. That is recorded first, since this can fail and be tried again.
+	 * `edits` counts the owner's changes so far: a try that failed late can have
+	 * left a blank site running for them to change.
+	 */
+	private async repeatSetup(
+		hostname: string,
+		edits: number | undefined,
+	): Promise<SiteRecoveryResult> {
+		// Going blank now could discard the owner's work without a word.
+		if (edits === undefined) return SITE_NOT_CHECKED;
+		this.sendConsole(
+			"The new site was not saved before its container stopped; setting it up again...",
+		);
+		const used = this.readSecret(UNSAVED_SETUP) === "used";
+		if (used) this.restoreUnreported = true;
+		// A notice not yet given stands: an owner's loss is not made less by a later one.
+		const edited =
+			edits !== this.setupEdits() || Boolean(this.readSecret(SITE_RESET)?.startsWith("owner"));
+		if (used || edited)
+			this.writeSecret(SITE_RESET, `${edited ? "owner" : "agent"}-${crypto.randomUUID()}`);
+		this.writeSecret(SETUP_EDITS, String(edits));
+		this.writeSecret(UNSAVED_SETUP, "repeating");
+		// Deletion ends this as it ends a wait for a slot.
+		const setup = new AbortController();
+		this.recoverySlotWait = setup;
+		try {
+			const previewUrl = await this.setUpSite(hostname, setup.signal);
+			this.noteSiteReplaced();
+			this.setState({ ...this.state, previewRestarting: false });
+			return { ready: true, previewUrl, restored: true };
+		} catch (error) {
+			if (setup.signal.aborted) return { ready: false, error: SITE_BEING_DELETED };
+			const message = error instanceof Error ? error.message : String(error);
+			return { ready: false, error: `The new site could not be set up again. ${message}` };
+		} finally {
+			if (this.recoverySlotWait === setup) this.recoverySlotWait = undefined;
+		}
 	}
 
 	/**
@@ -3859,9 +4029,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 	}
 
 	/**
-	 * Scaffold the chosen template, install deps, start the dev server,
-	 * run dev-bypass, expose the port, and connect to the MCP server.
-	 * Idempotent — recovers an established session or provisions a new one.
+	 * Lay down the blank site, start the dev server, set up the CMS and connect
+	 * to it. Idempotent — recovers an established session or provisions a new one.
 	 */
 	private async provisionSite(hostname: string, signal?: AbortSignal): Promise<ProvisionResult> {
 		if (signal?.aborted) return { ready: false, stopped: true };
@@ -3877,8 +4046,6 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			return { ready: false, error };
 		}
 
-		const sandbox = this.sandboxOps();
-		const templateDir = BUILDER_TEMPLATE_DIR;
 		let containerReady = false;
 
 		try {
@@ -3886,117 +4053,11 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			if (!started.ok) throw new Error(started.error);
 			containerReady = true;
 			this.markMilestone("containerStarting");
-			// Prepared templates include their dependency trees in the image. Retain a
-			// network fallback so older images and local development remain recoverable.
-			this.sendStatus("Opening a blank site canvas...");
-			const preparedArchive = `${PREPARED_TEMPLATES_PATH}/${templateDir}.tgz`;
-			const prepared = await sandbox.exec(`test -f ${preparedArchive}`, {
-				timeout: 15_000,
-				signal,
-			});
-			if (prepared.success) {
-				// Setup interrupted by a restart may have left its dev server running,
-				// which would keep port 4321 and write into the new site's state.
-				await this.stopDevServer();
-				this.sendConsole(`$ extract prepared ${templateDir}`);
-				const copied = await sandbox.exec(
-					`rm -rf ${SITE_PATH} && mkdir -p ${SITE_PATH} && tar -xzf ${preparedArchive} -C ${SITE_PATH}`,
-					{ timeout: this.usesQuickTunnelPreview() ? 180_000 : 30_000, signal },
-				);
-				if (!copied.success) {
-					throw new Error(`Prepared template copy failed: ${copied.stderr || copied.stdout}`);
-				}
-			} else {
-				throw new Error(
-					"The local builder template is missing from the Sandbox image. Rebuild the container image.",
-				);
-			}
-
-			this.startInitialScaffoldPrefetch(sandbox);
-
-			// These creation-only operations touch disjoint resources. Start them
-			// together, then drain every required branch before starting Astro or
-			// reporting a failure so a retry cannot race unfinished setup work.
-			// Quick tunnels start a cloudflared child inside the container, so wait
-			// until extraction has settled instead of racing it with filesystem churn.
-			const exposure = this.usesQuickTunnelPreview() ? undefined : this.exposePreview(hostname);
-			await drainProvisionTasks([
-				sandbox.writeFile(`${SITE_PATH}/GETTING-STARTED.md`, GETTING_STARTED_MD),
-				sandbox.writeFile(`${SITE_PATH}/wrangler.jsonc`, CANONICAL_WRANGLER_JSONC),
-				this.protectAstroConfig(true),
-				...(exposure ? [exposure] : []),
-			]);
+			const previewUrl = await this.setUpSite(hostname, signal);
+			// The upload goes on while the model works, as after each of its changes.
+			await this.checkpointSite();
 			signal?.throwIfAborted();
-
-			if (!prepared.success) {
-				const installCode = await this.installDeps(signal);
-				if (installCode !== 0) {
-					throw new Error(`pnpm install failed with exit code ${installCode}`);
-				}
-			}
-
-			this.sendStatus("Opening preview...");
-			let exposed: { url: string };
-			let devServerStarted = false;
-			if (exposure) {
-				exposed = await exposure;
-			} else {
-				await this.startDevServer(undefined, true, signal);
-				devServerStarted = true;
-				try {
-					exposed = await this.exposePreview(hostname);
-				} catch (error) {
-					await this.stopDevServer();
-					throw error;
-				}
-			}
-			signal?.throwIfAborted();
-			if (!devServerStarted) await this.startDevServer(exposed.url, true, signal);
-			// The browser can use the real template while CMS setup and MCP continue.
-			this.sendConsole(`Preview URL: ${exposed.url}`);
-			this.setState({
-				...this.state,
-				previewUrl: exposed.url,
-				previewReady: true,
-				provisionError: undefined,
-			});
-			this.markMilestone("previewReady");
-
-			// Run setup dev-bypass with ?token=1&content=0: runs migrations,
-			// applies the template seed schema-only (no sample content, bylines,
-			// or taxonomy terms), creates the dev admin, and returns a
-			// full-scope PAT in one call.
-			this.sendStatus("Running initial setup...");
-			this.sendConsole("$ curl setup/dev-bypass?token=1&content=0");
-			const apiToken = await this.runDevBypass(signal);
-			if (apiToken) {
-				this.persistApiToken(apiToken);
-				this.sendConsole("Setup complete, API token created.");
-				this.markMilestone("cmsReady");
-			} else {
-				throw new Error("CMS setup did not return an API token.");
-			}
-			await this.refreshPreviewCache();
-			signal?.throwIfAborted();
-
-			if (!(await this.connectMcp(exposed.url, apiToken, signal))) {
-				throw new Error("CMS tools could not connect. Send another message to retry.");
-			}
-			this.markMilestone("agentToolsReady");
-
-			this.setState({
-				...this.state,
-				siteReady: true,
-				previewUrl: exposed.url,
-				previewReady: true,
-				cmsReady: true,
-				agentToolsReady: true,
-				provisionError: undefined,
-			});
-			await this.backupSite({ quiet: true });
-			signal?.throwIfAborted();
-
-			return { ready: true, previewUrl: exposed.url };
+			return { ready: true, previewUrl };
 		} catch (err) {
 			if (signal?.aborted) {
 				// No container means no dev server, and nothing to run commands in.
@@ -4009,6 +4070,100 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			this.setState({ ...this.state, provisionError: message });
 			return { ready: false, error: message };
 		}
+	}
+
+	/** Set up the blank site in a running container and return its preview URL. */
+	private async setUpSite(hostname: string, signal?: AbortSignal): Promise<string> {
+		const sandbox = this.sandboxOps();
+		this.sendStatus("Opening a blank site canvas...");
+		// Setup interrupted by a restart may have left its dev server running,
+		// which would keep port 4321 and write into the new site's state.
+		await this.stopDevServer();
+		this.sendConsole("$ lay down the blank site");
+		const laidDown = await sandbox.exec(layDownScaffoldCommand(PREPARED_SCAFFOLD_PATH, SITE_PATH), {
+			timeout: 60_000,
+			signal,
+		});
+		const dependenciesMissing = laidDown.exitCode === SCAFFOLD_WITHOUT_DEPENDENCIES;
+		if (!laidDown.success && !dependenciesMissing) {
+			throw new Error(`The blank site could not be copied: ${laidDown.stderr || laidDown.stdout}`);
+		}
+
+		this.announceScaffold(sandbox);
+
+		// These creation-only operations touch disjoint resources. Start them
+		// together, then drain every required branch before starting Astro or
+		// reporting a failure so a retry cannot race unfinished setup work.
+		// Quick tunnels start a cloudflared child inside the container, so wait
+		// until the site is in place instead of racing it with filesystem churn.
+		const exposure = this.usesQuickTunnelPreview() ? undefined : this.exposePreview(hostname);
+		await drainProvisionTasks([
+			sandbox.writeFile(`${SITE_PATH}/GETTING-STARTED.md`, GETTING_STARTED_MD),
+			sandbox.writeFile(`${SITE_PATH}/wrangler.jsonc`, CANONICAL_WRANGLER_JSONC),
+			this.protectAstroConfig(true),
+			...(exposure ? [exposure] : []),
+		]);
+		signal?.throwIfAborted();
+
+		if (dependenciesMissing) {
+			const installCode = await this.installDeps(signal);
+			if (installCode !== 0) throw new Error(`pnpm install failed with exit code ${installCode}`);
+		}
+
+		this.sendStatus("Starting the site...");
+		let exposed: { url: string };
+		if (exposure) {
+			exposed = await exposure;
+			await this.startDevServer(exposed.url, true, signal);
+		} else {
+			await this.startDevServer(undefined, true, signal);
+			try {
+				exposed = await this.exposePreview(hostname);
+			} catch (error) {
+				await this.stopDevServer();
+				throw error;
+			}
+		}
+		signal?.throwIfAborted();
+		this.sendConsole(`Preview URL: ${exposed.url}`);
+
+		// Run setup dev-bypass with ?token=1&content=0: runs migrations,
+		// applies the template seed schema-only (no sample content, bylines,
+		// or taxonomy terms), creates the dev admin, and returns a
+		// full-scope PAT in one call.
+		this.sendStatus("Running initial setup...");
+		this.sendConsole("$ curl setup/dev-bypass?token=1&content=0");
+		const apiToken = await this.runDevBypass(signal);
+		if (!apiToken) throw new Error("CMS setup did not return an API token.");
+		this.persistApiToken(apiToken);
+		this.sendConsole("Setup complete, API token created.");
+		this.markMilestone("cmsReady");
+
+		if (!(await this.connectMcp(exposed.url, apiToken, signal))) {
+			throw new Error("CMS tools could not connect. Send another message to retry.");
+		}
+		this.markMilestone("agentToolsReady");
+
+		// Pages kept from a lost container show a site that is gone. The new one renders in
+		// the background, where CMS calls wait for it: together they stall the dev server.
+		await this.refreshAndReloadPreview();
+		signal?.throwIfAborted();
+
+		// Until a save lands, only setting up again can replace a lost container's site.
+		this.writeSecret(UNSAVED_SETUP, "untouched");
+		// The browser loads the preview as soon as it has the URL, so it gets it last:
+		// rendering the page earlier would slow the setup the model waits for.
+		this.setState({
+			...this.state,
+			siteReady: true,
+			previewUrl: exposed.url,
+			previewReady: true,
+			cmsReady: true,
+			agentToolsReady: true,
+			provisionError: undefined,
+		});
+		this.markMilestone("previewReady");
+		return exposed.url;
 	}
 
 	private logInitialBuildBenchmark(
@@ -4300,6 +4455,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				if (error) this.updateChat([], { error });
 			}
 		}
+		await this.tellOwnerOfReset();
 	}
 
 	private startSetup(): Promise<ProvisionResult> {
@@ -4308,9 +4464,16 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		this.provisionController = controller;
 		this.setState({ ...this.state, provisionError: undefined });
 		this.sendStatus("Setting up your site...");
+		let scaffoldSettled: (ready: boolean) => void = () => {};
+		this.scaffoldReady = new Promise((resolve) => (scaffoldSettled = resolve));
+		this.onScaffoldReady = scaffoldSettled;
 		const pending = this.withOwnerActivity("provision", () =>
 			this.provisionSite(this.recoveryHostname(), controller.signal),
-		);
+		).finally(() => {
+			// A setup that failed after reading the scaffold must not start a model any more.
+			if (!this.state.siteReady) this.scaffoldReady = Promise.resolve(false);
+			scaffoldSettled(false);
+		});
 		this.provisionPromise = pending;
 		this.ctx.waitUntil(
 			pending.then((result) => {
@@ -4414,13 +4577,14 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			if (this.activeProvisionPromise === provision) this.activeProvisionPromise = null;
 		});
 		let gate: SiteGate;
-		if (
-			phase === "follow-up" &&
-			this.state.siteReady &&
-			this.cmsTools().length &&
-			this.readSecret("templateGuidance")
-		) {
-			// A reply needs no site: the model starts now, and its tools wait for the restore.
+		const modelCanStart =
+			phase === "follow-up"
+				? this.state.siteReady && this.cmsTools().length && this.readSecret("templateGuidance")
+				: !this.state.siteReady &&
+					setup &&
+					(await abortableWait(this.scaffoldReady ?? Promise.resolve(false), signal));
+		if (modelCanStart) {
+			// Thinking needs no site: the model starts now, and its tools wait for it.
 			const readiness = (async (): Promise<SiteReadiness> => {
 				try {
 					const site = await provisioned;
@@ -4435,7 +4599,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				}
 			})();
 			this.ctx.waitUntil(readiness);
-			gate = new SiteGate(readiness);
+			gate = new SiteGate(readiness, setup ? NOT_SET_UP : NOT_RESTORED);
 		} else {
 			const site = await provisioned;
 			signal.throwIfAborted();
@@ -4450,12 +4614,21 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			this.setState({ ...this.state, buildStarted: true, initialBuildInFlight: true });
 			this.markMilestone("buildStarting");
 		}
-		const content =
+		const opening =
 			turn.step.kind === "setup" ||
-			(turn.userId === turn.generationId && turn.step.kind === "running")
-				? "The workspace is ready. Build the site from the opening brief."
-				: userContent(input);
-		const result = await this.runPhase(turn, phase, content, signal, gate);
+			(turn.userId === turn.generationId && turn.step.kind === "running");
+		const picks = opening ? undefined : readPicks(input.metadata);
+		const said = input.parts.map((part) => (part.type === "text" ? part.text : "")).join(" ");
+		const changes =
+			phase === "follow-up" ? new ChangeLog(this.ctx.storage.sql, turn.id, said) : undefined;
+		const briefs = [picks && picksBrief(picks), changes?.brief()].filter(
+			(text) => text !== undefined,
+		);
+		const content = opening
+			? "Build the site from the opening brief."
+			: [...userContent(input), ...briefs.map((text) => ({ type: "text" as const, text }))];
+		const result = await this.runPhase(turn, phase, content, signal, gate, { picks, changes });
+		changes?.finished();
 		return this.finishBuild(turn, phase, {
 			...result,
 			text: result.result.text ?? "",
@@ -4503,6 +4676,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				: undefined;
 		if (changed) this.dropSuggestions();
 		if (certified) {
+			// A finished site is never replaced by a blank one, saved or not.
+			this.deleteSecret(UNSAVED_SETUP);
+			// Whatever tools had added to a site lost on the way, the finished one has.
+			if (this.readSecret(SITE_RESET)?.startsWith("agent")) this.deleteSecret(SITE_RESET);
 			this.markMilestone("complete");
 			this.setInitialGenerationStatus("ready", undefined, shotId);
 			this.ctx.waitUntil(this.refreshSuggestions(text, toolNames));
@@ -4551,6 +4728,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		input: Parameters<BuilderHarness["run"]>[0],
 		signal: AbortSignal,
 		gate?: SiteGate,
+		{ picks, changes }: { picks?: PagePicks; changes?: ChangeLog } = {},
 	) {
 		const resuming = turn.step.kind === "running";
 		const id = turn.id + "." + phase;
@@ -4569,7 +4747,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						instructions: buildInterviewPrompt(),
 						tools: { ask_questions: createAskQuestionsTool() },
 					}
-				: await this.buildActions(metrics, convergence, signal, phase === "initial-build");
+				: await this.buildActions(metrics, convergence, signal, phase === "initial-build", {
+						picks,
+						changes,
+					});
 		const cursor =
 			turn.step.kind === "running"
 				? turn.step.afterEntryId
@@ -4586,11 +4767,15 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					phase,
 					metrics,
 					convergence,
+					changes,
 					signal,
 					generationId: turn.generationId,
 					enter: async (signal) => {
 						await gate?.enter(signal);
+						if (gate && this.readSecret(UNSAVED_SETUP) === "untouched")
+							this.writeSecret(UNSAVED_SETUP, "used");
 					},
+					opened: async () => !gate || gate.opened(),
 					revision: async (intent) => {
 						if (
 							phase === "interview" ||
@@ -4613,7 +4798,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 							this.setInitialGenerationStatus(checked ? "checking" : "building");
 					},
 
-					capture: (signal) => this.capturePreview(signal),
+					capture: (signal) => this.capturePreview(signal, viewOfPicks(picks)),
 					planningContext: () => this.userText(),
 					emit: (message, saved) => {
 						committed = saved;
@@ -4680,6 +4865,10 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			callTool: (request, signal, dispatched) =>
 				this.mcpCallQueue.run(async () => {
 					await this.preview.waitForRender(signal);
+					// This server may be that of a lost site, or of one the model does not know was
+					// replaced: the call waits or is refused there as the sandbox tools are.
+					if (this.recoveryPromise || this.restoreUnreported || this.setupIsRepeating())
+						await this.toolSandboxOps(signal).exec("true");
 					signal?.throwIfAborted();
 					// Each connection has a new server id, and pinned tools have none.
 					const live = this.getMcpServers().tools.find((tool) => tool.name === request.name);
@@ -4712,6 +4901,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		convergence: BuildConvergence,
 		buildAbortSignal: AbortSignal,
 		tracksInitialBuild: boolean,
+		{ picks, changes }: { picks?: PagePicks; changes?: ChangeLog },
 	) {
 		const live = this.getMcpServers().tools;
 		if (live.length) {
@@ -4723,6 +4913,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		}
 		const cms = this.createCmsClient();
 		const imageSources = imageSourcesFrom(this.messages);
+		// Read at each call: a first build's tools are made before setup has its token.
+		const apiToken = () => this.getApiToken();
 		const brief = this.userText();
 		const directions = tracksInitialBuild
 			? drawDirections(this.name, {
@@ -4751,7 +4943,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 						),
 					].slice(-3),
 				offerClone: () => this.offerClone(),
-				capturePreview: () => this.capturePreview(buildAbortSignal),
+				capturePreview: () => this.capturePreview(buildAbortSignal, viewOfPicks(picks)),
+				replacing: changes?.replacing,
 				savePreviewThumbnail: (shotId, shot) =>
 					this.preview.saveThumbnail(shotId, shot, this.state.initialGeneration?.previewShotId),
 				runSandboxRead: (operation) => this.runSandboxRead(operation, buildAbortSignal),
@@ -4767,7 +4960,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				abortSignal: buildAbortSignal,
 				unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 				imageSources,
-				apiToken: this.getApiToken(),
+				apiToken,
 				cmsBaseUrl: () => this.state.previewUrl,
 				firstBuild: tracksInitialBuild ? { brief, directions } : undefined,
 				previewImagesEnabled: true,
@@ -4778,6 +4971,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			cms,
 			convergence,
 			metrics,
+			replacing: changes?.replacing,
 			abortSignal: buildAbortSignal,
 			sync: {
 				refreshPreview: () =>
@@ -4793,7 +4987,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			scriptsEnabled: this.env.ENABLE_CMS_SCRIPTS === "true",
 			unsplashAccessKey: this.env.UNSPLASH_ACCESS_KEY,
 			imageSources,
-			apiToken: this.getApiToken(),
+			apiToken,
 			cmsBaseUrl: () => this.state.previewUrl,
 			availableToolNames: Object.keys(sandboxTools),
 			uploadsInProgram: tracksInitialBuild,
