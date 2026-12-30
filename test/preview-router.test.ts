@@ -106,7 +106,7 @@ describe("preview routing", () => {
 	});
 
 	it.each(
-		[...SITE_DEV_ONLY_ROUTES].flatMap((route) => {
+		[...SITE_DEV_ONLY_ROUTES, "/_emdash/api/auth/dev-bypass"].flatMap((route) => {
 			const cut = route.lastIndexOf("/");
 			const [head, tail] = [route.slice(0, cut), route.slice(cut + 1)];
 			return [
@@ -143,19 +143,21 @@ describe("preview routing", () => {
 		expect(getByName).not.toHaveBeenCalled();
 	});
 
-	it.each(["/_emdash/api/setup/status", "/_emdash/api/dev/emails", "/blog//first-post"])(
-		"forwards %s, which is not dev-only",
-		async (path) => {
-			const { fetch, env } = sandbox();
-			const response = await routePreviewRequest(
-				new Request(`https://4321-${ID}-tok.${HOST}${path}`),
-				env,
-			);
+	it.each([
+		"/_emdash/api/setup/status",
+		"/_emdash/api/auth/me",
+		"/_emdash/api/dev/emails",
+		"/blog//first-post",
+	])("forwards %s, which is not dev-only", async (path) => {
+		const { fetch, env } = sandbox();
+		const response = await routePreviewRequest(
+			new Request(`https://4321-${ID}-tok.${HOST}${path}`),
+			env,
+		);
 
-			expect(await response?.text()).toBe("ok");
-			expect(fetch.mock.calls[0]![0].url).toBe(`https://4321-${ID}-tok.${HOST}${path}`);
-		},
-	);
+		expect(await response?.text()).toBe("ok");
+		expect(fetch.mock.calls[0]![0].url).toBe(`https://4321-${ID}-tok.${HOST}${path}`);
+	});
 
 	it("keeps a request's method, body and WebSocket upgrade", async () => {
 		const { fetch, env } = sandbox();

@@ -127,7 +127,7 @@ export interface SandboxRuntimeDeps {
 	answerTimeoutMs?: number;
 }
 
-export type ContainerOps = Omit<SandboxOps, "exposePort" | "unexposePort">;
+export type ContainerOps = Omit<SandboxOps, "exposePort" | "unexposePort" | "openAdmin">;
 
 /**
  * Reads one of a command's output streams up to the end mark the exec wrapper

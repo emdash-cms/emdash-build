@@ -17,9 +17,11 @@ import {
 	type AccountAuthEnv,
 } from "./account-auth-routes.js";
 import { resolveOwner } from "./owner-auth.js";
+import { adminProblemPage } from "./admin-sign-in.js";
 import { withVerifiedAgentAuth } from "./agent-authorization.js";
 import { enableLocalPreviewEditorSessionCookie, injectPreviewBridge } from "./preview-bridge.js";
 import { routePreviewRequest } from "./preview-router.js";
+import { normalizePreviewPath, PREVIEW_EDITOR_RETURN_PARAM } from "../shared/preview-navigation.js";
 import { routeProviderSite } from "./site-routing.js";
 import { activePublishedSlugForSite, publishedSlugForSite } from "./published-slugs.js";
 import { transcribeDictation } from "./transcribe.js";
@@ -333,6 +335,31 @@ app.delete("/api/projects/:projectId", async (c) => {
 	} catch (error) {
 		console.error("[project-delete] cleanup failed", error);
 		return c.json({ error: "Could not finish deleting this site. Retry deletion." }, 503);
+	}
+});
+
+// Opened by the Admin tab's frame and by Edit this page, so it answers with pages.
+app.get("/api/projects/:projectId/admin", async (c) => {
+	const projectId = c.req.param("projectId");
+	const path = normalizePreviewPath(c.req.query("path"));
+	if (!PROJECT_ID.test(projectId) || !path) return c.json({ error: "Invalid request." }, 400);
+	try {
+		const { owner } = await resolveOwner(c.req.raw, c.env as AccountAuthEnv);
+		if (!owner) return adminProblemPage("not-owner", projectId);
+		const opened = await c.env.BuilderAgent.getByName(projectId).openAdminForOwner(
+			owner.ownerKey,
+			path,
+		);
+		if (!opened.ok) return adminProblemPage(opened.problem, projectId);
+		const url = new URL(opened.url);
+		// The preview opens as a whole page only when it knows the way back to the builder.
+		const back = new URL(path, url).searchParams.get(PREVIEW_EDITOR_RETURN_PARAM);
+		if (back) url.searchParams.set(PREVIEW_EDITOR_RETURN_PARAM, back);
+		c.header("Cache-Control", "no-store");
+		return c.redirect(url.href);
+	} catch (error) {
+		console.error("[project-admin] sign-in failed", error);
+		return adminProblemPage("failed", projectId);
 	}
 });
 

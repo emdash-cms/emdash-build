@@ -1,3 +1,4 @@
+import { EMDASH_SIGN_IN_PATH } from "./admin-sign-in.js";
 import { isSiteDevOnlyRoute, siteRoutePath } from "./site-dev-routes.js";
 
 /**
@@ -104,7 +105,8 @@ export async function routePreviewRequest(
 	// The site's dev-only routes are the container's alone, however the path is spelled.
 	const routePath = siteRoutePath(url);
 	if (routePath === null) return new Response("Bad request", { status: 400 });
-	if (isSiteDevOnlyRoute(routePath)) {
+	// So is EmDash's sign-in: here it would make anyone who has the address an admin.
+	if (isSiteDevOnlyRoute(routePath) || routePath.toLowerCase().startsWith(EMDASH_SIGN_IN_PATH)) {
 		return new Response("Not found", { status: 404 });
 	}
 	const headers = new Headers(request.headers);

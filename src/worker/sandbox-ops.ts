@@ -6,6 +6,8 @@
  * `content` as before.
  */
 
+import type { AdminTicket } from "./admin-sign-in.js";
+
 /** What a container call throws, before doing anything, when no container runs. */
 export const NOT_RUNNING = "SANDBOX_NOT_RUNNING: The site's container is not running.";
 
@@ -109,6 +111,11 @@ export interface SandboxOps {
 	/** Serve `port` on its stable preview URL (the token is part of the URL) and return that URL. */
 	exposePort(port: number, options: { hostname: string; token: string }): Promise<{ url: string }>;
 	unexposePort(port: number): Promise<void>;
+	/**
+	 * Sign in to the running site's CMS, for the preview to hand over in exchange for the
+	 * ticket and land on `path`. The caller has checked that the owner is asking.
+	 */
+	openAdmin(path: string): Promise<AdminTicket>;
 	/** A public quick tunnel to `port`, reused while it runs. */
 	openTunnel(port: number): Promise<{ url: string }>;
 	closeTunnel(port: number): Promise<void>;
