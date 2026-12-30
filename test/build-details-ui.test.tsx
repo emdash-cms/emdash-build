@@ -2498,4 +2498,13 @@ describe("streamed rows in the first build", () => {
 			within(details).getByRole("button", { name: "Wrote src/pages/index.astro" }),
 		).toBeTruthy();
 	});
+
+	it("keeps its hidden status inside the scroller, so the page itself never scrolls", () => {
+		render(<BuildDetails message={buildMessage as never} streaming={false} />);
+		const details = screen.getByRole("region", { name: "Build activity" });
+		const scroller = details.querySelector(".overflow-y-auto");
+		expect(scroller).toBeTruthy();
+		// jsdom has no layout: the nearest `relative` is what the status is positioned against.
+		expect(within(details).getByRole("status").closest(".relative")).toBe(scroller);
+	});
 });

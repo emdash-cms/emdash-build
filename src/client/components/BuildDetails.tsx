@@ -1042,7 +1042,9 @@ export function BuildDetails({
 					const element = event.currentTarget;
 					followRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
 				}}
-				className="min-h-0 flex-1 overflow-y-auto px-5 py-5 [scrollbar-gutter:stable]"
+				// `relative` keeps the visually hidden status below inside this scroller.
+				// Positioned against anything further out, it makes the whole page scroll.
+				className="relative min-h-0 flex-1 overflow-y-auto px-5 py-5 [scrollbar-gutter:stable]"
 			>
 				<div
 					ref={listRef}
