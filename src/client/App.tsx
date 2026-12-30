@@ -1673,7 +1673,9 @@ function AppInner({
 		<Sidebar.Provider
 			defaultOpen={sidebarDefaultOpen}
 			onOpenChange={persistSidebarOpen}
-			className="relative h-full min-h-0! bg-surface text-text-primary"
+			// `overflow-clip`, unlike `hidden`, cannot be scrolled by focus or script either,
+			// so nothing that escapes a panel can push the app out of the window.
+			className="relative h-full min-h-0! overflow-clip bg-surface text-text-primary"
 		>
 			<SidebarAccessibility />
 			<SidebarKeyboardShortcut />

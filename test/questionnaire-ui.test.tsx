@@ -643,6 +643,20 @@ describe("ChatPanel composer", () => {
 		);
 	});
 
+	it("keeps its hidden inputs inside the scroller, so focusing one never scrolls the card", () => {
+		render(
+			<ClarifyingQuestions
+				toolCallId="questions-1"
+				questions={questions}
+				onSubmit={vi.fn()}
+				onDismiss={vi.fn()}
+			/>,
+		);
+		const input = screen.getByRole("radio", { name: "Editorial" });
+		// jsdom has no layout: the nearest `relative` is what the input is positioned against.
+		expect(input.closest(".relative")).toBe(input.closest(".overflow-y-auto"));
+	});
+
 	it("replaces send with an explicit stop action while streaming", async () => {
 		const user = userEvent.setup();
 		const chat = chatStub([], { isStreaming: true, status: "streaming" });
