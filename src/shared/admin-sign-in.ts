@@ -22,7 +22,7 @@ export const ADMIN_PROBLEMS: Record<AdminProblem, { title: string; text: string 
 	},
 	failed: {
 		title: "We couldn't open Admin",
-		text: "Something went wrong on our side. Try again in a minute.",
+		text: "Something went wrong while signing you in. Try again, or check Logs for details.",
 	},
 };
 

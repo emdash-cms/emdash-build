@@ -256,6 +256,8 @@ export function PreviewBrowser({
 	);
 	/** What the builder said when it could not sign the owner in; unset when EmDash dropped the sign-in. */
 	const [signInProblem, setSignInProblem] = useState<AdminProblem>();
+	/** A problem named by a page that has not finished loading; its load must not pass for a retry's. */
+	const problemBeforeLoad = useRef<AdminProblem | undefined>(undefined);
 	const bridgeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	/** A page loaded without reporting through the bridge, and the wait for it is still running. */
 	const bridgePending = useRef(false);
@@ -366,6 +368,7 @@ export function PreviewBrowser({
 			return;
 		}
 		bridgeReady.current = false;
+		problemBeforeLoad.current = undefined;
 		setSignInProblem(undefined);
 		clearBridgeTimer();
 		setFrameStatus("loading");
@@ -493,6 +496,17 @@ export function PreviewBrowser({
 		retryAfterWakeRef.current();
 		return true;
 	}, []);
+	const showSignInProblem = useCallback(
+		(problem: AdminProblem) => {
+			bridgeReady.current = true;
+			clearBridgeTimer();
+			setLoading(false);
+			if (problem !== "not-owner" && retriedAfterWake()) return;
+			setSignInProblem(problem);
+			setFrameStatus("signin");
+		},
+		[clearBridgeTimer, retriedAfterWake],
+	);
 
 	useEffect(() => {
 		if (!loading) return;
@@ -584,15 +598,12 @@ export function PreviewBrowser({
 			if (!iframe || event.source !== iframe.contentWindow || replacingFrame.current) return;
 			// Only the builder's own page, shown instead of Admin, speaks from the builder's address.
 			const problem =
-				event.origin === window.location.origin ? readAdminProblem(event.data) : undefined;
+				kind === "admin" && event.origin === window.location.origin
+					? readAdminProblem(event.data)
+					: undefined;
 			if (problem) {
-				bridgeReady.current = true;
-				expectingLoad.current = false;
-				clearBridgeTimer();
-				setLoading(false);
-				if (problem !== "not-owner" && retriedAfterWake()) return;
-				setSignInProblem(problem);
-				setFrameStatus("signin");
+				if (expectingLoad.current) problemBeforeLoad.current = problem;
+				else showSignInProblem(problem);
 				return;
 			}
 			if (event.origin !== frameOriginRef.current) return;
@@ -655,7 +666,7 @@ export function PreviewBrowser({
 		};
 		window.addEventListener("message", onMessage);
 		return () => window.removeEventListener("message", onMessage);
-	}, [kind, setHistory, loadFrame, retriedAfterWake]);
+	}, [kind, setHistory, loadFrame, showSignInProblem]);
 
 	// Remember the draft route across app reloads and tell the agent which
 	// page to keep fresh when it edits the site.
@@ -738,6 +749,13 @@ export function PreviewBrowser({
 	const onFrameLoad = useCallback(() => {
 		// The frame being replaced finished something late; the new frame's load is the one awaited.
 		if (replacingFrame.current) return;
+		const problem = problemBeforeLoad.current;
+		if (problem) {
+			problemBeforeLoad.current = undefined;
+			expectingLoad.current = false;
+			showSignInProblem(problem);
+			return;
+		}
 		setLoading(false);
 		// Admin and the draft always carry the bridge; a page without it is an error page.
 		const watched = () => kind === "admin" || targetRef.current === "draft";
@@ -753,7 +771,7 @@ export function PreviewBrowser({
 			setLivePathUnknown(true);
 		}
 		expectingLoad.current = false;
-	}, [kind, retriedAfterWake]);
+	}, [kind, retriedAfterWake, showSignInProblem]);
 
 	const routeList = useMemo(() => {
 		const all = new Map(routes);

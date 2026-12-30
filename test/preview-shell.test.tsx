@@ -2036,9 +2036,14 @@ describe("preview shell", () => {
 		expect(screen.getByRole("alert").textContent).toContain("Admin couldn't load");
 	});
 
-	it.each(["starting", "failed"])(
-		"tries once more when a sign-in sent while the editor was down fails after it is back: %s",
-		async (problem) => {
+	// Chromium delivers the page's word before its load, WebKit after it.
+	it.each([
+		["starting", ["problem", "load"]],
+		["failed", ["problem", "load"]],
+		["failed", ["load", "problem"]],
+	])(
+		"tries once more when a sign-in sent while the editor was down fails after it is back: %s, %j",
+		async (problem, order) => {
 			const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 			const user = userEvent.setup();
 			const { rerender } = render(<Panel url={url} cmsReady />);
@@ -2048,14 +2053,38 @@ describe("preview shell", () => {
 			rerender(<Panel url={url} cmsReady reopenState="waking" />);
 			rerender(<Panel url={url} cmsReady reopenState="ready" />);
 			const setSrc = vi.spyOn(admin, "src", "set");
-			reportProblem(admin, problem);
+			const answer = () => {
+				for (const step of order) {
+					if (step === "load") loaded(admin);
+					else reportProblem(admin, problem);
+				}
+			};
+			answer();
 			expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn("/_emdash/admin"));
+			// The retry may take a while; the page it replaces says nothing about it.
+			await act(() => new Promise((resolve) => setTimeout(resolve, 700)));
 			expect(screen.queryByRole("alert")).toBeNull();
-			reportProblem(admin, problem);
+			answer();
 			expect(setSrc).toHaveBeenCalledOnce();
 			expect(screen.getByRole("alert")).toBeTruthy();
 		},
 	);
+
+	it("takes no word about Admin from the Site tab's frame", () => {
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				cmsReady
+				buildComplete
+			/>,
+		);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/", "/");
+		reportProblem(frame, "failed");
+		expect(screen.queryByText("Opening your site")).toBeNull();
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
 
 	it("takes no word from the site about signing in", async () => {
 		const user = userEvent.setup();
@@ -2074,6 +2103,7 @@ describe("preview shell", () => {
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
 		rerender(<Panel url={url} cmsReady previewRestarting />);
 		reportProblem(admin, "starting");
+		loaded(admin);
 		expect(screen.queryByRole("alert")).toBeNull();
 		const setSrc = vi.spyOn(admin, "src", "set");
 		rerender(<Panel url={url} cmsReady />);
