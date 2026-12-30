@@ -220,6 +220,30 @@ describe("preview refresh loop robustness", () => {
 		});
 	});
 
+	it("holds a check of the page past the CMS wait, without shortening the next CMS call's", async () => {
+		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000059");
+		await runInDurableObject(agent, async (instance) => {
+			const { stub, renders } = deferredSandbox();
+			const { harness } = install(instance, stub);
+			const preview = Reflect.get(instance, "preview") as {
+				renderWaitMs: number;
+				waitForRender(signal?: AbortSignal, waitMs?: number): Promise<void>;
+			};
+			preview.renderWaitMs = 10;
+			await harness.refreshAndReloadPreview();
+			await settle();
+
+			let checked = false;
+			const check = preview.waitForRender(undefined, 5_000).then(() => (checked = true));
+			await preview.waitForRender();
+			await settle();
+			expect(checked).toBe(false);
+			renders[0]!();
+			await check;
+			expect(checked).toBe(true);
+		});
+	});
+
 	it("holds one CMS call for a render that outlasts the wait, not each", async () => {
 		const agent = testEnv.BuilderAgent.getByName("11111111-1111-4111-8111-000000000048");
 		await runInDurableObject(agent, async (instance) => {

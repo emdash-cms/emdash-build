@@ -88,10 +88,13 @@ export class BuilderPreview {
 		if (!this.active) this.ports.waitUntil(this.renderPending());
 	}
 
-	/** The dev server stalls during concurrent renders and CMS calls. Wait once per slow render. */
-	async waitForRender(signal?: AbortSignal): Promise<void> {
+	/**
+	 * The dev server stalls during concurrent renders and CMS calls. Wait once per
+	 * slow render, or up to `waitMs` for a caller that would otherwise hang behind it.
+	 */
+	async waitForRender(signal?: AbortSignal, waitMs?: number): Promise<void> {
 		const render = this.active;
-		if (!render || render.waitExpired || signal?.aborted) return;
+		if (!render || signal?.aborted || (waitMs === undefined && render.waitExpired)) return;
 		let stop: (() => void) | undefined;
 		const stopped = new Promise<void>((resolve) => {
 			stop = resolve;
@@ -99,10 +102,10 @@ export class BuilderPreview {
 		});
 		try {
 			const settled = await Promise.race([
-				settleWithin(render.completion, this.renderWaitMs),
+				settleWithin(render.completion, waitMs ?? this.renderWaitMs),
 				stopped,
 			]);
-			if (settled?.status === "timeout") render.waitExpired = true;
+			if (waitMs === undefined && settled?.status === "timeout") render.waitExpired = true;
 		} finally {
 			if (stop) signal?.removeEventListener("abort", stop);
 		}

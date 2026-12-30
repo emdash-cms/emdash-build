@@ -26,6 +26,8 @@ describe("initial scaffold context", () => {
 			"src/styles/global.css",
 			"src/pages/index.astro",
 			"package.json",
+			".agents/skills/site-design/SKILL.md",
+			".agents/skills/site-design/references/tokens.md",
 		]);
 		expect(INITIAL_SCAFFOLD_PATHS.join("\n")).not.toMatch(
 			/\.dev\.vars|\.wrangler|node_modules|\.git/,

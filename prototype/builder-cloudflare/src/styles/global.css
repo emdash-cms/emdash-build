@@ -1,26 +1,86 @@
 @import "tailwindcss";
+/* plan: the font. Import one family from the shelf in .agents/skills/site-design/references/tokens.md,
+   e.g. @import "@fontsource-variable/<id>"; then name it in --font-sans below. */
+
+@theme inline {
+	/* plan: "<Family> Variable" and a generic fallback, in both. --font-display names a second
+	   family only when the plan gives the h1 one. */
+	--font-sans: ui-sans-serif, system-ui, sans-serif;
+	--font-display: ui-sans-serif, system-ui, sans-serif;
+
+	--color-canvas: var(--site-canvas); /* page background */
+	--color-surface: var(--site-surface); /* raised or filled areas */
+	--color-line: var(--site-line); /* quiet hairlines only */
+	--color-ink: var(--site-ink); /* main text */
+	--color-muted: var(--site-muted); /* secondary text, still 4.5:1 on canvas */
+	--color-brand: var(--site-brand); /* the one accent fill */
+	--color-brand-strong: var(--site-brand-strong); /* accent hover and press */
+	--color-on-brand: var(--site-on-brand); /* text on the accent, 4.5:1 */
+}
 
 @theme {
-	--font-sans: ui-sans-serif, system-ui, sans-serif;
-	--font-serif: ui-serif, Georgia, Cambria, "Times New Roman", serif;
-	--color-canvas: var(--site-canvas);
-	--color-ink: var(--site-ink);
-	--color-muted: var(--site-muted);
-	--color-surface: var(--site-surface);
-	--color-line: var(--site-line);
-	--color-brand: var(--site-brand);
-	--color-on-brand: var(--site-on-brand);
+	/* Four type roles: each sets size, line height, tracking and weight together.
+	   A clamp() always keeps a rem term so text still grows with browser zoom.
+	   Variable shelf faces have every weight from their range. */
+	--text-display: clamp(2.5rem, 1.6rem + 4vw, 5rem); /* plan: how loud is the opening? */
+	--text-display--line-height: 1.05;
+	--text-display--letter-spacing: -0.025em;
+	--text-display--font-weight: 600; /* plan */
+
+	--text-heading: clamp(1.5rem, 1.2rem + 1.2vw, 2.25rem);
+	--text-heading--line-height: 1.2;
+	--text-heading--letter-spacing: -0.015em;
+	--text-heading--font-weight: 600;
+
+	--text-body: 1rem;
+	--text-body--line-height: 1.6;
+
+	--text-small: 0.875rem;
+	--text-small--line-height: 1.45;
+
+	/* plan: geometry. square: 0 / 0 / 2px; soft: 4px / 6px / 8px;
+	   round: 8px / 12px / 16px, with pill-shaped small controls. Order: control, card, media. */
+	--radius-control: 0.375rem;
+	--radius-card: 0.5rem;
+	--radius-media: 0.5rem;
+
+	/* Elevation: a ring, a lift and an ambient layer. Use it instead of a visible border. */
+	--shadow-raised:
+		0 0 0 1px oklch(0 0 0 / 0.06), 0 1px 2px -1px oklch(0 0 0 / 0.06),
+		0 2px 4px 0 oklch(0 0 0 / 0.04);
+	--shadow-raised-hover:
+		0 0 0 1px oklch(0 0 0 / 0.1), 0 1px 2px -1px oklch(0 0 0 / 0.08),
+		0 2px 4px 0 oklch(0 0 0 / 0.06);
+
+	/* Motion curves. Tailwind's ease-out and ease-in-out utilities use these. */
+	--ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+	--ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 }
 
 :root {
 	color-scheme: light;
+	/* plan: replace every colour. These plain greys are the blank scaffold's: a site that keeps
+	   them has skipped its colour decision. Neutrals hold one hue; the accent comes from the subject. */
 	--site-canvas: #fafaf9;
-	--site-ink: #1c1917;
-	--site-muted: #78716c;
 	--site-surface: #ffffff;
 	--site-line: #e7e5e4;
+	--site-ink: #1c1917;
+	--site-muted: #57534e;
 	--site-brand: #292524;
+	--site-brand-strong: #1c1917;
 	--site-on-brand: #ffffff;
+
+	/* One page inset for header, sections and footer. Two section spacings. */
+	--page-max: 72rem; /* plan: narrower for reading sites, wider for galleries */
+	--page-gutter: clamp(1.25rem, 0.8rem + 2vw, 2.5rem);
+	--section-space: clamp(4.5rem, 3rem + 6vw, 8rem); /* plan: density */
+	--section-space-tight: clamp(3rem, 2rem + 3vw, 4.5rem);
+}
+
+@utility page-inset {
+	margin-inline: auto;
+	max-width: var(--page-max);
+	padding-inline: var(--page-gutter);
 }
 
 @layer base {

@@ -32,6 +32,8 @@ const hasAny = (toolNames: ReadonlySet<string>, names: readonly string[]) =>
 /** Translate the live tool set into the user-visible work this session can actually complete. */
 export function suggestionCapabilities(session: SuggestionSession): SuggestionCapability[] {
 	const tools = new Set(session.toolNames);
+	// A first build uploads through its content program.
+	const canUpload = hasAny(tools, ["upload_media", "run_cms_script"]);
 	return [
 		{
 			id: "edit_site",
@@ -55,13 +57,12 @@ export function suggestionCapabilities(session: SuggestionSession): SuggestionCa
 		{
 			id: "media_upload",
 			description: "Add an image URL already present in the conversation to the media library.",
-			available: tools.has("upload_media"),
+			available: canUpload,
 		},
 		{
 			id: "media_search",
 			description: "Find suitable Unsplash photos and add them to the media library.",
-			available:
-				session.canSearchUnsplash && tools.has("search_unsplash") && tools.has("upload_media"),
+			available: session.canSearchUnsplash && tools.has("search_unsplash") && canUpload,
 		},
 		{
 			id: "site_menu",

@@ -36,7 +36,7 @@ src/
     page-picks/     # What is picked on the page for the next message, and its chips
   page/             # The picking script that runs inside the preview (imported with ?script)
   shared/           # Shapes and helpers used by more than one side
-  vite-env.d.ts     # Ambient declarations for "*.md?raw" and "*.ts?script" imports
+  vite-env.d.ts     # Ambient declarations for "*.md?raw", "*.js?raw" and "*.ts?script" imports
 preview-config/     # Astro config the preview's dev server starts with, kept outside the site
 ```
 
@@ -54,7 +54,13 @@ preview-config/     # Astro config the preview's dev server starts with, kept ou
 
 4. **Sandbox tools:** `read_file`, `read_files`, `write_file`, `write_files`, `edit_file`, `edit_files`, `exec`, `refresh_types`, `validate_site`, `search_unsplash`, `upload_media`, `view_preview`, and `offer_clone`. CMS operations (schema, content, taxonomy, settings) come from the EmDash MCP server at `/_emdash/api/mcp`, selected by `builder/cms/direct.ts` and classified in `builder/actions.ts`. `upload_media` does its `fetch`/download and `POST /_emdash/api/media` entirely **in the Worker** (via the public preview URL), so the bearer API token never enters the sandbox where the LLM has shell access. `run_cms_script` runs a short program of those CMS and media calls in a Dynamic Worker (Worker Loader binding `LOADER`, gated by `ENABLE_CMS_SCRIPTS`) with no network or bindings; each call runs the same tool object as a direct call, and the program is one mutation window with one preview refresh and checkpoint.
 
-   Builder-managed files (`src/worker.ts`, `src/live.config.ts`, `wrangler.jsonc`, `.dev.vars`, `AGENTS.md`) are refused by `write_file`/`edit_file` (`.dev.vars*` also by `read_file`/`read_files`), and `exec` runs inside `guardProtectedFiles`, which restores any it changed. The guard catches mistakes, not a determined model, so the scaffold guidance that enters the system prompt is pinned in the agent's SQLite rather than re-read from the sandbox.
+   A site's first build overlaps its slow steps. Its opening `run_cms_script` returns at once and runs in the background while the model writes the page (`runsInBackground` in `builder/actions.ts`). Tools that touch the CMS or the site wait for it, its outcome arrives with the next tool result, and a program cut off by a crash goes to owner review instead of running twice. The first build has no direct `upload_media`: photos are uploaded inside that program, by the id `search_unsplash` returned. Each write of the page also starts `pnpm validate` and the page look, and `validate_site` joins a typecheck that still covers the current source.
+
+   The site-design skill is enforced by two checks. `design-check.ts` reads the source. The page look (`page-look.ts`, with `page-look.browser.js` running in the Sandbox's browser) measures the built home page at desktop and phone width for photos, layout variety, colour and one section of its own. It runs on first builds only, and stops failing `validate_site` after three failed revisions.
+
+   Left alone, the model lays out every home page the same way: a headline beside a photo, then a painted band with a list. So each project is given a direction from its own id (`directions.ts`): poster, working page, pattern, window, overlap, catalogue or after dark. The build prompt carries that recipe and one fallback, the page names the one it follows in `data-direction`, and the page look checks its opening against it. The direction is assigned, not offered, because a model offered three took the same one for most briefs. `data-direction="own"` is allowed only when the brief lays out the page itself.
+
+   Builder-managed files (`src/worker.ts`, `src/live.config.ts`, `wrangler.jsonc`, `.dev.vars`, `AGENTS.md`, and `.agents/skills/site-design/SKILL.md`, whose presence turns on the design check) are refused by `write_file`/`edit_file` (`.dev.vars*` also by `read_file`/`read_files`), and `exec` runs inside `guardProtectedFiles`, which restores any it changed. The guard catches mistakes, not a determined model, so the scaffold guidance that enters the system prompt is pinned in the agent's SQLite rather than re-read from the sandbox.
 
    The model has no deployment tool. User-initiated static WfP publishing remains behind the server-owned `ENABLE_PUBLIC_PUBLISHING` release flag and account/project authorization.
 
@@ -90,7 +96,7 @@ Setup copies the scaffold into `/home/user/site`, starts Astro on port 4321, run
 
 The first build's model starts once the scaffold and the image's CMS tool definitions are read, and its tool calls wait at the site gate until setup finishes. Setup that fails ends the turn at its first tool call. The blank page renders in the background once MCP has connected, and CMS calls wait up to 5 s for it.
 
-The root can request a schema proposal or a preview review during the initial build. Independent reads can run together. Writes run in order. A lost write response requires reconciliation or owner review before another mutation. Stop cancels Pi and its children and waits for accepted changes before a new turn can start.
+The root can request a schema proposal or a preview review during the initial build. Independent reads can run together. Writes run in order, except that a first build's content program runs in the background beside the page being written. A lost write response requires reconciliation or owner review before another mutation. Stop cancels Pi and its children and waits for accepted changes before a new turn can start.
 
 To finish a changed site, the root must validate it and receive a screenshot of the same revision in a request with tools disabled. The final save has a separate retry path. After eviction, `onStart` resumes the durable input at its recorded phase. An input already saving cannot run the model again.
 

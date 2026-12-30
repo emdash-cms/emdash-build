@@ -1,5 +1,5 @@
 import { Sessions } from "agents/sessions";
-import type { UIMessage } from "ai";
+import type { ToolSet, UIMessage } from "ai";
 import { BuilderHarness, BUILD_STEP_CAP } from "./builder/harness.js";
 import { BuilderInbox, digest, type Turn, type Phase } from "./builder/inbox.js";
 import { ChangeLog } from "./builder/changes.js";
@@ -52,6 +52,8 @@ import {
 	readFilesFromSandbox,
 	type DeployResult,
 } from "./tools.js";
+import { drawDirections } from "./directions.js";
+import { wantsPhotographs } from "./page-look.js";
 import { buildInterviewPrompt, buildBuildPrompt } from "./prompts.js";
 import {
 	recordBuilderMilestone,
@@ -222,6 +224,8 @@ const ARTIFACTS_WRITE_TOKEN_TTL_SECONDS = 900;
 const PUBLISH_STAGING_TIMEOUT_SECONDS = 110;
 /** How long opening a site waits in the queue for a sandbox slot before giving up. */
 const SANDBOX_WAIT_MAX_MS = 10 * 60_000;
+/** A new page's first render, which a check of that page waits for rather than hang behind. */
+const FIRST_RENDER_WAIT_MS = 30_000;
 const SLOTS_BUSY = "Every build slot is still busy. Try again in a few minutes.";
 const SITE_BEING_DELETED = "The site is being deleted.";
 const SITE_NOT_CHECKED: SiteRecoveryResult = {
@@ -4795,12 +4799,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					},
 
 					capture: (signal) => this.capturePreview(signal, viewOfPicks(picks)),
-					planningContext: () =>
-						this.messages
-							.filter((m) => m.role === "user")
-							.map((m) => m.parts.map((p) => (p.type === "text" ? p.text : "")).join(" "))
-							.join("\n")
-							.slice(0, 12000),
+					planningContext: () => this.userText(),
 					emit: (message, saved) => {
 						committed = saved;
 						if (!message.parts.length && !this.visible) return;
@@ -4888,6 +4887,15 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		});
 	}
 
+	/** Everything the user has written in this project, oldest first. */
+	private userText(): string {
+		return this.messages
+			.filter((m) => m.role === "user")
+			.map((m) => m.parts.map((p) => (p.type === "text" ? p.text : "")).join(" "))
+			.join("\n")
+			.slice(0, 12000);
+	}
+
 	private async buildActions(
 		metrics: TurnMetrics,
 		convergence: BuildConvergence,
@@ -4907,6 +4915,13 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 		const imageSources = imageSourcesFrom(this.messages);
 		// Read at each call: a first build's tools are made before setup has its token.
 		const apiToken = () => this.getApiToken();
+		const brief = this.userText();
+		const directions = tracksInitialBuild
+			? drawDirections(this.name, {
+					text: brief,
+					photos: Boolean(this.env.UNSPLASH_ACCESS_KEY) && wantsPhotographs(brief),
+				})
+			: [];
 		const sandboxTools = createTools(
 			() => this.toolSandboxOps(buildAbortSignal),
 			{
@@ -4914,6 +4929,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 					timeSync(metrics, "previewRefresh", () =>
 						this.refreshAndReloadPreview(tracksInitialBuild),
 					),
+				waitForRender: (signal) => this.preview.waitForRender(signal, FIRST_RENDER_WAIT_MS),
 				checkpointSite: async () => {
 					await timeSync(metrics, "backup", () => this.checkpointSite());
 				},
@@ -4946,6 +4962,7 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 				imageSources,
 				apiToken,
 				cmsBaseUrl: () => this.state.previewUrl,
+				firstBuild: tracksInitialBuild ? { brief, directions } : undefined,
 				previewImagesEnabled: true,
 				maxPreviewImages: 3,
 			},
@@ -4973,9 +4990,12 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			apiToken,
 			cmsBaseUrl: () => this.state.previewUrl,
 			availableToolNames: Object.keys(sandboxTools),
+			uploadsInProgram: tracksInitialBuild,
 			log: (text) => this.sendConsole(text),
 		});
-		const tools = { ...sandboxTools, ...cmsTools };
+		const tools: ToolSet = { ...sandboxTools, ...cmsTools };
+		// A first build uploads its photos in the content program, which runs while it writes the pages.
+		if (tracksInitialBuild && CMS_SCRIPT_TOOL in tools) delete tools.upload_media;
 		const initialScaffoldContext = tracksInitialBuild
 			? await this.loadInitialScaffoldContext()
 			: undefined;
@@ -4986,6 +5006,8 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 			initialScaffoldContext,
 			editMode: !tracksInitialBuild,
 			cmsScripts: CMS_SCRIPT_TOOL in tools,
+			directions,
+			brief,
 		});
 		return {
 			tools,

@@ -11,7 +11,7 @@ pnpm dev                  # managed by EmDash Build; do not start it yourself
 pnpm exec emdash types    # refresh emdash-env.d.ts after schema changes
 pnpm validate:frontend    # reject React/JSX hydration in public code
 pnpm typecheck            # Astro and TypeScript validation
-pnpm validate             # both checks
+pnpm validate             # both checks, reporting every failure
 ```
 
 The admin UI is at `/_emdash/admin`.
@@ -25,7 +25,7 @@ Do not edit these files during ordinary site building:
 - `wrangler.jsonc`
 - `.dev.vars`
 
-Do not replace `astro.config.mjs`. EmDash Build manages its bindings, preview HMR, and SSR optimiser settings. A targeted font entry change is allowed only when necessary.
+Do not replace `astro.config.mjs`. EmDash Build manages its bindings, preview HMR, and SSR optimiser settings, and every edit to it restarts the dev server. Web fonts come from the installed font shelf, imported in `src/styles/global.css` (see `.agents/skills/site-design/references/tokens.md`).
 
 You may freely create and rewrite public-site code in:
 
@@ -153,6 +153,8 @@ Use `getSiteSettings()` and `getMenu()` for site identity and navigation. Do not
 ## UI primitives
 
 Source-owned accessible Astro primitives live in `src/components/ui/`. Read their `README.md` before use. They are adapted from Accessible Astro Components under the MIT licence recorded in `THIRD_PARTY_NOTICES.md`.
+
+Icons come from `@phosphor-icons/core`, which is installed. Import an icon as a component, such as `import ArrowRight from "@phosphor-icons/core/regular/arrow-right.svg";`, and it renders as an inline SVG in `currentColor`. Use no other icon set and draw no icons by hand.
 
 These primitives solve behaviour and semantics, not page composition. Create subject-specific Astro components for heroes, galleries, product lists, stories, calls to action, and footers. Tailwind 4 is configured through `src/styles/global.css`.
 
