@@ -66,6 +66,8 @@ import {
 import { equalTokenDigest } from "./project-auth.js";
 import type { ClientRecoveryState } from "../shared/client-recovery.js";
 import { EXPORTED_SITE_NODE_VERSIONS } from "../shared/exported-site.js";
+import type { AdminProblem } from "../shared/admin-sign-in.js";
+import { ADMIN_TICKET_PATH } from "./admin-sign-in.js";
 import { previewTokenForRoute, previewTokenFromUrl } from "./recovery.js";
 import { SerialTaskQueue } from "./serial-task-queue.js";
 import { createAskQuestionsTool } from "./questionnaire.js";
@@ -1456,6 +1458,21 @@ export class BuilderAgent extends Agent<Env, BuilderState> {
 
 	async confirmedPublicationUrlForOwner(ownerKey: string): Promise<string | undefined> {
 		return (await this.authorizeProject(ownerKey)) ? this.state.publication?.liveUrl : undefined;
+	}
+
+	/** Where the owner's browser goes to be signed in to their site and land on `path`. */
+	async openAdminForOwner(
+		ownerKey: string,
+		path: string,
+	): Promise<{ ok: true; url: string } | { ok: false; problem: AdminProblem }> {
+		if (!(await this.authorizeProject(ownerKey))) return { ok: false, problem: "not-owner" };
+		const { previewUrl } = this.state;
+		if (!previewUrl) return { ok: false, problem: "starting" };
+		const opened = await this.sandboxOps().openAdmin(path);
+		if (!opened.ok) return opened;
+		const url = new URL(ADMIN_TICKET_PATH, previewUrl);
+		url.searchParams.set("ticket", opened.ticket);
+		return { ok: true, url: url.href };
 	}
 
 	async openProjectSession(ownerKey: string) {

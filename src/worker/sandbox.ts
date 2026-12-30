@@ -8,6 +8,12 @@ import {
 	publicPreviewLocation,
 } from "./preview-router.js";
 import { PREVIEW_CACHE_STATE_HEADER, SANDBOX_STATE_HEADER, settleWithin } from "./preview-cache.js";
+import {
+	ADMIN_TICKET_PATH,
+	AdminTickets,
+	EMDASH_SIGN_IN_PATH,
+	type AdminTicket,
+} from "./admin-sign-in.js";
 import { SCHEDULED_PUBLISHES_PATH } from "./site-dev-routes.js";
 import { PreviewSnapshots, type PreviewRefreshResult } from "./preview-snapshots.js";
 import {
@@ -184,6 +190,11 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 	private previewActivityWrittenAt = 0;
 	/** The browser ends of relayed HMR sockets, closed when the container stops. */
 	private readonly sockets = new Set<WebSocket>();
+	private readonly adminTickets = new AdminTickets();
+	/** The owner's last session, sent along so EmDash renews it: each new one is saved with the site for good. */
+	private adminSession?: string;
+	/** How long EmDash may take to sign the owner in; its dev server can be busy with the agent's work. */
+	private adminAnswerMs = 25_000;
 	/** An idle stop under way; a start waits for it. */
 	private stopping?: Promise<void>;
 	/** How long an alarm waits for BuilderAgent to agree to an idle stop. */
@@ -623,6 +634,34 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 		return deletePortToken(this.ctx.storage, port);
 	}
 
+	async openAdmin(path: string): Promise<AdminTicket> {
+		const container = this.container();
+		if (!container?.running) return { ok: false, problem: "starting" };
+		try {
+			const response = await container
+				.getTcpPort(4321)
+				.fetch(new URL(`http://localhost:4321${EMDASH_SIGN_IN_PATH}`), {
+					headers: this.adminSession ? { Cookie: this.adminSession } : {},
+					redirect: "manual",
+					signal: AbortSignal.timeout(this.adminAnswerMs),
+				});
+			await response.arrayBuffer();
+			const cookies = response.headers.getSetCookie();
+			if (response.ok && cookies.length) {
+				this.adminSession = cookies.map((cookie) => cookie.split(";", 1)[0]).join("; ");
+				return { ok: true, ticket: this.adminTickets.issue(cookies, path) };
+			}
+			console.error(`EmDash did not sign the owner in: status ${response.status}`);
+			return { ok: false, problem: "failed" };
+		} catch (error) {
+			const slow = error instanceof Error && error.name === "TimeoutError";
+			if (slow || isNotListening(error) || !this.container()?.running) {
+				return { ok: false, problem: "starting" };
+			}
+			throw error;
+		}
+	}
+
 	openTunnel(port: number) {
 		this.touch();
 		return this.runtime().openTunnel(port);
@@ -694,6 +733,9 @@ export class Sandbox extends DurableObject<Env> implements SandboxOps {
 			// Anyone with the URL can send these, cookies included; the owner's own
 			// presence comes through BuilderAgent (keepSandboxAwake).
 			this.touchPreview();
+		}
+		if (pathname === ADMIN_TICKET_PATH && request.method === "GET") {
+			return this.adminTickets.redeem(request);
 		}
 		return this.previews.fetch(request);
 	}

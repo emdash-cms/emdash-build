@@ -3,7 +3,17 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type ComponentProps } from "react";
-import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import { PreviewPanel, usePreviewTabs } from "../src/client/components/PreviewPanel.js";
 
 type User = ReturnType<typeof userEvent.setup>;
@@ -59,9 +69,22 @@ function rememberPath(url: string, path: string) {
 	sessionStorage.setItem(`emdash-build:preview-path:${new URL(url).origin}`, path);
 }
 
-/** The URL that signs Admin in and lands on `path`. */
-function adminSignIn(url: string, path: string) {
-	return `${url}_emdash/api/auth/dev-bypass?redirect=${encodeURIComponent(path).replaceAll("%2F", "/")}`;
+/** The builder's URL that signs the owner in to Admin and lands on `path`. */
+function adminSignIn(path: string) {
+	return `${window.location.origin}/api/projects/${PROJECT_ID}/admin?path=${encodeURIComponent(path).replaceAll("%2F", "/")}`;
+}
+
+/** The builder's own page, shown in the frame instead of Admin, says what went wrong. */
+function reportProblem(frame: HTMLIFrameElement, problem: string, origin = window.location.origin) {
+	act(() => {
+		window.dispatchEvent(
+			new MessageEvent("message", {
+				origin,
+				source: frame.contentWindow,
+				data: { source: "emdash-build", type: "admin-problem", problem },
+			}),
+		);
+	});
 }
 
 /** The Admin page its address bar names. */
@@ -120,12 +143,15 @@ function editRedirect(href: string | null) {
 	const login = new URL(href ?? "");
 	return {
 		action: `${login.origin}${login.pathname}`,
-		builderReturn: login.searchParams.get("__emdash_build_return"),
-		redirect: login.searchParams.get("redirect"),
+		path: login.searchParams.get("path"),
 	};
 }
 
-const PROJECT_PATH = "/s/11111111-1111-4111-8111-111111111111";
+const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+const PROJECT_PATH = `/s/${PROJECT_ID}`;
+const ADMIN_ACTION = `${window.location.origin}/api/projects/${PROJECT_ID}/admin`;
+
+beforeEach(() => window.history.replaceState(null, "", PROJECT_PATH));
 
 afterEach(() => {
 	cleanup();
@@ -156,16 +182,15 @@ describe("preview shell", () => {
 	it("keeps localhost editing inside the current draft preview", async () => {
 		window.history.replaceState(null, "", PROJECT_PATH);
 		const user = userEvent.setup();
-		const url = "http://4321-project-token.localhost:5175/";
+		const url = "http://4321-11111111-1111-4111-8111-111111111111-token.localhost:5175/";
 		render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		report(frame, url, "/work", { title: "Work" });
 		const edit = await editItem(user);
 		expect(edit?.disabled).toBe(false);
 		expect(editRedirect(edit?.href ?? null)).toEqual({
-			action: `${url}_emdash/api/auth/dev-bypass`,
-			builderReturn: PROJECT_PATH,
-			redirect: `/work?__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}`,
+			action: ADMIN_ACTION,
+			path: `/work?__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}`,
 		});
 		expect(frame.src).toBe(url);
 	});
@@ -173,7 +198,7 @@ describe("preview shell", () => {
 	it("enters EmDash editing on the current draft route only after setup", async () => {
 		window.history.replaceState(null, "", PROJECT_PATH);
 		const user = userEvent.setup();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const onPreviewPathChange = vi.fn();
 		const { rerender } = render(<Panel url={url} onPreviewPathChange={onPreviewPathChange} />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -201,9 +226,8 @@ describe("preview shell", () => {
 		const edit = await editItem(user);
 		expect(edit?.disabled).toBe(false);
 		expect(editRedirect(edit?.href ?? null)).toEqual({
-			action: `${url}_emdash/api/auth/dev-bypass`,
-			builderReturn: PROJECT_PATH,
-			redirect: `/work?sort=new&__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}#featured`,
+			action: ADMIN_ACTION,
+			path: `/work?sort=new&__emdash_build_return=${encodeURIComponent(PROJECT_PATH)}#featured`,
 		});
 		expect(frame.src).toBe(url);
 
@@ -253,7 +277,7 @@ describe("preview shell", () => {
 		rerender(<Panel slotWait={{ gaveUp: true }} />);
 		expect(screen.getByText("Every build slot is busy")).toBeTruthy();
 
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		rerender(
 			<Panel url={url} cmsReady buildComplete reopenState="waking" slotWait={{ ahead: 1 }} />,
 		);
@@ -269,7 +293,7 @@ describe("preview shell", () => {
 	});
 
 	it("draws the scene that matches each waiting or error heading", () => {
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel />);
 		expect(drawnScene()).toBe("preparing");
 		rerender(<Panel slotWait={{ ahead: 2 }} />);
@@ -313,7 +337,7 @@ describe("preview shell", () => {
 
 	it("unloads a paused preview and offers to resume it", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const onRetryRecovery = vi.fn();
 		const { rerender } = render(
 			<Panel url={url} cmsReady buildComplete onRetryRecovery={onRetryRecovery} />,
@@ -335,7 +359,7 @@ describe("preview shell", () => {
 
 	it("keeps the live site while the editor is paused, and pauses Admin with the draft", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const liveUrl = "https://site.example.test/";
 		const { rerender } = render(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
 		await chooseTarget(user, "Live");
@@ -365,7 +389,7 @@ describe("preview shell", () => {
 
 	it("signs in to Admin on resume when Admin was first opened while paused", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const liveUrl = "https://site.example.test/";
 		const { rerender } = render(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
 		await chooseTarget(user, "Live");
@@ -376,13 +400,13 @@ describe("preview shell", () => {
 		rerender(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
 		// The cross-origin frame has no editor session yet, so Admin alone shows a login.
 		expect((screen.getByTitle("Admin") as HTMLIFrameElement).src).toBe(
-			`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`,
+			adminSignIn("/_emdash/admin"),
 		);
 	});
 
 	it("keeps the saved preview visible while its editor wakes", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(
 			<Panel url={url} cmsReady buildComplete previewRestarting reopenState="waking" />,
 		);
@@ -414,7 +438,7 @@ describe("preview shell", () => {
 	});
 
 	it("fills the saved site's frame while it wakes, then reveals a validated cached page", () => {
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		render(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		expect(screen.getByRole("status").textContent).toContain("Opening your site");
@@ -441,7 +465,7 @@ describe("preview shell", () => {
 		const retry = vi.fn();
 		const { rerender } = render(
 			<Panel
-				url="https://4321-project-token.example.test/"
+				url="https://4321-11111111-1111-4111-8111-111111111111-token.example.test/"
 				cmsReady
 				buildComplete
 				reopenState="failed"
@@ -454,7 +478,7 @@ describe("preview shell", () => {
 		expect(retry).toHaveBeenCalledOnce();
 		rerender(
 			<Panel
-				url="https://4321-project-token.example.test/"
+				url="https://4321-11111111-1111-4111-8111-111111111111-token.example.test/"
 				liveUrl="https://live.example.test/"
 				cmsReady
 				buildComplete
@@ -469,7 +493,7 @@ describe("preview shell", () => {
 
 	it("replaces an unbridged draft load with an error screen and reload action", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		act(() => frame.dispatchEvent(new Event("load")));
@@ -485,7 +509,7 @@ describe("preview shell", () => {
 
 	it("loads a failed page with a fragment again in a new frame, keeping its route", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		rememberPath(url, "/#contact");
 		const inserted = watchSiteFrameInsertions();
 		render(<Panel url={url} cmsReady buildComplete />);
@@ -523,7 +547,7 @@ describe("preview shell", () => {
 
 	it("loads a failed page with a fragment again when the agent reloads the draft", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		rememberPath(url, "/#contact");
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -544,7 +568,7 @@ describe("preview shell", () => {
 
 	it("ignores what the frame being replaced does before the new frame is in", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		rememberPath(url, "/#contact");
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -578,7 +602,7 @@ describe("preview shell", () => {
 
 	it("starts a frame that comes back blank, not on a page a replaced frame opened", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		rememberPath(url, "/#contact");
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		loaded(screen.getByTitle("Site preview") as HTMLIFrameElement);
@@ -603,7 +627,7 @@ describe("preview shell", () => {
 		"sends a step back to %s, asked for while a new frame is on its way, to the new frame",
 		async (_, previous, hash) => {
 			vi.useFakeTimers();
-			const url = "https://4321-project-token.example.test/";
+			const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 			rememberPath(url, previous);
 			const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 			const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -636,7 +660,7 @@ describe("preview shell", () => {
 	);
 
 	it("opens a remembered route with a fragment in its first frame, and again on resume", async () => {
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		rememberPath(url, "/#contact");
 		const inserted = watchSiteFrameInsertions();
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete paused />);
@@ -657,7 +681,7 @@ describe("preview shell", () => {
 
 	it("says the editor is waking, not that the preview failed, while it restarts", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		// The preview's "starting" answer carries no bridge, and a load can hang past its timeout.
@@ -677,7 +701,7 @@ describe("preview shell", () => {
 
 	it("covers a draft page that fails while the editor restarts during the first build", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		rerender(<Panel url={url} cmsReady previewRestarting />);
@@ -688,7 +712,7 @@ describe("preview shell", () => {
 	});
 
 	it("keeps a shown page on screen, holding still, while the editor restarts", () => {
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -707,7 +731,7 @@ describe("preview shell", () => {
 	});
 
 	it("keeps a page shown during the first build on screen while the editor restarts", () => {
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -719,7 +743,7 @@ describe("preview shell", () => {
 
 	it("leaves the live site alone while the editor restarts", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const liveUrl = "https://site.workers.dev/";
 		const { rerender } = render(<Panel url={url} liveUrl={liveUrl} cmsReady buildComplete />);
 		await chooseTarget(user, "Live");
@@ -732,7 +756,7 @@ describe("preview shell", () => {
 	});
 
 	it("shows a full build queue rather than a waking editor on the Site", () => {
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		render(<Panel url={url} cmsReady buildComplete previewRestarting slotWait={{ ahead: 1 }} />);
 		const status = screen.getByRole("status");
 		expect(status.textContent).toContain("Waiting for a free build slot");
@@ -742,7 +766,7 @@ describe("preview shell", () => {
 
 	it("loads a draft page that failed while the editor restarted once it is back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -762,7 +786,7 @@ describe("preview shell", () => {
 
 	it("loads a page with a fragment that failed while the editor restarted once it is back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		rememberPath(url, "/#contact");
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -789,7 +813,7 @@ describe("preview shell", () => {
 
 	it("retries a draft page still checking for its bridge when the editor comes back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -802,7 +826,7 @@ describe("preview shell", () => {
 
 	it("shows no error when the editor comes back late in a draft page's bridge grace", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -818,7 +842,7 @@ describe("preview shell", () => {
 
 	it("tries once more when a page asked for while the editor was down fails after it is back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(
 			<Panel url={url} cmsReady buildComplete previewRestarting paused />,
 		);
@@ -845,7 +869,7 @@ describe("preview shell", () => {
 
 	it("retries an Admin page still in its bridge grace when the editor comes back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -854,32 +878,15 @@ describe("preview shell", () => {
 		await act(async () => vi.advanceTimersByTimeAsync(400));
 		const setSrc = vi.spyOn(admin, "src", "set");
 		rerender(<Panel url={url} cmsReady />);
-		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(url, "/_emdash/admin"));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn("/_emdash/admin"));
 		await act(async () => vi.advanceTimersByTimeAsync(300));
 		expect(screen.queryByRole("alert")).toBeNull();
 		vi.useRealTimers();
 	});
 
-	it("lets an Admin sign-in page on its way to Admin finish when the editor comes back", async () => {
-		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
-		const { rerender } = render(<Panel url={url} cmsReady />);
-		act(() => screen.getByRole("tab", { name: "Admin" }).click());
-		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
-		rerender(<Panel url={url} cmsReady reopenState="waking" />);
-		report(admin, url, "/_emdash/api/auth/dev-bypass?redirect=/_emdash/admin", { doc: "sign-in" });
-		loaded(admin);
-		await act(async () => vi.advanceTimersByTimeAsync(400));
-		const setSrc = vi.spyOn(admin, "src", "set");
-		rerender(<Panel url={url} cmsReady reopenState="ready" />);
-		await act(async () => vi.advanceTimersByTimeAsync(1000));
-		expect(setSrc).not.toHaveBeenCalled();
-		vi.useRealTimers();
-	});
-
 	it("retries once a page asked for while the editor was down that never answers before the timeout", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(
 			<Panel url={url} cmsReady buildComplete previewRestarting paused />,
 		);
@@ -896,7 +903,7 @@ describe("preview shell", () => {
 
 	it("does not reload a draft page a navigation started while the editor was down kept", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -913,7 +920,7 @@ describe("preview shell", () => {
 
 	it("does not retry a page asked for during a restore that then failed", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(
 			<Panel url={url} cmsReady buildComplete reopenState="waking" paused />,
 		);
@@ -930,7 +937,7 @@ describe("preview shell", () => {
 
 	it("retries a saved page whose reload went out while the editor was down", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -954,7 +961,7 @@ describe("preview shell", () => {
 
 	it("leaves a working Admin page a cancelled navigation kept when the editor restarts", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -973,7 +980,7 @@ describe("preview shell", () => {
 
 	it("does not sign a paused Admin in again when an answer from before the pause fails", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -990,7 +997,7 @@ describe("preview shell", () => {
 
 	it("retries Admin when the page it replaced reports leaving after the editor is back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1003,14 +1010,14 @@ describe("preview shell", () => {
 		const setSrc = vi.spyOn(admin, "src", "set");
 		loaded(admin);
 		await act(async () => vi.advanceTimersByTimeAsync(1000));
-		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(url, "/_emdash/admin"));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn("/_emdash/admin"));
 		expect(screen.queryByRole("alert")).toBeNull();
 		vi.useRealTimers();
 	});
 
 	it("loads a failed draft page once when the editor's reload broadcast follows its return", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -1027,7 +1034,7 @@ describe("preview shell", () => {
 
 	it("does not load a reopened page again that the editor's reload is already refreshing", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -1048,7 +1055,7 @@ describe("preview shell", () => {
 
 	it("does not load a draft page the editor paused just after coming back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -1063,7 +1070,7 @@ describe("preview shell", () => {
 
 	it("leaves a shown draft page alone when the editor comes back", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete previewRestarting />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -1077,7 +1084,7 @@ describe("preview shell", () => {
 
 	it("does not retry the draft when waking ends in a failed restore", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-project-token.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete reopenState="waking" />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -1092,7 +1099,7 @@ describe("preview shell", () => {
 
 	it("replaces an Admin page without the bridge with an error screen and a retry", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1101,56 +1108,20 @@ describe("preview shell", () => {
 		await act(async () => vi.advanceTimersByTimeAsync(1000));
 		const alert = screen.getByRole("alert");
 		expect(alert.textContent).toContain("Admin couldn't load");
-		expect(alert.textContent).toContain("The editor isn't responding.");
+		expect(alert.textContent).toContain("Something stopped it from opening.");
 		expect(drawnScene()).toBe("error");
 		expect(screen.getByRole("combobox", { name: /Admin unavailable/ })).toBeTruthy();
 
 		const setSrc = vi.spyOn(admin, "src", "set");
 		act(() => within(alert).getByRole("button", { name: "Try again" }).click());
-		expect(setSrc).toHaveBeenCalledWith(adminSignIn(url, "/_emdash/admin"));
+		expect(setSrc).toHaveBeenCalledWith(adminSignIn("/_emdash/admin"));
 		expect(screen.queryByRole("alert")).toBeNull();
-		vi.useRealTimers();
-	});
-
-	it("waits for the page the sign-in page opens before calling Admin unreachable", async () => {
-		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
-		render(<Panel url={url} cmsReady />);
-		act(() => screen.getByRole("tab", { name: "Admin" }).click());
-		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
-		const signInPage = "/_emdash/api/auth/dev-bypass?redirect=/_emdash/admin";
-
-		report(admin, url, signInPage, { doc: "sign-in" });
-		loaded(admin);
-		await act(async () => vi.advanceTimersByTimeAsync(5000));
-		expect(screen.queryByRole("alert")).toBeNull();
-		report(admin, url, "/_emdash/admin", { doc: "home" });
-		await act(async () => vi.advanceTimersByTimeAsync(30_000));
-		expect(screen.queryByRole("alert")).toBeNull();
-
-		// The page it opens is not an Admin page (a 503 while the editor starts, say).
-		await act(async () => screen.getByRole("button", { name: "Reload preview" }).click());
-		report(admin, url, signInPage, { doc: "sign-in-1" });
-		loaded(admin);
-		report(admin, url, signInPage, { type: "navigating", doc: "sign-in-1" });
-		loaded(admin);
-		await act(async () => vi.advanceTimersByTimeAsync(1000));
-		expect(screen.getByRole("alert").textContent).toContain("Admin couldn't load");
-
-		// A sign-in page that never moves on is unreachable too, after the longer wait.
-		act(() => within(screen.getByRole("alert")).getByRole("button", { name: "Try again" }).click());
-		report(admin, url, signInPage, { doc: "sign-in-2" });
-		loaded(admin);
-		await act(async () => vi.advanceTimersByTimeAsync(19_000));
-		expect(screen.queryByRole("alert")).toBeNull();
-		await act(async () => vi.advanceTimersByTimeAsync(2000));
-		expect(screen.getByRole("alert").textContent).toContain("Admin couldn't load");
 		vi.useRealTimers();
 	});
 
 	it("covers a failed Admin page while the editor restarts, then tries again once", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1165,7 +1136,7 @@ describe("preview shell", () => {
 		const setSrc = vi.spyOn(admin, "src", "set");
 		rerender(<Panel url={url} cmsReady />);
 		expect(setSrc).toHaveBeenCalledOnce();
-		expect(setSrc).toHaveBeenCalledWith(adminSignIn(url, "/_emdash/admin"));
+		expect(setSrc).toHaveBeenCalledWith(adminSignIn("/_emdash/admin"));
 		rerender(<Panel url={url} cmsReady previewRestarting={false} />);
 		expect(setSrc).toHaveBeenCalledOnce();
 		vi.useRealTimers();
@@ -1173,7 +1144,7 @@ describe("preview shell", () => {
 
 	it("retries a failed sign-in once the editor wakes, but not a failed restore", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1189,13 +1160,13 @@ describe("preview shell", () => {
 		expect(setSrc).not.toHaveBeenCalled();
 		rerender(<Panel url={url} cmsReady reopenState="waking" />);
 		rerender(<Panel url={url} cmsReady reopenState="ready" />);
-		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(url, "/_emdash/admin"));
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn("/_emdash/admin"));
 		vi.useRealTimers();
 	});
 
 	it("shows a full build queue rather than a waking editor on Admin", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		rerender(<Panel url={url} cmsReady reopenState="waking" slotWait={{ ahead: 2 }} />);
@@ -1208,7 +1179,7 @@ describe("preview shell", () => {
 
 	it("leaves a working Admin alone while and after its editor restarts", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1224,7 +1195,7 @@ describe("preview shell", () => {
 
 	it("does not retry a paused Admin when its editor stops waking", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1241,7 +1212,7 @@ describe("preview shell", () => {
 
 	it("leaves a working Admin usable when a navigation keeps its page", async () => {
 		vi.useFakeTimers();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		act(() => screen.getByRole("tab", { name: "Admin" }).click());
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1256,7 +1227,7 @@ describe("preview shell", () => {
 
 	it("offers the restore's retry on an open Admin when the saved site can't be restored", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const retry = vi.fn();
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
@@ -1292,14 +1263,12 @@ describe("preview shell", () => {
 	it("carries the validated Builder return marker on the editor login request", async () => {
 		window.history.replaceState(null, "", "/s/11111111-1111-4111-8111-111111111111");
 		const user = userEvent.setup();
-		const url = "https://4321-project-token.build.emdashcms.com/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-token.build.emdashcms.com/";
 		render(<Panel url={url} cmsReady buildComplete />);
 		report(screen.getByTitle("Site preview") as HTMLIFrameElement, url, "/");
-		const { action, builderReturn } = editRedirect((await editItem(user))?.href ?? null);
-		expect(action).toBe(
-			"https://4321-project-token.build.emdashcms.com/_emdash/api/auth/dev-bypass",
-		);
-		expect(builderReturn).toBe("/s/11111111-1111-4111-8111-111111111111");
+		const { action, path } = editRedirect((await editItem(user))?.href ?? null);
+		expect(action).toBe(ADMIN_ACTION);
+		expect(new URL(path!, url).searchParams.get("__emdash_build_return")).toBe(PROJECT_PATH);
 	});
 
 	it("opens quick-tunnel Admin in a top-level tab", async () => {
@@ -1357,10 +1326,13 @@ describe("preview shell", () => {
 		const user = userEvent.setup();
 		const onPreviewPathChange = vi.fn();
 		const { rerender } = render(
-			<Panel url="https://4321-p-t.example.test/" onPreviewPathChange={onPreviewPathChange} />,
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				onPreviewPathChange={onPreviewPathChange}
+			/>,
 		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
-		expect(frame.src).toBe("https://4321-p-t.example.test/");
+		expect(frame.src).toBe("https://4321-11111111-1111-4111-8111-111111111111-t.example.test/");
 
 		// Messages from other windows or origins are ignored.
 		window.dispatchEvent(
@@ -1375,7 +1347,7 @@ describe("preview shell", () => {
 		act(() => {
 			window.dispatchEvent(
 				new MessageEvent("message", {
-					origin: "https://4321-p-t.example.test",
+					origin: "https://4321-11111111-1111-4111-8111-111111111111-t.example.test",
 					source: frame.contentWindow,
 					data: {
 						source: "emdash-preview",
@@ -1399,7 +1371,7 @@ describe("preview shell", () => {
 		const postMessage = vi.spyOn(frame.contentWindow!, "postMessage");
 		rerender(
 			<Panel
-				url="https://4321-p-t.example.test/"
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
 				reloadKey={1}
 				onPreviewPathChange={onPreviewPathChange}
 			/>,
@@ -1407,10 +1379,10 @@ describe("preview shell", () => {
 		await waitFor(() =>
 			expect(postMessage).toHaveBeenCalledWith(
 				{ source: "emdash-build", type: "command", command: "reload" },
-				"https://4321-p-t.example.test",
+				"https://4321-11111111-1111-4111-8111-111111111111-t.example.test",
 			),
 		);
-		expect(frame.src).toBe("https://4321-p-t.example.test/");
+		expect(frame.src).toBe("https://4321-11111111-1111-4111-8111-111111111111-t.example.test/");
 
 		await user.click(screen.getByRole("combobox", { name: /Choose page/ }));
 		const options = await screen.findAllByRole("option");
@@ -1420,7 +1392,9 @@ describe("preview shell", () => {
 			"/contactContact",
 		]);
 		await user.click(screen.getByRole("option", { name: /contact/ }));
-		expect(frame.src).toBe("https://4321-p-t.example.test/contact");
+		expect(frame.src).toBe(
+			"https://4321-11111111-1111-4111-8111-111111111111-t.example.test/contact",
+		);
 		expect(
 			screen.getByRole("combobox", { name: "Choose page, current page /contact" }),
 		).toBeTruthy();
@@ -1432,13 +1406,18 @@ describe("preview shell", () => {
 		const onRefreshRoute = vi.fn(
 			() => new Promise<{ refreshed: boolean }>((resolve) => (finish = resolve)),
 		);
-		render(<Panel url="https://4321-p-t.example.test/" onRefreshRoute={onRefreshRoute} />);
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				onRefreshRoute={onRefreshRoute}
+			/>,
+		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		const report = (path: string) =>
 			act(() => {
 				window.dispatchEvent(
 					new MessageEvent("message", {
-						origin: "https://4321-p-t.example.test",
+						origin: "https://4321-11111111-1111-4111-8111-111111111111-t.example.test",
 						source: frame.contentWindow,
 						data: { source: "emdash-preview", type: "state", path, title: "", snapshot: "live" },
 					}),
@@ -1467,14 +1446,17 @@ describe("preview shell", () => {
 			const states: ("current" | "stale" | "missing")[] = ["stale", "current"];
 			const onCheckRouteSnapshot = vi.fn(async () => states.shift() ?? "current");
 			render(
-				<Panel url="https://4321-p-t.example.test/" onCheckRouteSnapshot={onCheckRouteSnapshot} />,
+				<Panel
+					url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+					onCheckRouteSnapshot={onCheckRouteSnapshot}
+				/>,
 			);
 			const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 			const report = (snapshot: string) =>
 				act(() => {
 					window.dispatchEvent(
 						new MessageEvent("message", {
-							origin: "https://4321-p-t.example.test",
+							origin: "https://4321-11111111-1111-4111-8111-111111111111-t.example.test",
 							source: frame.contentWindow,
 							data: { source: "emdash-preview", type: "state", path: "/work", title: "", snapshot },
 						}),
@@ -1510,7 +1492,7 @@ describe("preview shell", () => {
 	it("leaves a saved page still while the editor wakes, then retries it once it is back", async () => {
 		vi.useFakeTimers();
 		try {
-			const url = "https://4321-p-t.example.test/";
+			const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 			const onCheckRouteSnapshot = vi.fn(async () => "stale" as const);
 			const props = { url, cmsReady: true, buildComplete: true, onCheckRouteSnapshot };
 			const { rerender } = render(<Panel {...props} previewRestarting />);
@@ -1536,7 +1518,7 @@ describe("preview shell", () => {
 	it("does not retry a saved page into a frame unloaded for a pause", async () => {
 		vi.useFakeTimers();
 		try {
-			const url = "https://4321-p-t.example.test/";
+			const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 			const onCheckRouteSnapshot = vi.fn(async () => "current" as const);
 			const props = { url, cmsReady: true, buildComplete: true, onCheckRouteSnapshot };
 			const { rerender } = render(<Panel {...props} />);
@@ -1559,7 +1541,7 @@ describe("preview shell", () => {
 	it("does not retry a saved page while its restore has failed", async () => {
 		vi.useFakeTimers();
 		try {
-			const url = "https://4321-p-t.example.test/";
+			const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 			const onCheckRouteSnapshot = vi.fn(async () => "stale" as const);
 			const props = { url, cmsReady: true, buildComplete: true, onCheckRouteSnapshot };
 			const { rerender } = render(<Panel {...props} reopenState="waking" />);
@@ -1578,7 +1560,12 @@ describe("preview shell", () => {
 
 	it("does not claim a route after unfollowable navigation on the live site", async () => {
 		const user = userEvent.setup();
-		render(<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />);
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				liveUrl="https://site.workers.dev/"
+			/>,
+		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		await chooseTarget(user, "Live");
 		expect(frame.src).toBe("https://site.workers.dev/");
@@ -1598,7 +1585,12 @@ describe("preview shell", () => {
 
 	it("opens an address with a fragment in a new frame once the live site's page is unknown", async () => {
 		const user = userEvent.setup();
-		render(<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />);
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				liveUrl="https://site.workers.dev/"
+			/>,
+		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		await chooseTarget(user, "Live");
 		act(() => frame.dispatchEvent(new Event("load")));
@@ -1619,14 +1611,17 @@ describe("preview shell", () => {
 	it("leaves a live-site view alone when the agent reloads the draft", async () => {
 		const user = userEvent.setup();
 		const { rerender } = render(
-			<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.workers.dev/" />,
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				liveUrl="https://site.workers.dev/"
+			/>,
 		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		await chooseTarget(user, "Live");
 		const setSrc = vi.spyOn(frame, "src", "set");
 		rerender(
 			<Panel
-				url="https://4321-p-t.example.test/"
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
 				liveUrl="https://site.workers.dev/"
 				reloadKey={1}
 			/>,
@@ -1637,7 +1632,7 @@ describe("preview shell", () => {
 
 	it("leaves Admin alone when the agent reloads the draft", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
@@ -1673,7 +1668,7 @@ describe("preview shell", () => {
 
 	it("steps back and forward through in-page and address navigation", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		const back = screen.getByRole("button", { name: "Back" }) as HTMLButtonElement;
@@ -1714,7 +1709,7 @@ describe("preview shell", () => {
 
 	it("ignores late reports from the page being left and records replaceState in place", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		const back = screen.getByRole("button", { name: "Back" }) as HTMLButtonElement;
@@ -1736,7 +1731,7 @@ describe("preview shell", () => {
 
 	it("ignores the page being left even after a load event", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		const address = () => screen.getByRole("combobox", { name: /Choose page/ });
@@ -1755,7 +1750,10 @@ describe("preview shell", () => {
 	it("treats a fragment change on the live site as the same page", async () => {
 		const user = userEvent.setup();
 		render(
-			<Panel url="https://4321-p-t.example.test/" liveUrl="https://site.example.workers.dev/" />,
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				liveUrl="https://site.example.workers.dev/"
+			/>,
 		);
 		await chooseTarget(user, "Live");
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
@@ -1773,7 +1771,7 @@ describe("preview shell", () => {
 
 	it("reloads the page it shows when asked for the same address with a fragment", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady buildComplete />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		loaded(frame);
@@ -1801,7 +1799,7 @@ describe("preview shell", () => {
 
 	it("shows non-ASCII addresses decoded and finds them by their decoded name", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} />);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		report(frame, url, "/men%C3%BC/fr%C3%BChst%C3%BCck", { title: "Frühstück" });
@@ -1827,14 +1825,14 @@ describe("preview shell", () => {
 		};
 		const { unmount } = render(
 			<Panel
-				url="https://4321-p-t.example.test/"
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
 				liveUrl="https://site.example.workers.dev/"
 				cmsReady
 				buildComplete
 			/>,
 		);
 		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
-		report(frame, "https://4321-p-t.example.test/", "/");
+		report(frame, "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/", "/");
 		expect(await actions()).toEqual(["Edit this page"]);
 		await chooseTarget(user, "Live");
 		expect(await actions()).toEqual(["Open in new tab"]);
@@ -1846,13 +1844,13 @@ describe("preview shell", () => {
 
 	it("keeps Admin's frame and page while switching between Site and Admin", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		const site = screen.getByTitle("Site preview") as HTMLIFrameElement;
 
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
-		expect(admin.src).toBe(`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`);
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 		report(admin, url, "/_emdash/admin");
 		report(admin, url, "/_emdash/admin/content/posts");
 		expect(
@@ -1877,19 +1875,19 @@ describe("preview shell", () => {
 
 		// Stepping back signs in again, so a lapsed session cannot strand it on a login.
 		await user.click(screen.getByRole("button", { name: "Back" }));
-		expect(admin.src).toBe(`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`);
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 	});
 
 	it("signs Admin in again on every reload, including after the editor resumes", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
 		report(admin, url, "/_emdash/admin");
 		report(admin, url, "/_emdash/admin/content/posts?status=draft");
 		const postMessage = vi.spyOn(admin.contentWindow!, "postMessage");
-		const signedIn = `${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin/content/posts%3Fstatus%3Ddraft`;
+		const signedIn = adminSignIn("/_emdash/admin/content/posts?status=draft");
 
 		await user.click(screen.getByRole("button", { name: "Reload preview" }));
 		// Not an in-page reload, which would keep a lapsed session.
@@ -1906,7 +1904,7 @@ describe("preview shell", () => {
 	it("signs in again by itself when Admin lands on EmDash's login page", async () => {
 		vi.useFakeTimers({ toFake: ["performance"] });
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1917,7 +1915,7 @@ describe("preview shell", () => {
 		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fmedia", {
 			doc: "login",
 		});
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/media"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin/media"));
 		const setSrc = vi.spyOn(admin, "src", "set");
 		// The same login page reports again before it is replaced; that is not a second failure.
 		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fmedia", {
@@ -1937,14 +1935,14 @@ describe("preview shell", () => {
 		// After a while it tries again.
 		vi.advanceTimersByTime(15_000);
 		report(admin, url, "/_emdash/admin/login/", { doc: "login-3" });
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 		expect(setSrc).toHaveBeenCalledOnce();
 	});
 
 	it("says when signing in to Admin does not hold, and signs in again on request", async () => {
 		vi.useFakeTimers({ toFake: ["performance"] });
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1966,16 +1964,16 @@ describe("preview shell", () => {
 		expect(screen.getByRole("combobox", { name: /Admin unavailable/ })).toBeTruthy();
 		expect(isDisabled(screen.getByRole("button", { name: "Reload preview" }))).toBe(true);
 
-		await user.click(within(alert).getByRole("button", { name: "Sign in again" }));
+		await user.click(within(alert).getByRole("button", { name: "Try again" }));
 		// The page it was meant to reach, not the login page.
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/media"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin/media"));
 		expect(screen.queryByRole("alert")).toBeNull();
 		loaded(admin);
 		// Signing in again on request may also sign in by itself straight away.
 		report(admin, url, "/_emdash/admin/login?redirect=%2F_emdash%2Fadmin%2Fusers", {
 			doc: "login-3",
 		});
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/users"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin/users"));
 		loaded(admin);
 		report(admin, url, "/_emdash/admin/users", { doc: "users" });
 		expect(currentAdminPage()).toBe("/_emdash/admin/users");
@@ -1983,9 +1981,138 @@ describe("preview shell", () => {
 		expect(isDisabled(screen.getByRole("button", { name: "Back" }))).toBe(true);
 	});
 
+	it.each([
+		["not-owner", "This browser can't open Admin", "Reload page"],
+		["starting", "Admin isn't ready yet", "Try again"],
+		["failed", "We couldn't open Admin", "Try again"],
+	])("says why the builder could not open Admin: %s", async (problem, title, action) => {
+		const user = userEvent.setup();
+		render(
+			<Panel url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/" cmsReady />,
+		);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+
+		reportProblem(admin, problem);
+		loaded(admin);
+		const alert = screen.getByRole("alert");
+		expect(within(alert).getByRole("heading").textContent).toBe(title);
+		// Its own load is not mistaken for a page that never answered.
+		await act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+		expect(within(screen.getByRole("alert")).getByRole("heading").textContent).toBe(title);
+
+		const button = within(screen.getByRole("alert")).getByRole("button", { name: action });
+		if (action === "Reload page") return;
+		const setSrc = vi.spyOn(admin, "src", "set");
+		await user.click(button);
+		expect(setSrc).toHaveBeenCalledWith(adminSignIn("/_emdash/admin"));
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
+
+	it("opens the Admin of the site it shows while the address already names another", async () => {
+		const user = userEvent.setup();
+		const { rerender } = render(
+			<Panel url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/" cmsReady />,
+		);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		window.history.replaceState(null, "", "/s/22222222-2222-4222-8222-222222222222");
+		rerender(
+			<Panel url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/" cmsReady />,
+		);
+		await user.click(screen.getByRole("button", { name: "Reload preview" }));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
+	});
+
+	it("says so when Admin never answers", async () => {
+		vi.useFakeTimers();
+		render(
+			<Panel url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/" cmsReady />,
+		);
+		act(() => screen.getByRole("tab", { name: "Admin" }).click());
+		await act(async () => vi.advanceTimersByTimeAsync(40_000));
+		expect(screen.queryByRole("alert")).toBeNull();
+		await act(async () => vi.advanceTimersByTimeAsync(10_000));
+		expect(screen.getByRole("alert").textContent).toContain("Admin couldn't load");
+	});
+
+	// Chromium delivers the page's word before its load, WebKit after it.
+	it.each([
+		["starting", ["problem", "load"]],
+		["failed", ["problem", "load"]],
+		["failed", ["load", "problem"]],
+	])(
+		"tries once more when a sign-in sent while the editor was down fails after it is back: %s, %j",
+		async (problem, order) => {
+			const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
+			const user = userEvent.setup();
+			const { rerender } = render(<Panel url={url} cmsReady />);
+			await user.click(screen.getByRole("tab", { name: "Admin" }));
+			const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+			rerender(<Panel url={url} cmsReady paused />);
+			rerender(<Panel url={url} cmsReady reopenState="waking" />);
+			rerender(<Panel url={url} cmsReady reopenState="ready" />);
+			const setSrc = vi.spyOn(admin, "src", "set");
+			const answer = () => {
+				for (const step of order) {
+					if (step === "load") loaded(admin);
+					else reportProblem(admin, problem);
+				}
+			};
+			answer();
+			expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn("/_emdash/admin"));
+			// The retry may take a while; the page it replaces says nothing about it.
+			await act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+			expect(screen.queryByRole("alert")).toBeNull();
+			answer();
+			expect(setSrc).toHaveBeenCalledOnce();
+			expect(screen.getByRole("alert")).toBeTruthy();
+		},
+	);
+
+	it("takes no word about Admin from the Site tab's frame", () => {
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				cmsReady
+				buildComplete
+			/>,
+		);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/", "/");
+		reportProblem(frame, "failed");
+		expect(screen.queryByText("Opening your site")).toBeNull();
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
+
+	it("takes no word from the site about signing in", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
+		render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		reportProblem(screen.getByTitle("Admin") as HTMLIFrameElement, "failed", new URL(url).origin);
+		expect(screen.queryByRole("alert")).toBeNull();
+	});
+
+	it("opens Admin by itself once an editor that was still starting is back", async () => {
+		const user = userEvent.setup();
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
+		const { rerender } = render(<Panel url={url} cmsReady />);
+		await user.click(screen.getByRole("tab", { name: "Admin" }));
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		rerender(<Panel url={url} cmsReady previewRestarting />);
+		reportProblem(admin, "starting");
+		loaded(admin);
+		expect(screen.queryByRole("alert")).toBeNull();
+		const setSrc = vi.spyOn(admin, "src", "set");
+		rerender(<Panel url={url} cmsReady />);
+		expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn("/_emdash/admin"));
+	});
+
 	it("lets Admin's reload settle on its entry through a redirect", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -1993,17 +2120,17 @@ describe("preview shell", () => {
 		report(admin, url, "/_emdash/admin", { doc: "home" });
 		report(admin, url, "/_emdash/admin/old-page", { doc: "home" });
 		await user.click(screen.getByRole("button", { name: "Reload preview" }));
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/old-page"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin/old-page"));
 		loaded(admin);
 		report(admin, url, "/_emdash/admin/new-page", { doc: "new" });
 		expect(currentAdminPage()).toBe("/_emdash/admin/new-page");
 		await user.click(screen.getByRole("button", { name: "Back" }));
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 	});
 
 	it("keeps Admin's history when it signs in again after signing out", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -2014,25 +2141,25 @@ describe("preview shell", () => {
 		// Signing out loads the login page, which reports as it parses and again
 		// once loaded; its own load can land before the sign-in page's.
 		report(admin, url, "/_emdash/admin/login", { doc: "login" });
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 		loaded(admin);
 		report(admin, url, "/_emdash/admin/login", { doc: "login", replace: true });
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 		loaded(admin);
 		report(admin, url, "/_emdash/admin", { doc: "home" });
 		expect(currentAdminPage()).toBe("/_emdash/admin");
 
 		await user.click(screen.getByRole("button", { name: "Back" }));
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/settings"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin/settings"));
 		// The user's own step may sign in by itself again, however recent the last time.
 		loaded(admin);
 		report(admin, url, "/_emdash/admin/login", { doc: "login-2" });
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 	});
 
 	it("follows the user's Back over a login page that was still reporting", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -2042,7 +2169,7 @@ describe("preview shell", () => {
 		report(admin, url, "/_emdash/admin/settings", { doc: "app" });
 
 		await user.click(screen.getByRole("button", { name: "Back" }));
-		const back = adminSignIn(url, "/_emdash/admin/media");
+		const back = adminSignIn("/_emdash/admin/media");
 		expect(admin.src).toBe(back);
 		// A sign-out's login page reports late, after the user's Back began, and
 		// finishes loading (and reports again) before the Back's page arrives.
@@ -2055,18 +2182,18 @@ describe("preview shell", () => {
 		report(admin, url, "/_emdash/admin/media", { doc: "media" });
 		expect(currentAdminPage()).toBe("/_emdash/admin/media");
 		await user.click(screen.getByRole("button", { name: "Forward" }));
-		expect(admin.src).toBe(adminSignIn(url, "/_emdash/admin/settings"));
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin/settings"));
 	});
 
 	it("returns to the Admin only from the login page's redirect", async () => {
 		vi.useFakeTimers({ toFake: ["performance"] });
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
 		loaded(admin);
-		const home = adminSignIn(url, "/_emdash/admin");
+		const home = adminSignIn("/_emdash/admin");
 		let doc = 0;
 		for (const redirect of [
 			"https://elsewhere.test/_emdash/admin",
@@ -2095,7 +2222,7 @@ describe("preview shell", () => {
 
 	it("keeps Admin in front while the editor restarts, and falls back to Site without the CMS", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
@@ -2111,7 +2238,7 @@ describe("preview shell", () => {
 
 	it("unloads every mounted frame while paused", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady buildComplete />);
 		await user.click(screen.getByRole("tab", { name: "Admin" }));
 		await user.click(screen.getByRole("tab", { name: "Site" }));
@@ -2125,12 +2252,12 @@ describe("preview shell", () => {
 		rerender(<Panel url={url} cmsReady buildComplete />);
 		expect(site.src).toBe(url);
 		// The editor restarted, so Admin signs in again on its way back.
-		expect(admin.src).toBe(`${url}_emdash/api/auth/dev-bypass?redirect=/_emdash/admin`);
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin"));
 	});
 
 	it("reloads the draft for the agent without touching a mounted Admin", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} cmsReady />);
 		const site = screen.getByTitle("Site preview") as HTMLIFrameElement;
 		report(site, url, "/");
@@ -2154,7 +2281,7 @@ describe("preview shell", () => {
 
 	it("badges new problem lines on Logs until Logs is viewed", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const lines = ["$ astro dev"];
 		const { rerender } = render(<Panel url={url} logLines={lines} />);
 		expect(screen.getByRole("tab", { name: "Logs" })).toBeTruthy();
@@ -2191,7 +2318,7 @@ describe("preview shell", () => {
 
 	it("does not badge problems that arrive while Logs is shown", async () => {
 		const user = userEvent.setup();
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} logLines={["ready"]} />);
 		await user.click(screen.getByRole("tab", { name: "Logs" }));
 		rerender(<Panel url={url} logLines={["ready", "Build failed"]} />);
@@ -2202,7 +2329,7 @@ describe("preview shell", () => {
 	});
 
 	it("does not badge the saved backlog that arrives all at once", () => {
-		const url = "https://4321-p-t.example.test/";
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
 		const { rerender } = render(<Panel url={url} logLines={[]} />);
 		const backlog = Array.from({ length: 40 }, (_, i) =>
 			i % 5 ? `[vite] hmr update ${i}` : `ERROR: old failure ${i}`,
@@ -2221,7 +2348,7 @@ describe("preview shell", () => {
 			return (
 				<PreviewPanel
 					tabs={tabs}
-					url="https://4321-p-t.example.test/"
+					url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
 					cmsReady
 					details={
 						open
@@ -2262,7 +2389,12 @@ describe("preview shell", () => {
 
 	it("closes Logs from the keyboard or the mouse and keeps focus on the tab row", async () => {
 		const user = userEvent.setup();
-		render(<Panel url="https://4321-p-t.example.test/" logLines={["ready"]} />);
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				logLines={["ready"]}
+			/>,
+		);
 		const close = screen.getByTitle("Close Logs");
 		expect(close.tabIndex).toBe(-1);
 		expect(close.getAttribute("aria-hidden")).toBe("true");
@@ -2283,7 +2415,12 @@ describe("preview shell", () => {
 
 	it("reopens a closed Logs tab from the + menu", async () => {
 		const user = userEvent.setup();
-		render(<Panel url="https://4321-p-t.example.test/" logLines={["ready"]} />);
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				logLines={["ready"]}
+			/>,
+		);
 		await user.click(screen.getByTitle("Close Logs"));
 		expect(screen.queryByRole("tab", { name: "Logs" })).toBeNull();
 		expect(screen.getByRole("tab", { name: "Site" }).getAttribute("aria-selected")).toBe("true");
