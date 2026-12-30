@@ -13,6 +13,12 @@ import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { Menu } from "@base-ui/react/menu";
 import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import {
+	ADMIN_PROBLEMS,
+	adminSignInPath,
+	readAdminProblem,
+	type AdminProblem,
+} from "../../shared/admin-sign-in.js";
+import {
 	picksCommand,
 	readPicksEvent,
 	type PagePick,
@@ -69,6 +75,8 @@ const VIEWPORTS = [
 /** Wait this long for a manual Reload's server-side re-render before reloading anyway. */
 const MANUAL_REFRESH_WAIT_MS = 8000;
 const LOADING_TIMEOUT_MS = 20000;
+/** Admin waits for the builder to sign the owner in, which it gives up on by itself, and then loads. */
+const ADMIN_LOADING_TIMEOUT_MS = 45_000;
 const BRIDGE_GRACE_MS = 600;
 /**
  * A STALE snapshot means a fresh render was still running when the page was
@@ -89,6 +97,12 @@ const ADMIN_LOGIN_PATH = "/_emdash/admin/login";
  * working, and another attempt would only loop.
  */
 const ADMIN_SIGN_IN_INTERVAL_MS = 15_000;
+
+/** The builder signed the owner in, yet EmDash still asked for a login. */
+const SIGN_IN_NOT_KEPT = {
+	title: "Couldn't sign in to Admin",
+	text: "Your browser didn't keep the sign-in. If it blocks cookies, allow them for this page, then try again.",
+};
 
 const MENU_POPUP =
 	"preview-popover min-w-40 rounded-2xl border border-border bg-surface-raised p-1 text-text-primary shadow-lg outline-none";
@@ -127,9 +141,17 @@ function onlyScrolls(from: string, to: string): boolean {
 	return before.href === after.href;
 }
 
-/** Signs the frame in to the editor, then lands on `path`. */
+/**
+ * Signs the owner in to the editor, then lands on `path`. The builder does it, since it knows
+ * whose site this is. A quick tunnel has no proxy to hand the session over, so there EmDash does.
+ */
 export function adminLoginHref(url: string, path: string): string {
-	return `${url}_emdash/api/auth/dev-bypass?redirect=${encodeURIComponent(path).replaceAll("%2F", "/")}`;
+	if (isQuickTunnel(url)) {
+		return `${url}_emdash/api/auth/dev-bypass?redirect=${encodeURIComponent(path).replaceAll("%2F", "/")}`;
+	}
+	// Named by the preview: while the app switches projects, the address bar is ahead of it.
+	const projectId = /^\d+-([0-9a-f-]{36})-/.exec(new URL(url).hostname)?.[1] ?? "";
+	return new URL(adminSignInPath(projectId, path), window.location.origin).href;
 }
 
 /**
@@ -232,6 +254,8 @@ export function PreviewBrowser({
 	const [frameStatus, setFrameStatus] = useState<"loading" | "ready" | "error" | "signin">(
 		"loading",
 	);
+	/** What the builder said when it could not sign the owner in; unset when EmDash dropped the sign-in. */
+	const [signInProblem, setSignInProblem] = useState<AdminProblem>();
 	const bridgeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	/** A page loaded without reporting through the bridge, and the wait for it is still running. */
 	const bridgePending = useRef(false);
@@ -245,8 +269,6 @@ export function PreviewBrowser({
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	/** True once the current document's injected bridge has reported in. */
 	const bridgeReady = useRef(false);
-	/** The frame shows the sign-in page, which moves on to the requested page by itself. */
-	const signingIn = useRef(false);
 	const targetRef = useRef(target);
 	targetRef.current = target;
 	const urlRef = useRef(url);
@@ -306,10 +328,7 @@ export function PreviewBrowser({
 		const builderReturn = `${window.location.pathname}${window.location.search}`;
 		const redirect = new URL(path, url);
 		redirect.searchParams.set(PREVIEW_EDITOR_RETURN_PARAM, builderReturn);
-		const login = new URL("/_emdash/api/auth/dev-bypass", url);
-		login.searchParams.set(PREVIEW_EDITOR_RETURN_PARAM, builderReturn);
-		login.searchParams.set("redirect", `${redirect.pathname}${redirect.search}${redirect.hash}`);
-		return login.href;
+		return adminLoginHref(url, `${redirect.pathname}${redirect.search}${redirect.hash}`);
 	}, [kind, path, url]);
 
 	/**
@@ -347,7 +366,7 @@ export function PreviewBrowser({
 			return;
 		}
 		bridgeReady.current = false;
-		signingIn.current = false;
+		setSignInProblem(undefined);
 		clearBridgeTimer();
 		setFrameStatus("loading");
 		expectingLoad.current = true;
@@ -477,22 +496,25 @@ export function PreviewBrowser({
 
 	useEffect(() => {
 		if (!loading) return;
-		const timer = setTimeout(() => {
-			setLoading(false);
-			if (
-				!bridgeReady.current &&
-				// Not Admin: a download link or a cancelled "Leave site?" prompt starts a
-				// navigation that never replaces its page, and the page still works.
-				kind === "site" &&
-				targetRef.current === "draft" &&
-				(buildComplete || reopenState) &&
-				// Only the app's own load gets another try: a page the user's cancelled
-				// navigation kept still works, and reloading it would lose what they did.
-				!(expectingLoad.current && retriedAfterWake())
-			) {
-				setFrameStatus("error");
-			}
-		}, LOADING_TIMEOUT_MS);
+		const timer = setTimeout(
+			() => {
+				setLoading(false);
+				if (
+					!bridgeReady.current &&
+					// In Admin, only the app's own load: a download link or a cancelled "Leave site?"
+					// prompt starts a navigation that never replaces its page, and the page still works.
+					(kind === "admin"
+						? expectingLoad.current
+						: targetRef.current === "draft" && (buildComplete || reopenState)) &&
+					// Only the app's own load gets another try: a page the user's cancelled
+					// navigation kept still works, and reloading it would lose what they did.
+					!(expectingLoad.current && retriedAfterWake())
+				) {
+					setFrameStatus("error");
+				}
+			},
+			kind === "admin" ? ADMIN_LOADING_TIMEOUT_MS : LOADING_TIMEOUT_MS,
+		);
 		return () => clearTimeout(timer);
 	}, [loading, kind, buildComplete, reopenState, retriedAfterWake]);
 	useEffect(() => () => clearTimeout(bridgeTimer.current), []);
@@ -560,6 +582,19 @@ export function PreviewBrowser({
 		const onMessage = (event: MessageEvent) => {
 			const iframe = iframeRef.current;
 			if (!iframe || event.source !== iframe.contentWindow || replacingFrame.current) return;
+			// Only the builder's own page, shown instead of Admin, speaks from the builder's address.
+			const problem =
+				event.origin === window.location.origin ? readAdminProblem(event.data) : undefined;
+			if (problem) {
+				bridgeReady.current = true;
+				expectingLoad.current = false;
+				clearBridgeTimer();
+				setLoading(false);
+				if (problem !== "not-owner" && retriedAfterWake()) return;
+				setSignInProblem(problem);
+				setFrameStatus("signin");
+				return;
+			}
 			if (event.origin !== frameOriginRef.current) return;
 			const picksEvent = readPicksEvent(event.data);
 			if (picksEvent) return onPicksEvent.current?.(picksEvent);
@@ -567,16 +602,11 @@ export function PreviewBrowser({
 			if (!message) return;
 			if (message.type === "navigating") {
 				bridgeReady.current = false;
-				signingIn.current = false;
 				// The page the app is replacing says so late; the app's own load already set this.
 				if (!expectingLoad.current) sentWhileDown.current = editorWakingRef.current;
 				clearBridgeTimer();
 				setFrameStatus("loading");
 				setLoading(true);
-				return;
-			}
-			if (message.path.startsWith("/_emdash/api/auth/dev-bypass")) {
-				signingIn.current = true;
 				return;
 			}
 			const signInTarget = kind === "admin" ? adminSignInTarget(message.path) : undefined;
@@ -607,7 +637,6 @@ export function PreviewBrowser({
 				return;
 			}
 			bridgeReady.current = true;
-			signingIn.current = false;
 			clearBridgeTimer();
 			setLoading(false);
 			if (signInTarget) {
@@ -626,7 +655,7 @@ export function PreviewBrowser({
 		};
 		window.addEventListener("message", onMessage);
 		return () => window.removeEventListener("message", onMessage);
-	}, [kind, setHistory, loadFrame]);
+	}, [kind, setHistory, loadFrame, retriedAfterWake]);
 
 	// Remember the draft route across app reloads and tell the agent which
 	// page to keep fresh when it edits the site.
@@ -715,14 +744,10 @@ export function PreviewBrowser({
 		if (watched() && !bridgeReady.current) {
 			clearBridgeTimer();
 			bridgePending.current = true;
-			bridgeTimer.current = setTimeout(
-				() => {
-					bridgePending.current = false;
-					if (!bridgeReady.current && watched() && !retriedAfterWake()) setFrameStatus("error");
-				},
-				// The sign-in page moves on by itself; give the page it opens time to arrive.
-				signingIn.current ? LOADING_TIMEOUT_MS : BRIDGE_GRACE_MS,
-			);
+			bridgeTimer.current = setTimeout(() => {
+				bridgePending.current = false;
+				if (!bridgeReady.current && watched() && !retriedAfterWake()) setFrameStatus("error");
+			}, BRIDGE_GRACE_MS);
 		}
 		if (!expectingLoad.current && kind === "site" && targetRef.current === "live") {
 			setLivePathUnknown(true);
@@ -778,8 +803,8 @@ export function PreviewBrowser({
 			return;
 		}
 		// Failed, or loaded without the bridge and still in its grace period; not still loading,
-		// not a working page a cancelled navigation left, and not a sign-in page on its way.
-		const inGrace = bridgePending.current && !signingIn.current;
+		// and not a working page a cancelled navigation left.
+		const inGrace = bridgePending.current;
 		if (
 			(kind === "admin" || targetRef.current === "draft") &&
 			(frameStatus === "error" || frameStatus === "signin" || inGrace)
@@ -871,6 +896,7 @@ export function PreviewBrowser({
 								: livePathHidden
 									? "Live site"
 									: displayPreviewPath(path);
+	const signInCopy = signInProblem ? ADMIN_PROBLEMS[signInProblem] : SIGN_IN_NOT_KEPT;
 	const ahead = slotWait?.ahead;
 	const slotsBusy = Boolean(slotWait?.gaveUp);
 	const queueText =
@@ -1139,7 +1165,7 @@ export function PreviewBrowser({
 													: fallback === "failed"
 														? "Couldn't restore this saved site"
 														: fallback === "signin"
-															? "Couldn't sign in to Admin"
+															? signInCopy.title
 															: fallback === "error"
 																? kind === "admin"
 																	? "Admin couldn't load"
@@ -1164,10 +1190,10 @@ export function PreviewBrowser({
 													: fallback === "failed"
 														? "The editor couldn't be restored. Try again or check Logs for details."
 														: fallback === "signin"
-															? "The editor didn't keep the sign-in. Try again or check Logs for details."
+															? signInCopy.text
 															: fallback === "error"
 																? kind === "admin"
-																	? "The editor isn't responding. Try again or check Logs for details."
+																	? "Something stopped it from opening. Try again, or check Logs for details."
 																	: "The site isn't responding yet. Try reloading this page."
 																: fallback === "unknown"
 																	? "The connection dropped while your site was waking. It may still be restoring."
@@ -1189,14 +1215,18 @@ export function PreviewBrowser({
 										<button
 											type="button"
 											onClick={
-												fallback === "error" || fallback === "signin"
-													? reloadFrame
-													: onRetryRecovery
+												fallback === "signin" && signInProblem === "not-owner"
+													? () => window.location.reload()
+													: fallback === "error" || fallback === "signin"
+														? reloadFrame
+														: onRetryRecovery
 											}
 											className="primary-button mt-5 min-h-9 px-4 text-sm"
 										>
 											{fallback === "signin"
-												? "Sign in again"
+												? signInProblem === "not-owner"
+													? "Reload page"
+													: "Try again"
 												: fallback === "error"
 													? kind === "admin"
 														? "Try again"
