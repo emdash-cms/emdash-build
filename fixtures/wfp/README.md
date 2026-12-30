@@ -1,4 +1,27 @@
-# Workers for Platforms Site-service rehearsal
+# Workers for Platforms rehearsals
+
+## Run the static publishing test locally
+
+Run `pnpm test:wfp` from the repository root after installing the locked
+dependencies. This suite uses local workerd and needs no Cloudflare account.
+It makes no deployments.
+
+The [publication test](../../test/wfp-publication-rehearsal.worker.test.ts)
+captures pages, stylesheets, and media from two fixture sites. It supplies
+those snapshots in place of the Sandbox build. Each owner publishes through
+the Builder HTTP endpoint. The provider stores the artifacts in local R2 and
+sends the real multipart requests to a [local API substitute](../../test/fixtures/local-wfp-upload.ts).
+An in-memory dispatcher runs the uploaded modules in workerd with a local
+`ASSETS` binding.
+
+The test reads both public hosts, fails a candidate health check, publishes
+a revision, then restores the original release. It checks the content at
+each step. Cloudflare's upload service, dispatch namespace, DNS, and resource
+limits still need verification in an isolated provider environment.
+
+## Deploy the separate Site service fixture
+
+The following commands create remote resources and deploy Workers.
 
 This fixture proves that a real WfP User Worker receives one request-scoped,
 read-only Site capability. It deliberately uses fixed fixture content and no CMS

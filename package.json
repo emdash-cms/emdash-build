@@ -27,6 +27,7 @@
 		"wfp:fixture:rollback:1": "pnpm wfp:fixture:promote:1",
 		"test": "vitest run --config vitest.config.ts",
 		"test:worker": "vitest run --config vitest.worker.config.ts",
+		"test:wfp": "vitest run --config vitest.config.ts test/wfp- test/cloudflare-wfp- site-routing publication-config static-site-snapshot && vitest run --config vitest.worker.config.ts test/wfp- test/cloudflare-wfp- snapshot-publish provider-control-plane static-site-snapshot",
 		"test:watch": "vitest --config vitest.config.ts",
 		"check": "tsc --noEmit && tsc --noEmit -p test/tsconfig.worker.json",
 		"check:worker": "tsc --noEmit -p test/tsconfig.worker.json",
