@@ -53,7 +53,7 @@ Content editors should be able to change ordinary site content without editing s
 | Repeated independently managed things                 | Collection                 |
 | Grouping/filtering/archive dimensions                 | Taxonomy                   |
 | Long-form prose with flexible structure               | Portable Text field        |
-| Relationship between entries                          | Reference field            |
+| Relationship between entries                          | String field with its slug |
 | Structured reorderable page section                   | First-class `blocks` field |
 | Layout, colour, typography, spacing, responsive rules | Astro/Tailwind code        |
 

@@ -221,6 +221,11 @@ export function buildMcpTools(
 	return mcpToolEntries;
 }
 
+/** Whether an update to a live entry can wait in a draft. A new slug does since EmDash 1.8. */
+function stagesDraft(args: Record<string, unknown>): boolean {
+	return Boolean(args.data || args.slug);
+}
+
 async function checkUpdateDraft(
 	cms: CmsClient,
 	args: Record<string, unknown>,
@@ -232,7 +237,7 @@ async function checkUpdateDraft(
 	  }
 	| undefined
 > {
-	if (args.status !== undefined || !args.data) return;
+	if (args.status !== undefined || !stagesDraft(args)) return;
 	const get = cms.find("content_get");
 	if (!get || typeof args.collection !== "string" || typeof args.id !== "string") {
 		return {
@@ -365,7 +370,7 @@ async function publishStagedUpdate(
 	result: unknown,
 	abortSignal?: AbortSignal,
 ): Promise<unknown> {
-	if (args.status !== undefined || typeof args.collection !== "string" || !args.data) {
+	if (args.status !== undefined || typeof args.collection !== "string" || !stagesDraft(args)) {
 		return result;
 	}
 	const staged = stagedLiveUpdate(mcpResultJson(result));

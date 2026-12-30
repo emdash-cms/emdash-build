@@ -746,7 +746,7 @@ describe("apply_schema_plan", () => {
 		expect(checkpoint).toHaveBeenCalledTimes(2);
 	});
 
-	it("takes a collection url field as the string field it has to be", async () => {
+	it("takes collection url and reference fields as the string fields they have to be", async () => {
 		const harness = installBlockCms([]);
 		const tool = harness.schemaPlan(new BuildConvergence()).apply_schema_plan as unknown as {
 			inputSchema: {
@@ -758,18 +758,25 @@ describe("apply_schema_plan", () => {
 		};
 
 		// Block fields have a url type; collection fields do not, and the model mixes them up.
+		// EmDash 1.7+ refuses a reference without a relation, and MCP cannot fill one with it.
 		const parsed = tool.inputSchema.safeParse({
 			collections: [
 				{
 					slug: "events",
 					label: "Events",
-					fields: [{ slug: "booking_url", label: "Booking link", type: "url" }],
+					fields: [
+						{ slug: "booking_url", label: "Booking link", type: "url" },
+						{ slug: "host", label: "Host", type: "reference" },
+					],
 				},
 			],
 		});
 
 		expect(parsed.success).toBe(true);
-		expect(parsed.data?.collections[0]?.fields[0]?.type).toBe("string");
+		expect(parsed.data?.collections[0]?.fields.map((field) => field.type)).toEqual([
+			"string",
+			"string",
+		]);
 	});
 
 	it("takes a block url field as a string field, since its links are internal paths", async () => {
@@ -1667,6 +1674,25 @@ describe("content_update follow-ups", () => {
 		expect(JSON.stringify(result)).toContain("rev_after_publish");
 		expect(result).toMatchObject({ note: expect.stringContaining("published automatically") });
 		expect(tool.description).toContain("published automatically");
+	});
+
+	it("publishes a new slug that EmDash 1.8 staged as a draft on a live entry", async () => {
+		const calls: McpCall[] = [];
+		const { tool } = contentUpdateTool(
+			calls,
+			contentItem("published", "rev_draft", "rev_after_update"),
+		);
+		const { data: _data, ...entry } = priceEdit;
+
+		const result = await tool.execute({ ...entry, slug: "rye" }, toolOptions);
+
+		expect(calls.map((call) => call.name)).toEqual([
+			"content_get",
+			"content_update",
+			"content_publish",
+			"refresh",
+		]);
+		expect(result).toMatchObject({ note: expect.stringContaining("published automatically") });
 	});
 
 	it("leaves unpublished entries, explicit statuses and metadata-only updates alone", async () => {

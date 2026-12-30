@@ -130,7 +130,8 @@ const ordinaryFieldSchema = z.object({
 	slug: collectionFieldSlug,
 	label: z.string().min(1),
 	// Block fields have a url type and collection fields do not, so the model
-	// mixes them up: a collection's link field is a string.
+	// mixes them up: a collection's link field is a string. So is a reference:
+	// EmDash 1.7+ ties each one to a relation, which no MCP tool can fill.
 	type: z
 		.enum([
 			"string",
@@ -149,7 +150,7 @@ const ordinaryFieldSchema = z.object({
 			"slug",
 			"url",
 		])
-		.transform((type) => (type === "url" ? "string" : type)),
+		.transform((type) => (type === "url" || type === "reference" ? "string" : type)),
 	required: z.boolean().optional(),
 	unique: z.boolean().optional(),
 	defaultValue: z.unknown().optional(),
@@ -220,7 +221,7 @@ const collectionPlanSchema = z.object({
 		.array(z.union([ordinaryFieldSchema, blocksFieldSchema]))
 		.min(1)
 		.describe(
-			"Collection fields. Do not use repeater here: the current schema MCP cannot create collection repeaters. For ordered structured values such as a gallery, declare a subject-specific block type and use a blocks field. Repeater is valid only inside blockTypes[].fields.",
+			"Collection fields. Do not use repeater here: the current schema MCP cannot create collection repeaters. For ordered structured values such as a gallery, declare a subject-specific block type and use a blocks field. Repeater is valid only inside blockTypes[].fields. A reference field is created as a string field: store the other entry's slug in it.",
 		),
 });
 

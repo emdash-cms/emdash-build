@@ -47,7 +47,7 @@ Use these modelling rules:
 - **Taxonomies**: editor-managed classification used for grouping, filtering, or archives. Do not use one merely to avoid a simple field.
 - **Blocks fields**: ordered structured sections an editor should be able to add, duplicate, remove, or reorder on a narrative page.
 - **Portable Text**: long-form or editorial prose whose structure varies naturally, including prose within a structured block.
-- **References**: real relationships between entries. Do not duplicate related content in multiple collections.
+- **Relationships between entries**: a string field holding the other entry's slug, labelled for editors (for example "Author (slug from People)"). Look the entry up with `getEmDashEntry()` and handle a slug that matches nothing. The CMS tools cannot fill reference fields. Do not duplicate related content in multiple collections.
 - **JSON**: a last resort for irregular data with no useful first-class representation. Avoid opaque JSON for ordinary editable fields.
 - **Astro components**: presentation, layout, responsive behaviour, accessibility, and interactions. Fixed page chrome is source, not a block.
 
