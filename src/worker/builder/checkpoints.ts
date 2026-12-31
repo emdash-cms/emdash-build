@@ -2,8 +2,11 @@ import { artifactsGitEnv, redactArtifactsToken } from "../artifacts-auth.js";
 import type { SandboxExecResult, SandboxOps } from "../sandbox-ops.js";
 import {
 	canSkipFinalSnapshot,
+	SNAPSHOT_BEHIND,
 	SNAPSHOT_GIT_DIR,
 	SNAPSHOT_PATH,
+	SNAPSHOT_UNREACHABLE,
+	snapshotCatchUpCommand,
 	snapshotCommitCommand,
 	snapshotPushCommand,
 	snapshotStagingCommand,
@@ -12,6 +15,8 @@ import { SITE_PATH } from "../tools.js";
 
 const COOLDOWN_MS = 60_000;
 const PUSH_TIMEOUT_SECONDS = 45;
+/** As long as a restore's clone gets: it can download the whole site. */
+const CATCH_UP_TIMEOUT_SECONDS = 100;
 
 export interface BackupOptions {
 	quiet?: boolean;
@@ -72,6 +77,8 @@ export class SessionCheckpoints {
 	private committed?: Snapshot;
 	private confirmed?: Snapshot;
 	private retryAfter = 0;
+	/** The container's copy of the history could not be brought up to date. */
+	private rebuild = false;
 	private writeAccess?: RepoAccess & { expiresAt: number };
 
 	constructor(private readonly ports: CheckpointPorts) {}
@@ -95,6 +102,7 @@ export class SessionCheckpoints {
 	siteRestored(): void {
 		this.committed = undefined;
 		this.confirmed = undefined;
+		this.rebuild = false;
 	}
 
 	private async stageAndUpload({
@@ -157,19 +165,26 @@ export class SessionCheckpoints {
 			email: "agent@emdash.build",
 		});
 		const commitOptions = { cwd: SNAPSHOT_PATH, timeout: 60_000, background: true };
+		if (this.rebuild) await this.removeRepository(sandbox);
 		let committed = await sandbox.exec(commit, commitOptions);
 		if (!committed.success) {
 			this.ports.log("Session snapshot commit failed; rebuilding its repository...");
-			// An active upload still needs this repository.
-			await this.uploads;
-			await sandbox
-				.exec(`rm -rf '${SNAPSHOT_GIT_DIR}'`, { timeout: 30_000, background: true })
-				.catch(() => undefined);
+			await this.removeRepository(sandbox);
 			committed = await sandbox.exec(commit, commitOptions);
 		}
 		if (!committed.success) {
 			throw new Error(committed.stderr || committed.stdout || "session snapshot commit failed");
 		}
+	}
+
+	/** The next commit makes a new one, and its upload fetches the history to go on from. */
+	private async removeRepository(sandbox: Pick<SandboxOps, "exec">): Promise<void> {
+		// An active upload still needs this repository.
+		await this.uploads;
+		await sandbox
+			.exec(`rm -rf '${SNAPSHOT_GIT_DIR}'`, { timeout: 30_000, background: true })
+			.catch(() => undefined);
+		this.rebuild = false;
 	}
 
 	private async pushLatest(quiet: boolean): Promise<string | undefined> {
@@ -195,6 +210,21 @@ export class SessionCheckpoints {
 				await new Promise((resolve) => setTimeout(resolve, 1000));
 				result = await this.ports.sandbox().exec(push, options);
 			}
+			if (result.exitCode === SNAPSHOT_BEHIND) {
+				this.ports.log("The session's repository is ahead of this container; catching up...");
+				const catchUp = snapshotCatchUpCommand({
+					gitDir: SNAPSHOT_GIT_DIR,
+					remote,
+					timeoutSeconds: CATCH_UP_TIMEOUT_SECONDS,
+				});
+				result = await this.ports.sandbox().exec(catchUp, { ...options, timeout: 120_000 });
+				this.rebuild = !result.success && result.exitCode !== SNAPSHOT_UNREACHABLE;
+				if (result.success) {
+					result = await this.ports.sandbox().exec(push, options);
+					// Any other failure is the repository's or the network's, not this copy's.
+					this.rebuild = result.exitCode === SNAPSHOT_BEHIND;
+				}
+			}
 			if (!result.success) {
 				this.writeAccess = undefined;
 				throw new Error(
@@ -207,6 +237,7 @@ export class SessionCheckpoints {
 			return this.reportFailure(err);
 		}
 		this.confirmed = target;
+		this.rebuild = false;
 		this.ports.uploaded();
 		// An older upload must not clear a newer checkpoint's error or pending stage.
 		if (target.sequence !== this.sequence) return;
