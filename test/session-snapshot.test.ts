@@ -194,7 +194,7 @@ describe("incremental session snapshots", { timeout: 30_000 }, () => {
 		}
 		write(join(site, "package.json"), "{}");
 		write(join(site, ".wrangler/state/v3/r2/media/photo"), "photo bytes");
-		sh(`git init -q --bare '${remote}'`);
+		sh(`git init -q --bare -b main '${remote}'`);
 		write(
 			join(root, "bin/timeout"),
 			'#!/bin/bash\nwhile [[ "$1" == --* ]]; do shift; done\nshift\nexec "$@"\n',
@@ -291,7 +291,7 @@ describe("incremental session snapshots", { timeout: 30_000 }, () => {
 			},
 		);
 		expect(failed.status).not.toBe(0);
-		sh(`git init -q --bare '${remote}'`);
+		sh(`git init -q --bare -b main '${remote}'`);
 
 		const next = checkpoint("after the failure");
 
