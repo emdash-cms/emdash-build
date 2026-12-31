@@ -2114,8 +2114,19 @@ describe("preview shell", () => {
 			ask(path);
 			expect(adminSelected()).toBe("true");
 			expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(path));
+			expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Admin" }));
 			setSrc.mockRestore();
 		}
+
+		// The hidden site page can still hold the keyboard, but nobody can press anything on it.
+		frame.focus();
+		const setSrc = vi.spyOn(admin, "src", "set");
+		ask("/_emdash/admin/content/menu/3");
+		act(() => screen.getByRole("tab", { name: /^Logs/ }).click());
+		frame.focus();
+		ask("/_emdash/admin/content/menu/3");
+		expect(setSrc).not.toHaveBeenCalled();
+		expect(adminSelected()).toBe("false");
 	});
 
 	it("opens no Admin page for the published site", async () => {

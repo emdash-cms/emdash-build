@@ -138,9 +138,11 @@ export function PreviewPanel({
 	if (shown === "admin" && !adminMounted) setAdminMounted(true);
 	const [adminRequest, setAdminRequest] = useState<{ path: string }>();
 	const openAdmin = (path: string) => {
-		if (!adminAvailable) return;
+		if (!adminAvailable || shown !== "site") return;
 		setAdminRequest({ path });
 		tabs.select("admin");
+		// The site's frame is about to be hidden and would keep the keyboard.
+		document.getElementById(tabId("admin"))?.focus();
 	};
 
 	// A running count of problem lines since Logs was last shown; each new line is parsed once.

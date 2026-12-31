@@ -620,7 +620,8 @@ export function PreviewBrowser({
 			const message = parsePreviewBridgeMessage(event.data);
 			if (!message) return;
 			if (message.type === "open-admin") {
-				// Pressing something gives the page the keyboard; its own code cannot switch tabs by itself.
+				// Pressing something gives the page the keyboard. A page can also take it by itself in
+				// some browsers, which gains it no more than a switch to the owner's own Admin.
 				if (targetRef.current === "draft" && document.activeElement === iframe) {
 					onOpenAdminRef.current?.(message.path);
 				}
