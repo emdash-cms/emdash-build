@@ -220,6 +220,8 @@ export function PreviewBrowser({
 	slotWait,
 	paused = false,
 	selection,
+	onOpenAdmin,
+	adminRequest,
 }: {
 	kind: "site" | "admin";
 	url?: string;
@@ -237,6 +239,10 @@ export function PreviewBrowser({
 	paused?: boolean;
 	/** Left out while nothing on the page can be picked. */
 	selection?: PageSelection;
+	/** The owner pressed something on the page that opens this Admin page. */
+	onOpenAdmin?: (path: string) => void;
+	/** The Admin page last asked for from the site; a new object asks again. */
+	adminRequest?: { path: string };
 }) {
 	const [target, setTarget] = useState<"draft" | "live">("draft");
 	const [viewport, setViewport] = useState<Viewport>("desktop");
@@ -246,6 +252,8 @@ export function PreviewBrowser({
 	const [snapshot, setSnapshot] = useState<PreviewSnapshot>("live");
 	/** Bumped on every bridge report so a repeated STALE schedules another retry. */
 	const [reportCount, setReportCount] = useState(0);
+	const onOpenAdminRef = useRef(onOpenAdmin);
+	onOpenAdminRef.current = onOpenAdmin;
 	const onPicksEvent = useRef<((event: PicksEvent) => void) | undefined>(undefined);
 	const staleRetries = useRef({ path: "", count: 0 });
 	const [routes, setRoutes] = useState<Map<string, PreviewLink>>(() => new Map());
@@ -611,6 +619,13 @@ export function PreviewBrowser({
 			if (picksEvent) return onPicksEvent.current?.(picksEvent);
 			const message = parsePreviewBridgeMessage(event.data);
 			if (!message) return;
+			if (message.type === "open-admin") {
+				// Pressing something gives the page the keyboard; its own code cannot switch tabs by itself.
+				if (targetRef.current === "draft" && document.activeElement === iframe) {
+					onOpenAdminRef.current?.(message.path);
+				}
+				return;
+			}
 			if (message.type === "navigating") {
 				bridgeReady.current = false;
 				// The page the app is replacing says so late; the app's own load already set this.
@@ -698,6 +713,10 @@ export function PreviewBrowser({
 		},
 		[kind, frameBase, setHistory, loadFrame],
 	);
+
+	useEffect(() => {
+		if (adminRequest) navigate(adminRequest.path);
+	}, [adminRequest]);
 
 	const step = useCallback(
 		(delta: -1 | 1) => {

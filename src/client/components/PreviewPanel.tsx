@@ -136,6 +136,12 @@ export function PreviewPanel({
 			: tabs.active;
 	const [adminMounted, setAdminMounted] = useState(false);
 	if (shown === "admin" && !adminMounted) setAdminMounted(true);
+	const [adminRequest, setAdminRequest] = useState<{ path: string }>();
+	const openAdmin = (path: string) => {
+		if (!adminAvailable) return;
+		setAdminRequest({ path });
+		tabs.select("admin");
+	};
 
 	// A running count of problem lines since Logs was last shown; each new line is parsed once.
 	const [unseen, setUnseen] = useState({ upTo: lines.length, problems: 0 });
@@ -378,6 +384,7 @@ export function PreviewPanel({
 					onPreviewPathChange={onPreviewPathChange}
 					onRefreshRoute={onRefreshRoute}
 					onCheckRouteSnapshot={onCheckRouteSnapshot}
+					onOpenAdmin={openAdmin}
 					// Without the chat beside it there is no message box to pick for.
 					selection={compact || expanded || shown !== "site" ? undefined : selection}
 				/>
@@ -390,7 +397,7 @@ export function PreviewPanel({
 					hidden={shown !== "admin"}
 					className="flex min-h-0 flex-1 flex-col"
 				>
-					<PreviewBrowser kind="admin" {...browserProps} />
+					<PreviewBrowser kind="admin" {...browserProps} adminRequest={adminRequest} />
 				</div>
 			) : null}
 			{shown === "logs" ? (

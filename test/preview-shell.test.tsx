@@ -2086,6 +2086,57 @@ describe("preview shell", () => {
 		expect(screen.queryByRole("alert")).toBeNull();
 	});
 
+	it("opens an Admin page the owner presses on the site in the Admin tab", () => {
+		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";
+		render(<Panel url={url} cmsReady buildComplete />);
+		const frame = screen.getByTitle("Site preview") as HTMLIFrameElement;
+		loaded(frame);
+		report(frame, url, "/");
+		const ask = (path: string) => report(frame, url, path, { type: "open-admin" });
+		const adminSelected = () =>
+			screen.getByRole("tab", { name: "Admin" }).getAttribute("aria-selected");
+
+		// The site's own code asks, with nobody pressing anything.
+		ask("/_emdash/admin/content/menu/1");
+		expect(adminSelected()).toBe("false");
+
+		frame.focus();
+		ask("/_emdash/admin/content/menu/1?field=price");
+		expect(adminSelected()).toBe("true");
+		const admin = screen.getByTitle("Admin") as HTMLIFrameElement;
+		expect(admin.src).toBe(adminSignIn("/_emdash/admin/content/menu/1?field=price"));
+
+		// Again, now that the Admin tab exists; and once more for the same page.
+		for (const path of ["/_emdash/admin/content/menu/2", "/_emdash/admin/content/menu/2"]) {
+			act(() => screen.getByRole("tab", { name: "Site" }).click());
+			frame.focus();
+			const setSrc = vi.spyOn(admin, "src", "set");
+			ask(path);
+			expect(adminSelected()).toBe("true");
+			expect(setSrc).toHaveBeenCalledExactlyOnceWith(adminSignIn(path));
+			setSrc.mockRestore();
+		}
+	});
+
+	it("opens no Admin page for the published site", async () => {
+		const user = userEvent.setup();
+		const liveUrl = "https://published.example.test/";
+		render(
+			<Panel
+				url="https://4321-11111111-1111-4111-8111-111111111111-t.example.test/"
+				liveUrl={liveUrl}
+				cmsReady
+				buildComplete
+			/>,
+		);
+		await chooseTarget(user, "Live");
+		const frame = screen.getByTitle(/Site preview|Live site/) as HTMLIFrameElement;
+		loaded(frame);
+		frame.focus();
+		report(frame, liveUrl, "/_emdash/admin", { type: "open-admin" });
+		expect(screen.getByRole("tab", { name: "Admin" }).getAttribute("aria-selected")).toBe("false");
+	});
+
 	it("takes no word from the site about signing in", async () => {
 		const user = userEvent.setup();
 		const url = "https://4321-11111111-1111-4111-8111-111111111111-t.example.test/";

@@ -11,16 +11,34 @@ import {
  * so the page reports its path, title and same-origin links to the parent,
  * and accepts a reload command from it. It is added after the Sandbox cache,
  * so it never enters snapshots, the Artifacts repo, or deployed sites.
+ *
+ * Edit this page passes through here as a whole page: signing in only makes
+ * EmDash's bar appear, so the script also turns edit mode on. EmDash hides the
+ * bar for good once it is closed, and nothing can be edited without it. Closing
+ * it ends edit mode too, so in edit mode that choice is out of date. Admin does
+ * not open in a tab of its own here, so what EmDash's bar and the site's own
+ * links open there goes to the builder's Admin tab.
  */
 const BRIDGE_SCRIPT = `(function () {
 	var config = __CONFIG__;
 	var w = window;
+	function setEditMode(on) {
+		document.cookie = "emdash-edit-mode=" +
+			(on ? "true;path=/" : ";path=/;expires=Thu, 01 Jan 1970 00:00:00 GMT") +
+			(config.localEditorCookies ? ";samesite=none;secure" : ";samesite=lax");
+	}
 	if (w.parent === w) {
-		if (config.editorReturnUrl) location.replace(config.editorReturnUrl);
+		if (config.editorReturnUrl) {
+			setEditMode(true);
+			location.replace(config.editorReturnUrl);
+		}
 		return;
 	}
 	if (w.__emdashPreviewBridge) return;
 	w.__emdashPreviewBridge = true;
+	if (/(^|; )emdash-edit-mode=true/.test(document.cookie)) {
+		try { localStorage.removeItem("emdash-toolbar-dismissed"); } catch (e) {}
+	}
 	var skip = /^\\/(_emdash|_astro|_image|@|node_modules|src)(\\/|$)/;
 	var doc = Math.random().toString(36).slice(2, 10);
 	function links() {
@@ -53,6 +71,29 @@ const BRIDGE_SCRIPT = `(function () {
 		try { w.parent.postMessage(message, config.parentOrigin); } catch (e) {}
 	}
 	function report(replace) { post("state", document.readyState !== "loading", replace === true); }
+	function openAdmin(href) {
+		var url;
+		try { url = new URL(href, location.href); } catch (e) { return false; }
+		if (url.origin !== location.origin || !/^\\/_emdash\\/admin(\\/|$)/.test(url.pathname)) return false;
+		w.parent.postMessage({
+			source: "emdash-preview",
+			type: "open-admin",
+			path: url.pathname + url.search + url.hash
+		}, config.parentOrigin);
+		return true;
+	}
+	if (!skip.test(location.pathname)) {
+		var open = w.open;
+		w.open = function (href) { return openAdmin(href) ? null : open.apply(w, arguments); };
+		// A middle click is an auxclick; so is a right click, which only opens a menu.
+		["click", "auxclick"].forEach(function (name) {
+			document.addEventListener(name, function (event) {
+				if (event.defaultPrevented || event.button > 1 || !event.target.closest) return;
+				var link = event.target.closest("a[href]");
+				if (link && openAdmin(link.href)) event.preventDefault();
+			});
+		});
+	}
 	["pushState", "replaceState"].forEach(function (name) {
 		var original = history[name];
 		history[name] = function () {
@@ -76,11 +117,11 @@ const BRIDGE_SCRIPT = `(function () {
 	});
 	if (config.localEditorCookies) {
 		document.addEventListener("change", function (event) {
-			if (!event.target || event.target.id !== "emdash-edit-toggle") return;
-			document.cookie = event.target.checked
-				? "emdash-edit-mode=true;path=/;samesite=none;secure"
-				: "emdash-edit-mode=;path=/;expires=Thu, 01 Jan 1970 00:00:00 GMT;samesite=none;secure";
+			if (event.target && event.target.id === "emdash-edit-toggle") setEditMode(event.target.checked);
 		});
+		document.addEventListener("click", function (event) {
+			if (event.target.closest && event.target.closest("#emdash-tb-dismiss")) setEditMode(false);
+		}, true);
 	}
 	report();
 })();`;
