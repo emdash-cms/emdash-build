@@ -198,20 +198,172 @@ describe("preview bridge injection helpers", () => {
 		expect(script).toContain("\\u003c/script>");
 	});
 
-	it("returns a top-level authenticated preview to the validated builder project", () => {
-		const replace = vi.fn();
-		const windowObject: { parent?: unknown; __emdashPreviewBridge?: boolean } = {};
-		windowObject.parent = windowObject;
+	/** Runs the bridge as the site's page does, whole-tab or in the builder's frame. */
+	function runBridge(
+		config: Partial<Parameters<typeof previewBridgeScript>[0]>,
+		page: { framed: boolean; cookie?: string; dismissed?: boolean; path?: string },
+	) {
+		const calls: string[] = [];
+		const stored = new Map(page.dismissed ? [["emdash-toolbar-dismissed", "1"]] : []);
+		const listeners: Record<string, (event: unknown) => void> = {};
+		const cookies: string[] = [];
+		const documentObject = {
+			readyState: "loading",
+			title: "",
+			addEventListener: (type: string, listener: (event: unknown) => void) => {
+				const earlier = listeners[type];
+				listeners[type] = (event) => {
+					earlier?.(event);
+					listener(event);
+				};
+			},
+			get cookie() {
+				return page.cookie ?? "";
+			},
+			set cookie(value: string) {
+				cookies.push(value);
+				calls.push("cookie");
+			},
+		};
+		const posted: Record<string, unknown>[] = [];
+		const opened: unknown[] = [];
+		const windowObject: {
+			parent?: unknown;
+			addEventListener(): void;
+			open(...args: unknown[]): unknown;
+		} = { addEventListener() {}, open: (...args) => opened.push(args) };
+		windowObject.parent = page.framed
+			? { postMessage: (message: Record<string, unknown>) => posted.push(message) }
+			: windowObject;
 		const script = previewBridgeScript({
 			parentOrigin: "https://build.emdashcms.com",
 			snapshot: "live",
-			editorReturnUrl: "https://build.emdashcms.com/s/11111111-1111-4111-8111-111111111111",
+			...config,
 		});
 		const body = script.slice(script.indexOf(">") + 1, script.lastIndexOf("</script>"));
-		new Function("window", "location", body)(windowObject, { replace });
-		expect(replace).toHaveBeenCalledWith(
-			"https://build.emdashcms.com/s/11111111-1111-4111-8111-111111111111",
+		new Function("window", "location", "history", "document", "localStorage", body)(
+			windowObject,
+			{
+				origin: "https://site.test",
+				href: `https://site.test${page.path ?? "/"}`,
+				pathname: page.path ?? "/",
+				search: "",
+				hash: "",
+				replace: (url: string) => calls.push(url),
+			},
+			{ pushState() {}, replaceState() {} },
+			documentObject,
+			{ removeItem: (key: string) => stored.delete(key) },
 		);
+		return {
+			calls,
+			cookies,
+			listeners,
+			opened,
+			open: (...args: unknown[]) => windowObject.open(...args),
+			asked: () => posted.filter(({ type }) => type === "open-admin").map(({ path }) => path),
+			dismissed: stored.has("emdash-toolbar-dismissed"),
+		};
+	}
+	const BUILDER = "https://build.emdashcms.com/s/11111111-1111-4111-8111-111111111111";
+
+	it("turns edit mode on, then returns Edit this page to the validated builder project", () => {
+		const { calls, cookies } = runBridge({ editorReturnUrl: BUILDER }, { framed: false });
+		expect(calls).toEqual(["cookie", BUILDER]);
+		expect(cookies).toEqual(["emdash-edit-mode=true;path=/;samesite=lax"]);
+	});
+
+	it("turns edit mode on for a frame the local builder shows cross-site", () => {
+		const { cookies } = runBridge(
+			{ editorReturnUrl: BUILDER, localEditorCookies: true },
+			{ framed: false },
+		);
+		expect(cookies).toEqual(["emdash-edit-mode=true;path=/;samesite=none;secure"]);
+	});
+
+	it("leaves edit mode alone on a page nobody asked to edit", () => {
+		for (const framed of [true, false]) {
+			expect(runBridge({ editorReturnUrl: null }, { framed }).calls).toEqual([]);
+		}
+	});
+
+	it("brings back an editing bar that was closed once a page is to be edited", () => {
+		const editing = { framed: true, cookie: "a=1; emdash-edit-mode=true", dismissed: true };
+		expect(runBridge({}, editing).dismissed).toBe(false);
+		expect(runBridge({}, { ...editing, cookie: "emdash-edit-mode=true; a=1" }).dismissed).toBe(
+			false,
+		);
+		expect(runBridge({}, { ...editing, cookie: "a=1" }).dismissed).toBe(true);
+	});
+
+	/** A press on a link, or on something inside one; reports whether the browser still follows it. */
+	function press(page: ReturnType<typeof runBridge>, href: string, type = "click", button = 0) {
+		let followed = true;
+		const link = { href };
+		const target = { closest: (selector: string) => (selector === "a[href]" ? link : null) };
+		page.listeners[type]?.({ target, button, preventDefault: () => (followed = false) });
+		return followed;
+	}
+
+	it("hands Admin pages the site opens to the builder, and leaves every other link alone", () => {
+		const page = runBridge({}, { framed: true });
+		page.open("/_emdash/admin/content/menu/1?field=price", "emdash-admin-menu/1");
+		expect(press(page, "https://site.test/_emdash/admin/content/menu/2")).toBe(false);
+		expect(page.asked()).toEqual([
+			"/_emdash/admin/content/menu/1?field=price",
+			"/_emdash/admin/content/menu/2",
+		]);
+		expect(page.opened).toEqual([]);
+
+		expect(press(page, "https://site.test/_emdash/admin", "auxclick", 1)).toBe(false);
+		expect(page.asked().at(-1)).toBe("/_emdash/admin");
+		expect(press(page, "https://site.test/_emdash/admin", "auxclick", 2)).toBe(true);
+
+		expect(press(page, "https://site.test/about")).toBe(true);
+		expect(press(page, "https://elsewhere.test/_emdash/admin")).toBe(true);
+		page.open("https://elsewhere.test/_emdash/admin", "_blank");
+		expect(page.opened).toEqual([["https://elsewhere.test/_emdash/admin", "_blank"]]);
+		expect(page.asked()).toHaveLength(3);
+	});
+
+	it("leaves Admin's own links to Admin", () => {
+		const admin = runBridge({}, { framed: true, path: "/_emdash/admin" });
+		expect(press(admin, "https://site.test/_emdash/admin/media")).toBe(true);
+		admin.open("/_emdash/admin/media");
+		expect(admin.opened).toEqual([["/_emdash/admin/media"]]);
+		expect(admin.asked()).toEqual([]);
+	});
+
+	it("takes only Admin pages from a page's request to open Admin", () => {
+		const ask = (path: string) =>
+			parsePreviewBridgeMessage({ source: "emdash-preview", type: "open-admin", path });
+		expect(ask("/_emdash/admin/content/a/1?field=x")).toEqual({
+			type: "open-admin",
+			path: "/_emdash/admin/content/a/1?field=x",
+		});
+		expect(ask("/_emdash/admin")).toEqual({ type: "open-admin", path: "/_emdash/admin" });
+		for (const path of ["/about", "/_emdash/api/x", "/_emdash/admin/../api/x", "//a.test/x"]) {
+			expect(ask(path)).toBeNull();
+		}
+	});
+
+	it("leaves EmDash's own switch to EmDash outside local development", () => {
+		const { listeners, cookies } = runBridge({}, { framed: true });
+		listeners.change?.({ target: { id: "emdash-edit-toggle", checked: false } });
+		listeners.click?.({ target: { closest: (s: string) => s === "#emdash-tb-dismiss" } });
+		expect(cookies).toEqual([]);
+	});
+
+	it("ends edit mode locally when the bar is switched off or closed", () => {
+		const { listeners, cookies } = runBridge({ localEditorCookies: true }, { framed: true });
+		const off =
+			"emdash-edit-mode=;path=/;expires=Thu, 01 Jan 1970 00:00:00 GMT;samesite=none;secure";
+		listeners.change?.({ target: { id: "emdash-edit-toggle", checked: false } });
+		listeners.click?.({ target: { closest: (s: string) => s === "#emdash-tb-dismiss" } });
+		listeners.click?.({ target: { closest: () => null } });
+		expect(cookies).toEqual([off, off]);
+		listeners.change?.({ target: { id: "emdash-edit-toggle", checked: true } });
+		expect(cookies.at(-1)).toBe("emdash-edit-mode=true;path=/;samesite=none;secure");
 	});
 });
 

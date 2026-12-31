@@ -25,7 +25,9 @@ export type PreviewBridgeMessage =
 			/** Names the document that sent the report; a new document gets a new id. */
 			doc?: string;
 	  }
-	| { type: "navigating"; path?: string };
+	| { type: "navigating"; path?: string }
+	/** Something on the page opens an Admin page, which only the builder's Admin tab can show. */
+	| { type: "open-admin"; path: string };
 
 export type PreviewCommand = "reload";
 
@@ -126,9 +128,12 @@ export function parsePreviewBridgeMessage(data: unknown): PreviewBridgeMessage |
 		const path = normalizePreviewPath(record.path);
 		return path ? { type: "navigating", path } : { type: "navigating" };
 	}
-	if (record.type !== "state") return null;
 	const path = normalizePreviewPath(record.path);
 	if (!path) return null;
+	if (record.type === "open-admin") {
+		return /^\/_emdash\/admin(?:[/?#]|$)/.test(path) ? { type: "open-admin", path } : null;
+	}
+	if (record.type !== "state") return null;
 	const snapshot =
 		record.snapshot === "cached" || record.snapshot === "stale" ? record.snapshot : "live";
 	const message: PreviewBridgeMessage = {
